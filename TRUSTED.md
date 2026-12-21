@@ -70,7 +70,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
 `c/linfer_host_shim.c`, 2888 lines, fnv1a64=0x4dc50eca4873d515
-`c/linfer_backend.h`, 106 lines, fnv1a64=0xa7e81607a84eb404
+`c/linfer_backend.h`, 107 lines, fnv1a64=0x1c1ddc7cd018a46b
 `c/linfer_backend_cpu.h`, 23 lines, fnv1a64=0xf29f190f1eaec37d
 `c/linfer_backend_cdsp.h`, 25 lines, fnv1a64=0x95904146ae26eb19
 `c/linfer_backend_cuda.h`, 30 lines, fnv1a64=0xea0703cc0d3b9360
@@ -208,7 +208,7 @@ See [replay coverage and limits](docs/CDSP_REPLAY.md). The fixture stays outside
 parity in a standalone Linux executable.
 
 `tests/expert_dsp.c`, 254 lines, fnv1a64=0xca0c446fcc8d253a
-`tests/backend_vtable.c`, 26 lines, fnv1a64=0x3ce0f67ebb6a3c1b
+`tests/backend_vtable.c`, 33 lines, fnv1a64=0x81262bcbfb74dd3d
 
 `tests/expert_dsp.sh` compares the exported host and CDSP expert paths
 using the scalar skeleton behind a mock provider in an isolated executable.

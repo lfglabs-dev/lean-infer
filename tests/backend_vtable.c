@@ -17,9 +17,16 @@ int main(void) {
     assert(cpu->available() == 1);
     assert(cdsp->caps.m_threshold == 4u && (cdsp->caps.flags & LINFER_BFLAG_PERSISTENT_VA));
     assert(ane->caps.m_threshold == 16u && ane->caps.dma_granularity_bytes == 16384u);
-    assert(linfer_backend_supports_fmt(cpu, 0u) && linfer_backend_supports_fmt(cpu, 5u));
-    assert(linfer_backend_supports_fmt(cdsp, 0u) && !linfer_backend_supports_fmt(cdsp, 5u));
-    assert(linfer_backend_supports_fmt(ane, 2u) && !linfer_backend_supports_fmt(ane, 0u));
+    assert(linfer_backend_supports_fmt(cpu, 0u) && !linfer_backend_supports_fmt(cpu, 4u) &&
+           linfer_backend_supports_fmt(cpu, 5u) && linfer_backend_supports_fmt(cpu, 6u));
+    assert(linfer_backend_supports_fmt(cdsp, 0u) && !linfer_backend_supports_fmt(cdsp, 4u) &&
+           !linfer_backend_supports_fmt(cdsp, 5u) && !linfer_backend_supports_fmt(cdsp, 6u));
+    assert(linfer_backend_supports_fmt(ane, 2u) && !linfer_backend_supports_fmt(ane, 0u) &&
+           !linfer_backend_supports_fmt(ane, 4u) && linfer_backend_supports_fmt(ane, 5u) &&
+           !linfer_backend_supports_fmt(ane, 6u));
+    LinferBackendVtable bad_vt = *cpu;
+    bad_vt.available = NULL;
+    assert(linfer_backend_register(&bad_vt) == -1);
     assert(linfer_backend_get(LINFER_BACKEND_COUNT) == NULL);
     puts("backend vtable registry PASS count=6");
     return 0;

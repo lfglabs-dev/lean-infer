@@ -83,15 +83,48 @@ def AcceleratorBackend.isWellFormed (b : AcceleratorBackend) : Prop :=
   b.nativeQuantLayouts ≠ [] ∧
   b.sramBudgetBytes ≤ b.profile.sramBytes
 
+/-- Check whether `b` can execute `(op, mTokens, quant, weightResident)` under its
+    native quantization layouts and `M`-threshold routing contract. -/
+def AcceleratorBackend.eligible (b : AcceleratorBackend) (op : DispatchOp)
+    (mTokens : Nat) (quant : QuantFormat) (weightResident : Bool) : Bool :=
+  if mTokens == 0 then
+    false
+  else if !b.nativeQuantLayouts.contains quant then
+    false
+  else
+    match op with
+    | .routedMoe =>
+      if b.kind == .cpuArm64 || b.kind == .appleAmx then
+        true
+      else if b.kind == .appleAne then
+        mTokens ≥ b.defaultMThreshold
+      else
+        weightResident || mTokens ≥ b.defaultMThreshold
+    | .denseGemm =>
+      if b.kind == .appleAne then
+        mTokens ≥ b.defaultMThreshold
+      else if b.kind == .cdspHexagon then
+        weightResident
+      else
+        true
+    | _ =>
+      if b.kind == .cdspHexagon then
+        weightResident
+      else
+        b.kind == .cpuArm64 || b.kind == .appleAmx || b.kind == .cudaPtx
+
 /-- Soundness predicate for a `DispatchPlan` against its chosen `AcceleratorBackend`. -/
 def DispatchPlanSound (b : AcceleratorBackend) (p : DispatchPlan) : Prop :=
   p.selectedBackend = b.kind ∧
+  p.weightBuf.backend = b.kind ∧
   0 < p.mTokens ∧
   0 < p.rows ∧
   0 < p.cols ∧
   p.quant ∈ b.nativeQuantLayouts ∧
+  b.eligible p.op p.mTokens p.quant p.weightBuf.resident = true ∧
   p.estimatedSramBytes ≤ b.sramBudgetBytes ∧
   b.tileAlignBytes ≤ p.weightBuf.baseAlignBytes ∧
+  p.weightBuf.baseAlignBytes % b.tileAlignBytes = 0 ∧
   p.weightBuf.byteLen % b.dmaGranularityBytes = 0
 
 /-- Canonical `AcceleratorBackend` registry entries. -/
@@ -171,31 +204,6 @@ def metalVulkanBackend : AcceleratorBackend := {
 def allBackends : List AcceleratorBackend :=
   [cpuArm64Backend, cdspHexagonV79Backend, cudaPtx8Backend,
    appleAmxBackend, appleAneBackend, metalVulkanBackend]
-
-/-- Check whether `b` can execute `(op, mTokens, quant, weightResident)` under its
-    native quantization layouts and `M`-threshold routing contract. -/
-def AcceleratorBackend.eligible (b : AcceleratorBackend) (op : DispatchOp)
-    (mTokens : Nat) (quant : QuantFormat) (weightResident : Bool) : Bool :=
-  if mTokens == 0 then
-    false
-  else if !b.nativeQuantLayouts.contains quant then
-    false
-  else
-    match op with
-    | .routedMoe =>
-      if b.kind == .cpuArm64 || b.kind == .appleAmx then
-        true
-      else
-        weightResident || mTokens ≥ b.defaultMThreshold
-    | .denseGemm =>
-      if b.kind == .appleAne then
-        mTokens ≥ b.defaultMThreshold
-      else if b.kind == .cdspHexagon then
-        weightResident
-      else
-        true
-    | _ =>
-      b.kind == .cpuArm64 || b.kind == .appleAmx || b.kind == .cudaPtx || b.kind == .cdspHexagon
 
 /-- Deterministic priority router over an ordered list of available backends,
     always falling back to `.cpuArm64`. -/

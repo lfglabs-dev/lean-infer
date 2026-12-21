@@ -17,15 +17,16 @@ typedef enum {
     LINFER_BACKEND_COUNT        = 6
 } LinferBackendKind;
 
-/* Bitmask of supported QuantFormat tags matching BlockGraph.QuantFormat. */
+/* Bitmask of supported QuantFormat tags matching BlockGraph.QuantFormat:
+   0=hq2Had, 1=hq3Had, 2=hq4Tile, 3=hq8Tile, 4=hqPage4K (Engram-only), 5=bf16, 6=f32. */
 enum {
     LINFER_QMASK_HQ2  = 1u << 0,
     LINFER_QMASK_HQ3  = 1u << 1,
     LINFER_QMASK_HQ4  = 1u << 2,
     LINFER_QMASK_HQ8  = 1u << 3,
-    LINFER_QMASK_BF16 = 1u << 4,
-    LINFER_QMASK_F32  = 1u << 5,
-    LINFER_QMASK_ALL  = 0x3fu
+    LINFER_QMASK_BF16 = 1u << 5,
+    LINFER_QMASK_F32  = 1u << 6,
+    LINFER_QMASK_ALL  = 0x6fu
 };
 
 enum {
@@ -78,7 +79,7 @@ typedef struct {
 static const LinferBackendVtable *g_linfer_backends[LINFER_BACKEND_COUNT];
 
 static inline int linfer_backend_register(const LinferBackendVtable *vt) {
-    if (!vt || (unsigned)vt->caps.kind >= LINFER_BACKEND_COUNT || !vt->caps.name ||
+    if (!vt || !vt->available || (unsigned)vt->caps.kind >= LINFER_BACKEND_COUNT || !vt->caps.name ||
         !vt->caps.sram_budget_bytes || !vt->caps.tile_align_bytes ||
         !vt->caps.dma_granularity_bytes || !vt->caps.m_threshold || !vt->caps.quant_mask)
         return -1;
@@ -99,7 +100,7 @@ static inline uint32_t linfer_backend_registered_count(void) {
 }
 
 static inline int linfer_backend_supports_fmt(const LinferBackendVtable *vt, uint32_t fmt_tag) {
-    if (!vt || fmt_tag > 5u) return 0;
+    if (!vt || fmt_tag > 6u) return 0;
     return (vt->caps.quant_mask & (1u << fmt_tag)) != 0u;
 }
 
