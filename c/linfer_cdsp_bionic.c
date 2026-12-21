@@ -27,6 +27,9 @@ __asm__(".global _start\n_start:\nmov x0, sp\nb bionic_start\n");
 
 static uint8_t *banks[BR_SLOTS];
 static uint32_t sizes[BR_SLOTS];
+static uint64_t mapped_va[BR_SLOTS];
+static int mapped_fd[BR_SLOTS];
+static uint8_t mapped_kind[BR_SLOTS]; /* 0 = none, 1 = remote_mem_map */
 
 static int reply(BridgeMsg *msg, int fd) {
     struct iovec io = {msg, sizeof(*msg)};
@@ -53,6 +56,8 @@ int main(int argc, char **argv, char **envp) {
     void *(*alloc)(int, uint32_t, int) = dlsym(so, "rpcmem_alloc");
     void (*release)(void *) = dlsym(so, "rpcmem_free");
     int (*to_fd)(void *) = dlsym(so, "rpcmem_to_fd");
+    cdsp_mem_map_fn mem_map = dlsym(so, "remote_mem_map");
+    cdsp_mem_unmap_fn mem_unmap = dlsym(so, "remote_mem_unmap");
     if (!session || !open64 || !close64 || !invoke || !alloc || !release || !to_fd) return 3;
     if (init) init();
     uint64_t h = 0;
@@ -81,24 +86,68 @@ int main(int argc, char **argv, char **envp) {
                 fd = to_fd(banks[i]);
                 if (fd < 0) { release(banks[i]); banks[i] = NULL; break; }
                 sizes[i] = m.bytes;
+                mapped_kind[i] = 0;
+                mapped_va[i] = 0;
+                mapped_fd[i] = fd;
+                m.rc = 0;
+                break;
+            case BR_MAP:
+                if (!banks[i] || mapped_kind[i]) { m.rc = banks[i] ? 0 : -1; break; }
+                if (mem_map && mem_unmap && mapped_fd[i] >= 0) {
+                    uint64_t va = 0;
+                    if (!mem_map(CDSP_DOMAIN_ID, mapped_fd[i], 0, (uint64_t)(uintptr_t)banks[i], sizes[i], &va) && va) {
+                        if (!bridge_register_bank(invoke, h, i, va + BR_CTRL, sizes[i] - BR_EXTRA)) {
+                            mapped_va[i] = va;
+                            mapped_kind[i] = 1;
+                        } else {
+                            mem_unmap(CDSP_DOMAIN_ID, va, sizes[i]);
+                        }
+                    }
+                }
                 m.rc = 0;
                 break;
             case BR_FREE:
                 if (!banks[i]) break;
+                if (mapped_kind[i]) {
+                    bridge_register_bank(invoke, h, i, 0, 0);
+                    if (mem_unmap) mem_unmap(CDSP_DOMAIN_ID, mapped_va[i], sizes[i]);
+                    mapped_kind[i] = 0;
+                    mapped_va[i] = 0;
+                    mapped_fd[i] = -1;
+                }
                 release(banks[i]);
                 banks[i] = NULL;
                 m.rc = 0;
                 break;
             case BR_STEP:
-                if (banks[i]) m.rc = bridge_step(invoke, h, banks[i], sizes[i]);
+                if (banks[i]) {
+                    m.rc = mapped_kind[i]
+                        ? bridge_step_mapped(invoke, h, i, banks[i], sizes[i])
+                        : bridge_step(invoke, h, banks[i], sizes[i]);
+                }
                 break;
             case BR_CLOSE:
+                for (unsigned j = 0; j < BR_SLOTS; ++j) {
+                    if (banks[j] && mapped_kind[j]) {
+                        bridge_register_bank(invoke, h, j, 0, 0);
+                        if (mem_unmap) mem_unmap(CDSP_DOMAIN_ID, mapped_va[j], sizes[j]);
+                        mapped_kind[j] = 0;
+                        mapped_va[j] = 0;
+                    }
+                }
                 m.rc = close64(h);
                 if (!m.rc) h = 0;
                 break;
             }
         }
         if (!reply(&m, fd) || m.op == BR_CLOSE) break;
+    }
+    for (unsigned i = 0; i < BR_SLOTS; ++i) {
+        if (banks[i] && mapped_kind[i]) {
+            if (h) bridge_register_bank(invoke, h, i, 0, 0);
+            if (mem_unmap) mem_unmap(CDSP_DOMAIN_ID, mapped_va[i], sizes[i]);
+            mapped_kind[i] = 0;
+        }
     }
     if (h) close64(h);
     for (unsigned i = 0; i < BR_SLOTS; ++i) if (banks[i]) release(banks[i]);

@@ -28,7 +28,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Hexagon v79 CDSP FastRPC Skeleton & Closed 8-Leaf Micro-Kernels
 
-`c/linfer_cdsp_skel.c`, 905 lines, fnv1a64=0xd9c4e64396021c54
+`c/linfer_cdsp_skel.c`, 1067 lines, fnv1a64=0x8a1567ac9b3b4f8e
 `c/hexagon_skel.lds`, 25 lines, fnv1a64=0x91fb632686a07ea4
 
 - **Does:** Freestanding Hexagon v79 (`hexagon-unknown-none-elf`, `-mcpu=hexagonv79 -mhvx -mhvx-length=128b`)
@@ -67,9 +67,9 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Host O_DIRECT shim, VA-Bank Loader, & Parallel Host/CDSP Runtime Kernels
 
-`c/linfer_bridge.h`, 47 lines, fnv1a64=0xb14a09b33bd7571e
-`c/linfer_cdsp_bionic.c`, 114 lines, fnv1a64=0x281e4a003f0b0260
-`c/linfer_host_shim.c`, 2751 lines, fnv1a64=0x3ad7f7bb22e67454
+`c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
+`c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
+`c/linfer_host_shim.c`, 2874 lines, fnv1a64=0xeadae2cf875c7a75
 `LeanInfer/Host/OdirectFfi.lean`, 116 lines, fnv1a64=0xc7e67ceaafb410f8
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
@@ -200,7 +200,7 @@ See [replay coverage and limits](docs/CDSP_REPLAY.md). The fixture stays outside
 `tests/moe_scratch.sh` checks worker allocations, input gathering and output
 parity in a standalone Linux executable.
 
-`tests/expert_dsp.c`, 242 lines, fnv1a64=0x4792e9bf0894c585
+`tests/expert_dsp.c`, 254 lines, fnv1a64=0xca0c446fcc8d253a
 
 `tests/expert_dsp.sh` compares the exported host and CDSP expert paths
 using the scalar skeleton behind a mock provider in an isolated executable.

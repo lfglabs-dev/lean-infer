@@ -19,6 +19,10 @@ def admitBank? (usedMiB charge : Nat) (available limit : Option Nat) : Option Na
 def preloadTotal? (usedMiB bytes : Nat) (available limit : Option Nat) : Option Nat :=
   admitBank? usedMiB ((bytes + 1048575) / 1048576) available limit
 
+/-- Default/recommended Razr preload limit in MiB (`>= 2048 MiB`) so bank 0 (dense weights,
+    ~1399 MiB) and bank 1 (`lm_head`, ~536 MiB; combined 1935 MiB) stay resident in `rpcmem`. -/
+def defaultRazrPreloadLimitMiB : Nat := 2048
+
 /-- Reserve cache bytes only after whole-bank charges. Never speculate about
     missing headroom. Restrict the result to the native UInt64 interface. -/
 def expertBudgetMiB (used request : Nat) (available limit : Option Nat) : Nat :=
