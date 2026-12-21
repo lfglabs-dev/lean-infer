@@ -19,7 +19,7 @@
    + P-core (Avalanche) affinity scheduling on aarch64 Linux.
    Line + FNV-1a-64 locked in TRUSTED.md. */
 
-static int linfer_detect_pcore_mask(uint64_t *mask_out, uint32_t *n_pcores_out) {
+static inline int linfer_detect_pcore_mask(uint64_t *mask_out, uint32_t *n_pcores_out) {
     if (!mask_out || !n_pcores_out) return -1;
     *mask_out = 0ULL;
     *n_pcores_out = 0u;
@@ -60,7 +60,7 @@ static int linfer_detect_pcore_mask(uint64_t *mask_out, uint32_t *n_pcores_out) 
 }
 
 static inline void linfer_pin_pcore_thread(void) {
-#if defined(__linux__) && defined(__aarch64__)
+#if defined(__linux__) && defined(__aarch64__) && defined(CPU_ZERO)
     const char *env = getenv("LINFER_PIN_PCORES");
     if (env && !strcmp(env, "0")) return;
     uint64_t pmask = 0ULL;

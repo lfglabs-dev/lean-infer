@@ -74,7 +74,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 `c/linfer_backend_cpu.h`, 23 lines, fnv1a64=0xf29f190f1eaec37d
 `c/linfer_backend_cdsp.h`, 25 lines, fnv1a64=0x95904146ae26eb19
 `c/linfer_backend_cuda.h`, 30 lines, fnv1a64=0xea0703cc0d3b9360
-`c/linfer_backend_amx.h`, 209 lines, fnv1a64=0xe11fee579349e2db
+`c/linfer_backend_amx.h`, 209 lines, fnv1a64=0x1b09d601569856a1
 `c/linfer_backend_ane.h`, 128 lines, fnv1a64=0x39bb25e13fdbbb06
 `c/linfer_backend_gpu.h`, 49 lines, fnv1a64=0x967a2b031c8b4555
 `LeanInfer/Host/OdirectFfi.lean`, 116 lines, fnv1a64=0xc7e67ceaafb410f8
