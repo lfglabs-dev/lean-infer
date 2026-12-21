@@ -17,6 +17,11 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sched.h>
+#include <sys/syscall.h>
+#if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
+#include <linux/io_uring.h>
+#define LINFER_HAS_IO_URING 1
+#endif
 #endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
@@ -741,7 +746,7 @@ static void bank_release(LinferBank *b) {
    weight I/O or GEMMs. An exclusive busy slot pins both projections. */
 typedef struct {
     const LinferBank *down;
-    uint32_t gen, busy;
+    uint32_t gen, busy, freq;
     uint64_t gu_off, dn_off, recent;
 } ExpertSlot;
 
@@ -2260,7 +2265,9 @@ static ExpertSlot *moe_cache_claim(const MoeRoutedCtx *c, uint64_t gu, uint64_t 
                 *hit = best != NULL;
                 break;
             }
-            if (!s->busy && (!best || !s->down || (best->down && s->recent < best->recent))) best = s;
+            if (!s->busy && (!best || !s->down ||
+                             (best->down && ((a->stats[0] >= 8u && s->freq < best->freq) ||
+                                             ((a->stats[0] < 8u || s->freq == best->freq) && s->recent < best->recent))))) best = s;
         }
         /* During wide prefill sweeps where one layer's working set exceeds half
            the multi-layer bank cache, serve hits and fill empty cold slots
@@ -2270,14 +2277,19 @@ static ExpertSlot *moe_cache_claim(const MoeRoutedCtx *c, uint64_t gu, uint64_t 
     if (!best) {
         a->stats[4]++;
     } else {
+        uint32_t next_freq = 1u;
         if (*hit) {
             a->stats[1]++;
             a->stats[5] += a->gu_bytes + a->dn_bytes;
+            next_freq = (best->freq < 65535u) ? (best->freq + 1u) : 65535u;
         } else {
             a->stats[2]++;
             if (best->down) a->stats[3]++;
+            if ((a->stats[2] & 4095u) == 0u) {
+                for (size_t j = 0; j < a->stats[0]; ++j) a->slots[j].freq >>= 1;
+            }
         }
-        *best = (ExpertSlot){ c->b_dn, c->b_dn->gen, 1, gu, dn, ++a->clock };
+        *best = (ExpertSlot){ c->b_dn, c->b_dn->gen, 1, next_freq, gu, dn, ++a->clock };
     }
     pthread_mutex_unlock(&g_bank_mu);
     return best;
@@ -2438,6 +2450,282 @@ static void moe_routed_par(const void *vctx, uint32_t tid, uint32_t nth) {
     }
     free(gu_tmp); free(dn_tmp); free(heap);
 }
+
+#ifdef LINFER_HAS_IO_URING
+enum { MOE_URING_BATCH = 16, MOE_URING_QD = 32 };
+typedef struct {
+    int fd, init;
+    uint32_t sq_mask, cq_mask;
+    uint32_t *sq_head, *sq_tail, *sq_array;
+    uint32_t *cq_head, *cq_tail;
+    struct io_uring_sqe *sqes;
+    struct io_uring_cqe *cqes;
+} LinferUring;
+static pthread_mutex_t g_uring_mu = PTHREAD_MUTEX_INITIALIZER;
+static LinferUring g_uring = { .fd = -1, .init = 0 };
+
+static int linfer_uring_ensure(void) {
+    if (g_uring.init) return g_uring.fd >= 0 ? 0 : -1;
+    g_uring.init = 1;
+    const char *env = getenv("LINFER_IO_URING");
+    if (env && !strcmp(env, "0")) return -1;
+    struct io_uring_params p;
+    memset(&p, 0, sizeof(p));
+    long fd = syscall(__NR_io_uring_setup, MOE_URING_QD, &p);
+    if (fd < 0) return -1;
+    size_t sq_sz = (size_t)p.sq_off.array + (size_t)p.sq_entries * sizeof(uint32_t);
+    size_t cq_sz = (size_t)p.cq_off.cqes + (size_t)p.cq_entries * sizeof(struct io_uring_cqe);
+    if ((p.features & IORING_FEAT_SINGLE_MMAP) && cq_sz > sq_sz) sq_sz = cq_sz;
+    uint8_t *sq_ptr = mmap(NULL, sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, (int)fd, IORING_OFF_SQ_RING);
+    if (sq_ptr == MAP_FAILED) { close((int)fd); return -1; }
+    uint8_t *cq_ptr = (p.features & IORING_FEAT_SINGLE_MMAP)
+        ? sq_ptr
+        : mmap(NULL, cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, (int)fd, IORING_OFF_CQ_RING);
+    if (cq_ptr == MAP_FAILED) { munmap(sq_ptr, sq_sz); close((int)fd); return -1; }
+    struct io_uring_sqe *sqes = mmap(NULL, (size_t)p.sq_entries * sizeof(*sqes),
+                                     PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, (int)fd, IORING_OFF_SQES);
+    if (sqes == MAP_FAILED) {
+        if (cq_ptr != sq_ptr) munmap(cq_ptr, cq_sz);
+        munmap(sq_ptr, sq_sz);
+        close((int)fd);
+        return -1;
+    }
+    g_uring.fd = (int)fd;
+    g_uring.sq_head = (uint32_t *)(sq_ptr + p.sq_off.head);
+    g_uring.sq_tail = (uint32_t *)(sq_ptr + p.sq_off.tail);
+    g_uring.sq_mask = *(uint32_t *)(sq_ptr + p.sq_off.ring_mask);
+    g_uring.sq_array = (uint32_t *)(sq_ptr + p.sq_off.array);
+    g_uring.cq_head = (uint32_t *)(cq_ptr + p.cq_off.head);
+    g_uring.cq_tail = (uint32_t *)(cq_ptr + p.cq_off.tail);
+    g_uring.cq_mask = *(uint32_t *)(cq_ptr + p.cq_off.ring_mask);
+    g_uring.cqes = (struct io_uring_cqe *)(cq_ptr + p.cq_off.cqes);
+    g_uring.sqes = sqes;
+    return 0;
+}
+
+typedef struct {
+    MoeRoutedCtx *c;
+    uint32_t count, next_idx;
+    uint32_t ai[MOE_URING_BATCH];
+    const uint8_t *gu_w[MOE_URING_BATCH], *dn_w[MOE_URING_BATCH];
+} MoeUringComputeCtx;
+
+static void moe_uring_compute_par(const void *vctx, uint32_t tid, uint32_t nth) {
+    (void)tid; (void)nth;
+    MoeUringComputeCtx *u = (MoeUringComputeCtx *)vctx;
+    MoeRoutedCtx *c = u->c;
+    uint32_t gu_rows = 2u * c->ei, ct_h = c->h_dim >> 6, ct_ei = c->ei >> 6;
+    uint32_t max_hm = 0u;
+    for (uint32_t k = 0u; k < u->count; ++k) {
+        uint32_t eid = c->active_eids[u->ai[k]];
+        uint32_t hm = c->hit_off[eid + 1u] - c->hit_off[eid];
+        if (hm > max_hm) max_hm = hm;
+    }
+    if (!max_hm) return;
+    MoeLocalScratch local;
+    float *gu_y = local.f;
+    int8_t *mid_xq = local.q;
+    void *heap = NULL;
+    size_t gather = max_hm > 1u ? max_hm : 0u;
+    if (gather || c->ei > MOE_LOCAL_EI) {
+        uint64_t nf = (uint64_t)max_hm * (3u * c->ei + 2u * ct_ei) + (uint64_t)gather * 2u * ct_h;
+        uint64_t nq = (uint64_t)max_hm * c->ei + (uint64_t)gather * c->h_dim;
+        if (nq > PTRDIFF_MAX || nf > (PTRDIFF_MAX - nq) / sizeof(float)) {
+            __atomic_store_n(&c->err_rc, EOVERFLOW, __ATOMIC_RELAXED);
+            return;
+        }
+        heap = malloc((size_t)(nf * sizeof(float) + nq));
+        if (!heap) { __atomic_store_n(&c->err_rc, ENOMEM, __ATOMIC_RELAXED); return; }
+        gu_y = (float *)heap;
+        mid_xq = (int8_t *)(gu_y + nf);
+    }
+    float *mid_f = gu_y + (size_t)max_hm * gu_rows;
+    float *mid_xs = mid_f + (size_t)max_hm * c->ei;
+    float *mid_bs = mid_xs + (size_t)max_hm * ct_ei;
+    float *sub_xs = mid_bs + (size_t)max_hm * ct_ei;
+    float *sub_bs = sub_xs + gather * ct_h;
+    int8_t *sub_xq = mid_xq + (size_t)max_hm * c->ei;
+    for (;;) {
+        uint32_t k = __atomic_fetch_add(&u->next_idx, 1u, __ATOMIC_RELAXED);
+        if (k >= u->count || __atomic_load_n(&c->err_rc, __ATOMIC_RELAXED) != 0) break;
+        uint32_t eid = c->active_eids[u->ai[k]];
+        uint32_t h0 = c->hit_off[eid], hm = c->hit_off[eid + 1u] - h0;
+        HostGemmCtx g_gu = { c->fmt_tag, c->cdsp_fmt, c->bits, c->gb, c->pb, c->tst, hm, gu_rows, c->h_dim, ct_h,
+                             u->gu_w[k], NULL, sub_xs, sub_bs, sub_xq, gu_y };
+        if (hm == 1u) {
+            size_t tile = (size_t)c->hit_m[h0] * ct_h;
+            g_gu.xq_all = c->xq_in + tile * 64u;
+            g_gu.xs_all = c->xs_in + tile;
+            g_gu.bias_all = c->bias_in + tile;
+        } else {
+            for (uint32_t j = 0u; j < hm; ++j) {
+                uint32_t m = c->hit_m[h0 + j];
+                memcpy(sub_xq + (size_t)j * c->h_dim, c->xq_in + (size_t)m * c->h_dim, c->h_dim);
+                memcpy(sub_xs + (size_t)j * ct_h, c->xs_in + (size_t)m * ct_h, (size_t)ct_h * sizeof(float));
+                memcpy(sub_bs + (size_t)j * ct_h, c->bias_in + (size_t)m * ct_h, (size_t)ct_h * sizeof(float));
+            }
+        }
+        host_gemm_par(&g_gu, 0u, 1u);
+        for (uint32_t j = 0u; j < hm; ++j) {
+            const float *gy = gu_y + (size_t)j * gu_rows;
+            float *mf = mid_f + (size_t)j * c->ei;
+            for (uint32_t i = 0u; i < c->ei; ++i) {
+                float g = gy[i]; mf[i] = (g / (1.f + expf(-g))) * gy[c->ei + i];
+            }
+        }
+        quant_act_tiles(mid_f, hm, c->ei, c->do_fwht, c->offset, mid_xq, mid_xs, mid_bs, gu_y);
+        HostGemmCtx g_dn = { c->fmt_tag, c->cdsp_fmt, c->bits, c->gb, c->pb, c->tst, hm, c->h_dim, c->ei, ct_ei,
+                             u->dn_w[k], NULL, mid_xs, mid_bs, mid_xq, c->hit_dn_out + (size_t)h0 * c->h_dim };
+        host_gemm_par(&g_dn, 0u, 1u);
+    }
+    free(heap);
+}
+
+static int moe_routed_iouring(MoeRoutedCtx *c) {
+    pthread_mutex_lock(&g_uring_mu);
+    if (linfer_uring_ensure() != 0) {
+        pthread_mutex_unlock(&g_uring_mu);
+        return -1; /* caller falls back to par_run_ext(moe_routed_par) */
+    }
+    int rc = 0;
+    uint32_t max_len = 4u << 20;
+    for (uint32_t w0 = 0u; w0 < c->num_active && !rc; w0 += MOE_URING_BATCH) {
+        uint32_t cnt = (c->num_active - w0 < MOE_URING_BATCH) ? (c->num_active - w0) : MOE_URING_BATCH;
+        ExpertSlot *slots[MOE_URING_BATCH];
+        uint8_t *gu_tmp[MOE_URING_BATCH], *dn_tmp[MOE_URING_BATCH];
+        uint8_t *gu_w[MOE_URING_BATCH], *dn_w[MOE_URING_BATCH];
+        uint8_t is_hit[MOE_URING_BATCH], need_fb_gu[MOE_URING_BATCH], need_fb_dn[MOE_URING_BATCH];
+        memset(slots, 0, sizeof(slots));
+        memset(gu_tmp, 0, sizeof(gu_tmp));
+        memset(dn_tmp, 0, sizeof(dn_tmp));
+        memset(is_hit, 0, sizeof(is_hit));
+        memset(need_fb_gu, 0, sizeof(need_fb_gu));
+        memset(need_fb_dn, 0, sizeof(need_fb_dn));
+
+        uint32_t sq_tail = *g_uring.sq_tail;
+        uint32_t submitted = 0u;
+        MoeUringComputeCtx hits_ctx = { .c = c, .count = 0u, .next_idx = 0u };
+        MoeUringComputeCtx miss_ctx = { .c = c, .count = 0u, .next_idx = 0u };
+
+        for (uint32_t k = 0u; k < cnt && !rc; ++k) {
+            uint32_t ai = w0 + k, eid = c->active_eids[ai];
+            uint64_t gu = c->gu_off + (uint64_t)eid * c->gu_one;
+            uint64_t dn = c->dn_off + (uint64_t)eid * c->dn_one;
+            int hit = 0;
+            slots[k] = moe_cache_claim(c, gu, dn, &hit);
+            is_hit[k] = (uint8_t)hit;
+            if (slots[k]) {
+                ExpertCache *a = c->b_gu->cache;
+                gu_w[k] = (uint8_t *)a + a->payload + (size_t)(slots[k] - a->slots) * a->stride;
+                dn_w[k] = gu_w[k] + a->dn_start;
+            } else {
+                if (c->b_gu->paged) gu_tmp[k] = moe_weight_scratch((size_t)c->gu_one);
+                if (c->b_dn->paged) dn_tmp[k] = moe_weight_scratch((size_t)c->dn_one);
+                gu_w[k] = c->b_gu->paged ? gu_tmp[k] : (c->b_gu->ptr + gu);
+                dn_w[k] = c->b_dn->paged ? dn_tmp[k] : (c->b_dn->ptr + dn);
+            }
+            if (!gu_w[k] || !dn_w[k]) { rc = ENOMEM; break; }
+            if (hit) {
+                uint32_t idx = hits_ctx.count++;
+                hits_ctx.ai[idx] = ai; hits_ctx.gu_w[idx] = gu_w[k]; hits_ctx.dn_w[idx] = dn_w[k];
+                continue;
+            }
+            uint32_t midx = miss_ctx.count++;
+            miss_ctx.ai[midx] = ai; miss_ctx.gu_w[midx] = gu_w[k]; miss_ctx.dn_w[midx] = dn_w[k];
+            if (c->b_gu->paged) {
+                uint64_t pos = c->b_gu->file_off + gu;
+                if (c->gu_one <= max_len && ((pos | (uintptr_t)gu_w[k] | c->gu_one) % LINFER_PAGE) == 0u) {
+                    uint32_t sqi = sq_tail & g_uring.sq_mask;
+                    struct io_uring_sqe *sqe = &g_uring.sqes[sqi];
+                    memset(sqe, 0, sizeof(*sqe));
+                    sqe->opcode = IORING_OP_READ;
+                    sqe->fd = c->b_gu->fd;
+                    sqe->off = pos;
+                    sqe->addr = (uint64_t)(uintptr_t)gu_w[k];
+                    sqe->len = (uint32_t)c->gu_one;
+                    sqe->user_data = ((uint64_t)k << 1) | 0u;
+                    g_uring.sq_array[sqi] = sqi;
+                    sq_tail++; submitted++;
+                } else need_fb_gu[k] = 1u;
+            }
+            if (c->b_dn->paged) {
+                uint64_t pos = c->b_dn->file_off + dn;
+                if (c->dn_one <= max_len && ((pos | (uintptr_t)dn_w[k] | c->dn_one) % LINFER_PAGE) == 0u) {
+                    uint32_t sqi = sq_tail & g_uring.sq_mask;
+                    struct io_uring_sqe *sqe = &g_uring.sqes[sqi];
+                    memset(sqe, 0, sizeof(*sqe));
+                    sqe->opcode = IORING_OP_READ;
+                    sqe->fd = c->b_dn->fd;
+                    sqe->off = pos;
+                    sqe->addr = (uint64_t)(uintptr_t)dn_w[k];
+                    sqe->len = (uint32_t)c->dn_one;
+                    sqe->user_data = ((uint64_t)k << 1) | 1u;
+                    g_uring.sq_array[sqi] = sqi;
+                    sq_tail++; submitted++;
+                } else need_fb_dn[k] = 1u;
+            }
+        }
+        /* Submit all miss reads in ONE syscall so UFS 4.0 sees full queue depth immediately */
+        if (submitted > 0u) {
+            __atomic_store_n(g_uring.sq_tail, sq_tail, __ATOMIC_RELEASE);
+            long sret;
+            do {
+                sret = syscall(__NR_io_uring_enter, g_uring.fd, submitted, 0, 0, NULL, 0);
+            } while (sret < 0 && errno == EINTR);
+            if (sret < 0) rc = errno;
+        }
+        /* Overlap: compute all cache hits while UFS 4.0 serves the misses in flight! */
+        if (!rc && hits_ctx.count > 0u) {
+            par_run_ext(hits_ctx.count, 0, moe_uring_compute_par, &hits_ctx);
+            if (c->err_rc) rc = c->err_rc;
+        }
+        /* Reap all submitted UFS reads */
+        uint32_t reaped = 0u;
+        while (reaped < submitted) {
+            uint32_t cq_head = *g_uring.cq_head;
+            uint32_t cq_tail = __atomic_load_n(g_uring.cq_tail, __ATOMIC_ACQUIRE);
+            if (cq_head == cq_tail) {
+                long eret = syscall(__NR_io_uring_enter, g_uring.fd, 0, 1, IORING_ENTER_GETEVENTS, NULL, 0);
+                if (eret < 0 && errno == EINTR) continue;
+                if (eret < 0) { rc = errno; break; }
+                continue;
+            }
+            while (cq_head != cq_tail && reaped < submitted) {
+                struct io_uring_cqe *cqe = &g_uring.cqes[cq_head & g_uring.cq_mask];
+                uint32_t k = (uint32_t)(cqe->user_data >> 1);
+                uint32_t is_dn = (uint32_t)(cqe->user_data & 1u);
+                int32_t res = cqe->res;
+                uint64_t want = is_dn ? c->dn_one : c->gu_one;
+                if (res < 0) { if (!rc) rc = -res; }
+                else if ((uint64_t)res != want) {
+                    if (is_dn) need_fb_dn[k] = 1u; else need_fb_gu[k] = 1u;
+                }
+                cq_head++; reaped++;
+            }
+            __atomic_store_n(g_uring.cq_head, cq_head, __ATOMIC_RELEASE);
+        }
+        /* Complete any unaligned or short reads via pread fallback */
+        for (uint32_t k = 0u; k < cnt && !rc; ++k) {
+            uint32_t eid = c->active_eids[w0 + k];
+            if (need_fb_gu[k]) rc = moe_read_expert(c->b_gu, c->gu_off + (uint64_t)eid * c->gu_one, gu_w[k], (size_t)c->gu_one);
+            if (!rc && need_fb_dn[k]) rc = moe_read_expert(c->b_dn, c->dn_off + (uint64_t)eid * c->dn_one, dn_w[k], (size_t)c->dn_one);
+        }
+        /* Compute all newly loaded misses in parallel across all cores */
+        if (!rc && miss_ctx.count > 0u) {
+            par_run_ext(miss_ctx.count, 0, moe_uring_compute_par, &miss_ctx);
+            if (c->err_rc) rc = c->err_rc;
+        }
+        for (uint32_t k = 0u; k < cnt; ++k) {
+            if (slots[k]) moe_cache_release(slots[k], rc == 0 || is_hit[k]);
+            free(gu_tmp[k]);
+            free(dn_tmp[k]);
+        }
+    }
+    pthread_mutex_unlock(&g_uring_mu);
+    c->err_rc = rc;
+    return 0;
+}
+#endif
 
 /* Qwen4 routed experts. One serialized 12 MiB staging area per live FastRPC
    session batches up to 8 active expert pairs per Method 2 cmd=3 invoke while
@@ -2854,6 +3142,9 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
     if (use_cdsp) mctx.err_rc = moe_routed_cdsp(use_cdsp, &mctx, x_in);
 #ifdef LINFER_ENABLE_CUDA
     else if (use_cuda) mctx.err_rc = moe_routed_cuda(&mctx, gu_bank_id, dn_bank_id, num_exp, m_tok, tot_hits);
+#endif
+#ifdef LINFER_HAS_IO_URING
+    else if ((b_gu->paged || b_dn->paged) && num_active >= 2u && moe_routed_iouring(&mctx) == 0) { }
 #endif
     else par_run_ext(num_active, (b_gu->paged || b_dn->paged), moe_routed_par, &mctx);
     if (b_dn != b_gu) bank_release(b_dn);
