@@ -4,6 +4,11 @@ Formally verified bare-metal LLM inference compiler and runtime in Lean 4 (`v4.3
 
 `lean-infer` separates **declarative model plugins** (`LeanInfer/Models/*`, e.g., `Qwen4-35B-A3B + 20B Engram + blk.40 MTP`) from **opt-in hardware backend targets** (`LeanInferHexagon`, `LeanInferCpu`, `LeanInferMetal`, `LeanInferCuda`), statically proving on-chip SRAM/VTCM ping-pong DMA disjointness, 32-bit CDSP `< 2 GiB` (`1920 MiB`, signed-`i32`-safe) FastRPC VA bank bounds, zero-straddle 4 KB UFS `O_DIRECT` flash-page lookups, and zero-allocation freestanding CDSP `LLVMAst` codegen (`0 sorryAx`, `0 native_decide`, zero Rust, line + FNV-1a-64 content-locked minimal C TCB in [`TRUSTED.md`](TRUSTED.md)).
 
+The [model registry and packing policies](docs/MODEL_REGISTRY.md) cover Qwen3/4,
+Llama-3/4, DeepSeek-V3, and Gemma-3, with canonical super-tile layout plans and
+Hessian-driven per-layer precision allocation. Their structural, conservation,
+and budget contracts are checked by the kernel.
+
 Full-model quality and folded-device performance require separate receipts. See [the roadmap](ROADMAP.md) and [the transport Spec Card](SPEC_CARDS/CDSP_TRANSPORT.md).
 
 ## Extending the toolkit
@@ -37,14 +42,14 @@ For packs with dense weights in several banks, try `--page-expert-banks --preloa
 
 | Target | Default | Purpose |
 | :--- | :---: | :--- |
-| `LeanInfer` & `linfer` | **Yes** (`@[default_target]`) | Clean inference IR (`BlockGraph`), declarative model specs (`Qwen4`), static SRAM/VA-bank/`O_DIRECT` planner, plain Lean 4 contracts (`Spec.lean`), and `TRUSTED.md` linter (`0 import Lean`). |
+| `LeanInfer` & `linfer` | **Yes** (`@[default_target]`) | Clean inference IR (`BlockGraph`), declarative model registry (Qwen3/4, Llama, DeepSeek, Gemma), static SRAM/VA-bank/`O_DIRECT` planner, plain Lean 4 contracts (`Spec.lean`), and `TRUSTED.md` linter (`0 import Lean`). |
 | `LeanInferHexagon` | Opt-in | Qualcomm Hexagon CDSP (`v79` / `v81`) freestanding `hexagon-unknown-none-elf` `LLVMAst` emitter and admission gate. |
 | `LeanInferCpu` | Opt-in | Executable ARM64 / host CPU reference kernels (RMSNorm, Walsh-Hadamard `FWHT`, quantized tile GEMM, DeltaNet, QSA) for differential validation. |
 | `LeanInferMetal` | Opt-in | Apple Silicon Metal 3.0 backend plugin profile. |
 | `LeanInferCuda` | Opt-in | NVIDIA target profile. Build the host with `-R -KlinferCuda=1` and the generated PTX include for hybrid inference. |
 | `LeanInferProofs` | Opt-in | Pure-kernel soundness theorems (`0 sorryAx`), two-sided regression mutants, and `#verify_lean_infer_axioms_all`; `LeanInferAudit` audits every executable closure. |
 | `LeanInferAudit` | Opt-in | Whole-tree axiom audit: one root per executable closure plus the backend libraries (`lake build LeanInferAudit`). |
-| `LeanInferPacker` | Opt-in | Offline `BF16 + Hessian → .linfer` packer: safetensors / importance-matrix readers, Hessian-aware group-64 quantization, memory-bounded container emitter (`lake build LeanInferPacker`). |
+| `LeanInferPacker` | Opt-in | Offline `BF16 + Hessian → .linfer` packer: safetensors / importance-matrix readers, Hessian-aware group-64 quantization, per-layer mixed-precision policy, memory-bounded container emitter (`lake build LeanInferPacker`). |
 | `LeanInferHost` | Opt-in | Host runtime: `O_DIRECT` Engram row reader and async prefetcher, linked to the `TRUSTED.md`-locked `c/linfer_host_shim.c` (`lake build LeanInferHost`). |
 
 ## License

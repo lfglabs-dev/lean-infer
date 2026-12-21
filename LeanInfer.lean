@@ -4,7 +4,8 @@ import LeanInfer.Targets.TargetProfile
 import LeanInfer.Planner.SramArena
 import LeanInfer.Planner.VaBanks
 import LeanInfer.Planner.DirectIo
-import LeanInfer.Models.Qwen4
+import LeanInfer.Models.Registry
+import LeanInfer.Pack.LayoutTranscode
 import LeanInfer.Spec
 import LeanInfer.Contracts.Wave2
 import LeanInfer.Contracts.LinferManifest

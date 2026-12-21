@@ -16,6 +16,7 @@ import LeanInfer.Proofs.QsaFlashProofs
 import LeanInfer.Proofs.MtpTreeProofs
 import LeanInfer.Proofs.TuneReceiptsProofs
 import LeanInfer.Proofs.PrefixCacheProofs
+import LeanInfer.Proofs.ModelRegistryProofs
 import LeanInfer.Proofs.AuditCore
 import LeanInfer.Proofs.AxiomAudit
 
