@@ -913,6 +913,7 @@ LEAN_EXPORT lean_obj_res linfer_bank_open(b_lean_obj_arg path, uint64_t file_off
             g_banks[i] = (LinferBank){ 1, 0, paged ? 1 : 0, is_rpc, fd, g, 0u, ptr, file_off, byte_len, fsz, NULL };
             uint64_t hid = ((uint64_t)g << 16) | (i + 1u);
             pthread_mutex_unlock(&g_bank_mu);
+            if (!paged && ptr) linfer_vk_register_bank(i, ptr, (size_t)byte_len);
             return lean_io_result_mk_ok(lean_box_uint64(hid));
         }
     }
@@ -954,6 +955,7 @@ LEAN_EXPORT lean_obj_res linfer_bank_close(uint64_t bank_id) {
     uint8_t *ptr = b->ptr; int is_rpc = b->is_rpcmem, fd = b->fd;
     b->ptr = NULL; b->fd = -1; b->in_use = 0; b->closing = 0; b->gen++;
     pthread_mutex_unlock(&g_bank_mu);
+    linfer_vk_unregister_bank(slot - 1u);
     if (fd >= 0) close(fd);
     if (ptr) { if (is_rpc && g_rpcmem_free) { native_unmap_bank(ptr - BR_CTRL); g_rpcmem_free(ptr - BR_CTRL); } else free(ptr); }
     return lean_io_result_mk_ok(lean_box(0));
@@ -1730,6 +1732,16 @@ LEAN_EXPORT lean_obj_res linfer_bank_gemm(uint64_t cdsp_h64, uint64_t src_bank_i
     lean_object *y_ba = lean_alloc_sarray(1, (size_t)y_need, (size_t)y_need);
     float *y_out = (float *)lean_sarray_cptr(y_ba);
     const float *x_in = (const float *)lean_sarray_cptr(x_obj);
+
+    if (linfer_vk_enabled() && !b->paged && fmt_tag <= 3u &&
+        (uint64_t)rows * cols >= 1048576ULL) {
+        if (linfer_vk_bank_gemm((uint32_t)(b - g_banks), cdsp_fmt,
+                                (had_block == 64u && fmt_tag <= 2u) ? 64u : 0u,
+                                m_tokens, rows, cols, in_bank_off, x_in, y_out) == 0) {
+            free(tmp_w); bank_release(b);
+            return lean_io_result_mk_ok(y_ba);
+        }
+    }
 
     if (cdsp_h64 != 0 && b->is_rpcmem && fmt_tag <= 3u &&
         m_tokens >= cdsp_m_threshold() &&
