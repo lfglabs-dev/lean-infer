@@ -2,6 +2,7 @@ import LeanInfer.Proofs.BankPreloadProofs
 import LeanInfer.Proofs.CdspDispatchProofs
 import LeanInfer.Proofs.AcceleratorBackendProofs
 import LeanInfer.Proofs.AnePrescaleProofs
+import LeanInfer.Proofs.SealedEmitProofs
 import LeanInfer.Proofs.Basic
 import LeanInfer.Proofs.SramProofs
 import LeanInfer.Proofs.VaBankProofs

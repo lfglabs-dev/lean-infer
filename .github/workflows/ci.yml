@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lean-and-trust-cage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan & Lean toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build Lean targets, proofs, and axiom audits
+        env:
+          LEAN_NUM_THREADS: "2"
+        run: |
+          lake build LeanInfer LeanInferProofs LeanInferAudit LeanInferCpu LeanInferHost LeanInferPacker LeanInferHexagon LeanInferMetal LeanInferAne LeanInferCuda linfer linfer-hexagon-emit linfer-cpu-test linfer-host-test linfer-serve linfer-pack
+      - name: Run linfer lint, spec-pins SHA-256 closure, and leanchecker
+        run: |
+          bash scripts/verify-trust-cage.sh
+      - name: Run Lean CPU, Host, and C/ASan tests
+        run: |
+          .lake/build/bin/linfer-cpu-test
+          .lake/build/bin/linfer-host-test
+          bash tests/bridge.sh
+          bash tests/expert_dsp.sh
+          bash tests/cdsp_replay.sh
+          bash tests/backend_vtable.sh
+          bash tests/apple_silicon.sh
+          bash tests/diff_oracle.sh
+          PYTHONPATH=tests:scripts python3 -m unittest tests/bench_cpu_test.py

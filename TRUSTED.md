@@ -210,6 +210,7 @@ parity in a standalone Linux executable.
 `tests/expert_dsp.c`, 254 lines, fnv1a64=0xca0c446fcc8d253a
 `tests/backend_vtable.c`, 33 lines, fnv1a64=0x81262bcbfb74dd3d
 `tests/apple_silicon.c`, 87 lines, fnv1a64=0x3fa8e1460d5fc386
+`tests/diff_oracle.c`, 148 lines, fnv1a64=0x031e06b3dba306f1
 
 `tests/expert_dsp.sh` compares the exported host and CDSP expert paths
 using the scalar skeleton behind a mock provider in an isolated executable.
