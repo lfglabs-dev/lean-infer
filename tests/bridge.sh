@@ -82,6 +82,7 @@ int main(void) {
         }
         for (int k = 1; k <= 2; ++k) {
             memset(w, k == 1 ? 0x99 : 0xaa, 2048);
+            if (k == 1) bridge_map_bank(base);
             assert(!rpc_strip(h, w, 4096, 0, meta, 1, 64, 64, 64, x, y));
             for (int i = 0; i < 64; ++i) assert(fabsf(y[i] - k*64.f) < 0.1f);
         }
@@ -99,6 +100,7 @@ int main(void) {
             memset(tile, 0x99 + 0x11 * (t % 3), 2048);
             for (int j = 0; j < 64; ++j) ((uint16_t *)(tile + 2048))[j] = 0x3c00;
         }
+        bridge_map_bank(base);
         float *input = malloc(512 * nc * sizeof(float));
         float *output = malloc((17 * nr + 1) * sizeof(float));
         assert(input && output);

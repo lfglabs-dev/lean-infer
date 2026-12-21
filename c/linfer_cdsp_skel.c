@@ -1024,7 +1024,9 @@ int linfer_cdsp_skel_handle_invoke(uint64_t _h, uint32_t sc, remote_arg *pra) {
             return 0;
         }
         if ((desc->bytes & 4095u) || desc->bytes > BR_LIMIT - BR_EXTRA ||
-            !desc->dsp_va || (desc->dsp_va & 7u)) {
+            !desc->dsp_va || (desc->dsp_va & 7u) ||
+            desc->dsp_va > (uint64_t)UINTPTR_MAX ||
+            (uint64_t)desc->bytes > (uint64_t)UINTPTR_MAX - desc->dsp_va) {
             spin_unlock(&g_pool_mu);
             return -7;
         }

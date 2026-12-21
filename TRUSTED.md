@@ -28,7 +28,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Hexagon v79 CDSP FastRPC Skeleton & Closed 8-Leaf Micro-Kernels
 
-`c/linfer_cdsp_skel.c`, 1065 lines, fnv1a64=0xc06d9621c984f666
+`c/linfer_cdsp_skel.c`, 1067 lines, fnv1a64=0x8a1567ac9b3b4f8e
 `c/hexagon_skel.lds`, 25 lines, fnv1a64=0x91fb632686a07ea4
 
 - **Does:** Freestanding Hexagon v79 (`hexagon-unknown-none-elf`, `-mcpu=hexagonv79 -mhvx -mhvx-length=128b`)
@@ -67,9 +67,9 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Host O_DIRECT shim, VA-Bank Loader, & Parallel Host/CDSP Runtime Kernels
 
-`c/linfer_bridge.h`, 95 lines, fnv1a64=0x02b6bbe7aaa57ee9
-`c/linfer_cdsp_bionic.c`, 165 lines, fnv1a64=0x99e79aef1af509e5
-`c/linfer_host_shim.c`, 2853 lines, fnv1a64=0xc60a80e43d6822e2
+`c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
+`c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
+`c/linfer_host_shim.c`, 2874 lines, fnv1a64=0xeadae2cf875c7a75
 `LeanInfer/Host/OdirectFfi.lean`, 116 lines, fnv1a64=0xc7e67ceaafb410f8
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,

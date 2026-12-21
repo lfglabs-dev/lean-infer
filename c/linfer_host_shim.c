@@ -263,7 +263,18 @@ static cdsp_invoke_fn g_invoke; static cdsp_close_fn g_close;
 static rpcmem_alloc_fn g_rpcmem_alloc; static rpcmem_free_fn g_rpcmem_free;
 static rpcmem_to_fd_fn g_rpcmem_to_fd;
 static cdsp_mem_map_fn g_mem_map; static cdsp_mem_unmap_fn g_mem_unmap;
-static fastrpc_mmap_fn g_fastrpc_mmap; static fastrpc_munmap_fn g_fastrpc_munmap;
+
+#if defined(__linux__)
+#include <sys/ioctl.h>
+#include <linux/dma-buf.h>
+static void linfer_dmabuf_sync_write_end(int fd) {
+    if (fd < 0) return;
+    struct dma_buf_sync s = { .flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE };
+    (void)ioctl(fd, DMA_BUF_IOCTL_SYNC, &s);
+}
+#else
+static void linfer_dmabuf_sync_write_end(int fd) { (void)fd; }
+#endif
 
 static pthread_mutex_t rpc_mu = PTHREAD_MUTEX_INITIALIZER;
 static const char *bridge_path;
@@ -273,7 +284,7 @@ static struct {
     uint64_t dsp_va;
     uint32_t bytes;
     int fd;
-    uint8_t kind; /* 0 = none, 1 = remote_mem_map, 2 = fastrpc_mmap */
+    uint8_t kind; /* 0 = none, 1 = remote_mem_map */
 } native_maps[BR_SLOTS];
 
 static uint32_t cdsp_m_threshold(void) {
@@ -292,36 +303,22 @@ static void native_map_bank(uint64_t handle, uint8_t *base, uint32_t bytes) {
     if (bridge_path || !handle || !base || bytes <= BR_EXTRA || !g_invoke || !g_rpcmem_to_fd) return;
     int fd = g_rpcmem_to_fd(base);
     if (fd < 0) return;
+    linfer_dmabuf_sync_write_end(fd);
+    if (!g_mem_map || !g_mem_unmap) return;
     pthread_mutex_lock(&rpc_mu);
     for (unsigned i = 0; i < BR_SLOTS; ++i) {
         if (native_maps[i].base) continue;
-        if (g_mem_map && g_mem_unmap) {
-            uint64_t va = 0;
-            if (!g_mem_map(CDSP_DOMAIN_ID, fd, 0, (uint64_t)(uintptr_t)base, bytes, &va) && va) {
-                if (!bridge_register_bank(g_invoke, handle, i, va + BR_CTRL, bytes - BR_EXTRA)) {
-                    native_maps[i].base = base;
-                    native_maps[i].handle = handle;
-                    native_maps[i].dsp_va = va;
-                    native_maps[i].bytes = bytes;
-                    native_maps[i].fd = fd;
-                    native_maps[i].kind = 1;
-                } else {
-                    g_mem_unmap(CDSP_DOMAIN_ID, va, bytes);
-                }
-            }
-        } else if (g_fastrpc_mmap && g_fastrpc_munmap) {
-            if (!g_fastrpc_mmap(CDSP_DOMAIN_ID, fd, base, 0, bytes, 0)) {
-                uint64_t va = (uint64_t)(uintptr_t)base;
-                if (!bridge_register_bank(g_invoke, handle, i, va + BR_CTRL, bytes - BR_EXTRA)) {
-                    native_maps[i].base = base;
-                    native_maps[i].handle = handle;
-                    native_maps[i].dsp_va = va;
-                    native_maps[i].bytes = bytes;
-                    native_maps[i].fd = fd;
-                    native_maps[i].kind = 2;
-                } else {
-                    g_fastrpc_munmap(CDSP_DOMAIN_ID, fd, base, bytes);
-                }
+        uint64_t va = 0;
+        if (!g_mem_map(CDSP_DOMAIN_ID, fd, 0, (uint64_t)(uintptr_t)base, bytes, &va) && va) {
+            if (!bridge_register_bank(g_invoke, handle, i, va + BR_CTRL, bytes - BR_EXTRA)) {
+                native_maps[i].base = base;
+                native_maps[i].handle = handle;
+                native_maps[i].dsp_va = va;
+                native_maps[i].bytes = bytes;
+                native_maps[i].fd = fd;
+                native_maps[i].kind = 1;
+            } else {
+                g_mem_unmap(CDSP_DOMAIN_ID, va, bytes);
             }
         }
         break;
@@ -338,8 +335,6 @@ static void native_unmap_bank(uint8_t *base) {
             bridge_register_bank(g_invoke, native_maps[i].handle, i, 0, 0);
         if (native_maps[i].kind == 1 && g_mem_unmap)
             g_mem_unmap(CDSP_DOMAIN_ID, native_maps[i].dsp_va, native_maps[i].bytes);
-        else if (native_maps[i].kind == 2 && g_fastrpc_munmap)
-            g_fastrpc_munmap(CDSP_DOMAIN_ID, native_maps[i].fd, base, native_maps[i].bytes);
         memset(&native_maps[i], 0, sizeof(native_maps[i]));
         break;
     }
@@ -364,6 +359,7 @@ static pid_t bridge_pid;
 static uint64_t bridge_handle;
 static uint8_t *maps[BR_SLOTS];
 static uint32_t lengths[BR_SLOTS];
+static int map_fds[BR_SLOTS];
 
 /* rpc_mu serializes allocation, invocation, release and session teardown. */
 static void bridge_stop(void) {
@@ -480,13 +476,14 @@ static void *bridge_alloc(int heap, uint32_t flags, int bytes) {
         int fd;
         if (exchange(&m, &fd)) break;
         void *base = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        close(fd);
         if (base == MAP_FAILED) {
+            close(fd);
             m.op = BR_FREE;
             exchange(&m, NULL);
         } else {
             ptr = maps[i] = base;
             lengths[i] = bytes;
+            map_fds[i] = fd;
         }
         break;
     }
@@ -494,11 +491,26 @@ static void *bridge_alloc(int heap, uint32_t flags, int bytes) {
     return ptr;
 }
 
+static void bridge_map_bank(void *ptr) {
+    if (!bridge_path || !ptr) return;
+    pthread_mutex_lock(&rpc_mu);
+    for (unsigned i = 0; i < BR_SLOTS; ++i) {
+        if (maps[i] != ptr) continue;
+        if (map_fds[i] >= 0) linfer_dmabuf_sync_write_end(map_fds[i]);
+        BridgeMsg m = {.op = BR_MAP, .slot = i};
+        (void)exchange(&m, NULL);
+        break;
+    }
+    pthread_mutex_unlock(&rpc_mu);
+}
+
 static void bridge_free(void *ptr) {
     pthread_mutex_lock(&rpc_mu);
     for (unsigned i = 0; i < BR_SLOTS; ++i) {
         if (maps[i] != ptr) continue;
         munmap(ptr, lengths[i]);
+        if (map_fds[i] >= 0) close(map_fds[i]);
+        map_fds[i] = -1;
         maps[i] = NULL;
         BridgeMsg m = {.op = BR_FREE, .slot = i};
         exchange(&m, NULL);
@@ -506,6 +518,8 @@ static void bridge_free(void *ptr) {
     }
     pthread_mutex_unlock(&rpc_mu);
 }
+#else
+static void bridge_map_bank(void *ptr) { (void)ptr; }
 #endif
 
 /* One preposted Method 2 command per strip. The DSP acknowledges before return. */
@@ -624,8 +638,6 @@ static int cdsp_bind(void) {
                 g_rpcmem_to_fd = (rpcmem_to_fd_fn)dlsym(so, "rpcmem_to_fd");
                 g_mem_map = (cdsp_mem_map_fn)dlsym(so, "remote_mem_map");
                 g_mem_unmap = (cdsp_mem_unmap_fn)dlsym(so, "remote_mem_unmap");
-                g_fastrpc_mmap = (fastrpc_mmap_fn)dlsym(so, "fastrpc_mmap");
-                g_fastrpc_munmap = (fastrpc_munmap_fn)dlsym(so, "fastrpc_munmap");
                 __atomic_store_n(&g_cdsp, so, __ATOMIC_RELEASE);
             }
         }
@@ -861,7 +873,6 @@ LEAN_EXPORT lean_obj_res linfer_bank_open(b_lean_obj_arg path, uint64_t file_off
             if (!base && !bridge_path) base = g_rpcmem_alloc(25, 0u, (int)alen + BR_EXTRA);
             if (base) {
                 memset(base, 0, BR_CTRL);
-                native_map_bank(cdsp_h64, base, (uint32_t)(alen + BR_EXTRA));
                 ptr = base + BR_CTRL;
                 is_rpc = 1;
             }
@@ -874,8 +885,12 @@ LEAN_EXPORT lean_obj_res linfer_bank_open(b_lean_obj_arg path, uint64_t file_off
         int rrc = odirect_read_span(fd, file_off, fsz, ptr, byte_len);
         close(fd); fd = -1;
         if (rrc != 0) {
-            if (is_rpc) { native_unmap_bank(ptr - BR_CTRL); g_rpcmem_free(ptr - BR_CTRL); } else free(ptr);
+            if (is_rpc) g_rpcmem_free(ptr - BR_CTRL); else free(ptr);
             return linfer_err("bank O_DIRECT preload failed", rrc);
+        }
+        if (is_rpc) {
+            if (bridge_path) bridge_map_bank(ptr - BR_CTRL);
+            else native_map_bank(cdsp_h64, ptr - BR_CTRL, (uint32_t)(alen + BR_EXTRA));
         }
     }
     pthread_mutex_lock(&g_bank_mu);
@@ -1700,16 +1715,14 @@ LEAN_EXPORT lean_obj_res linfer_bank_gemm(uint64_t cdsp_h64, uint64_t src_bank_i
     if (cdsp_h64 != 0 && b->is_rpcmem && fmt_tag <= 3u &&
         (uint64_t)rows * cols >= 4194304ULL && cdsp_bind() == 0) {
         const char *opt = getenv("LINFER_CDSP_BATCH");
-        int batched = (opt && !strcmp(opt, "1")) || m_tokens >= cdsp_m_threshold();
-        if (batched || m_tokens <= 2u) {
-            int rc = rpc_projection(cdsp_h64, b->ptr, (uint32_t)((b->byte_len + 4095u) & ~4095ULL),
-                                    (uint32_t)in_bank_off, cdsp_fmt,
-                                    had_block == 64u && fmt_tag <= 2u ? 64u : 0u,
-                                    m_tokens, rows, cols, batched ? 8u : 1u, x_in, y_out);
-            free(tmp_w); bank_release(b);
-            if (rc) { lean_dec_ref(y_ba); return cdsp_rc(rc); }
-            return lean_io_result_mk_ok(y_ba);
-        }
+        int batched = (opt && !strcmp(opt, "1")) || m_tokens >= 3u;
+        int rc = rpc_projection(cdsp_h64, b->ptr, (uint32_t)((b->byte_len + 4095u) & ~4095ULL),
+                                (uint32_t)in_bank_off, cdsp_fmt,
+                                had_block == 64u && fmt_tag <= 2u ? 64u : 0u,
+                                m_tokens, rows, cols, batched ? 8u : 1u, x_in, y_out);
+        free(tmp_w); bank_release(b);
+        if (rc) { lean_dec_ref(y_ba); return cdsp_rc(rc); }
+        return lean_io_result_mk_ok(y_ba);
     }
 
     int8_t *xq_all = NULL; float *xs_all = NULL, *bias_all = NULL, *x_work = NULL;
@@ -2579,10 +2592,7 @@ static int moe_routed_cdsp(uint64_t handle, const MoeRoutedCtx *c, const float *
             if (!s->base) {
                 s->base = g_rpcmem_alloc(25, 1, MOE_RPC_BYTES + BR_EXTRA);
                 if (!s->base) s->failed = ENOMEM;
-                else {
-                    memset(s->base, 0, BR_CTRL);
-                    native_map_bank(handle, s->base, MOE_RPC_BYTES + BR_EXTRA);
-                }
+                else memset(s->base, 0, BR_CTRL);
             }
             if (!s->failed && (c->b_gu->paged || c->b_dn->paged) && !c->b_gu->cache && !s->io)
                 s->failed = posix_memalign(&s->io, LINFER_PAGE, MOE_RPC_SINGLE);
@@ -2712,6 +2722,17 @@ LEAN_EXPORT lean_obj_res linfer_cdsp_close(uint64_t h64) {
         }
     }
 #endif
+    if (!bridge_path && h64) {
+        int busy = 0;
+        pthread_mutex_lock(&rpc_mu);
+        for (unsigned i = 0; i < BR_SLOTS; ++i)
+            if (native_maps[i].base && native_maps[i].handle == h64 && native_maps[i].base != moe_rpc.base) busy = 1;
+        pthread_mutex_unlock(&rpc_mu);
+        if (busy) {
+            pthread_mutex_unlock(&moe_rpc_mu);
+            return cdsp_rc(-EBUSY);
+        }
+    }
     if (moe_rpc.handle == h64) moe_rpc_drop();
     int rc = g_close(h64);
     pthread_mutex_unlock(&moe_rpc_mu);

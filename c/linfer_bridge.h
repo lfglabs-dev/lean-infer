@@ -4,7 +4,7 @@
 #include <stddef.h>
 
 /* Private AF_UNIX SOCK_SEQPACKET protocol. Both peers are little-endian LP64. */
-enum { BR_OPEN = 1, BR_PROBE, BR_ALLOC, BR_FREE, BR_STEP, BR_CLOSE };
+enum { BR_OPEN = 1, BR_PROBE, BR_ALLOC, BR_FREE, BR_STEP, BR_CLOSE, BR_MAP };
 enum { BR_SLOTS = 32, BR_CTRL = 4096, BR_VECTOR = 65536 * 4,
        BR_EXTRA = BR_CTRL + 2 * BR_VECTOR, BR_LIMIT = 1920 * 1024 * 1024 + BR_EXTRA,
        CDSP_DOMAIN_ID = 3 };
@@ -40,8 +40,6 @@ typedef union { cdsp_buf buf; uint32_t h; uint64_t h64; } cdsp_arg;
 typedef int (*cdsp_invoke_fn)(uint64_t, uint32_t, cdsp_arg *);
 typedef int (*cdsp_mem_map_fn)(int, int, int, uint64_t, size_t, uint64_t *);
 typedef int (*cdsp_mem_unmap_fn)(int, uint64_t, size_t);
-typedef int (*fastrpc_mmap_fn)(int, int, void *, int, size_t, int);
-typedef int (*fastrpc_munmap_fn)(int, int, void *, size_t);
 
 /* Method 3: register (bytes > 0) or unregister (bytes == 0) a persistently mapped
    CDSP VA bank slot so per-invoke FastRPC calls never marshal weight storage. */
