@@ -125,16 +125,28 @@ static void check_decode(lean_object *path, const char *name) {
     ((float *)lean_sarray_cptr(a[1]))[1] = 0.5f;
     g_par_init = 0; /* enable real multi-threaded worker pool for parallel O_DIRECT prefetch */
     unsigned start = calls;
+    /* Default hybrid M-threshold (4): M=1 paged experts stay on ARM64 CPU (0 CDSP calls). */
+    unsetenv("LINFER_CDSP_M_THRESHOLD");
+    lean_object *hybrid_cpu = linfer_moe_routed(bank, 0, bank, 2 * gu, 0, 64, 1, 2048, 2, 2, 512,
+                                                a[0], a[1], a[2], a[3], HANDLE);
+    assert(lean_io_result_is_ok(hybrid_cpu) && calls == start);
+    /* Explicit threshold=1: M=1 paged experts offload to CDSP in 1 fused cmd=3 invoke. */
+    setenv("LINFER_CDSP_M_THRESHOLD", "1", 1);
     for (unsigned i = 0; i < 2; ++i) {
         result[i] = linfer_moe_routed(bank, 0, bank, 2 * gu, 0, 64, 1, 2048, 2, 2, 512,
                                       a[0], a[1], a[2], a[3], i ? HANDLE : 0);
         assert(lean_io_result_is_ok(result[i]) && calls == start + i);
     }
+    unsetenv("LINFER_CDSP_M_THRESHOLD");
     const float *ref = (const float *)lean_sarray_cptr(lean_io_result_get_value(result[0]));
     const float *got = (const float *)lean_sarray_cptr(lean_io_result_get_value(result[1]));
+    const float *hyb = (const float *)lean_sarray_cptr(lean_io_result_get_value(hybrid_cpu));
     assert(ref[0] != 0 && isfinite(ref[0]));
-    for (int i = 0; i < 2048; ++i)
+    for (int i = 0; i < 2048; ++i) {
         assert(fabsf(got[i] - ref[i]) <= 1e-5f * (1.f + fabsf(ref[i])));
+        assert(fabsf(hyb[i] - ref[i]) <= 1e-5f * (1.f + fabsf(ref[i])));
+    }
+    lean_dec(hybrid_cpu);
     for (int i = 0; i < 2; ++i) lean_dec(result[i]);
     for (int i = 0; i < 4; ++i) lean_dec(a[i]);
     status(linfer_bank_close(bank), 1);

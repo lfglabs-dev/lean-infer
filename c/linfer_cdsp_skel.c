@@ -58,6 +58,11 @@ static HVX_Vector g_veven_fb[64], g_vodd_fb[64], g_vseq_fb[64];
 static float g_leaf_x[8 * 4096], g_leaf_y[8 * 4096], g_leaf_tmp[4096];
 static float g_moe_gu[8 * 8192], g_moe_mid[8 * 4096];
 static uint16_t g_dn_tree[8][128 * 128];
+static struct {
+    uint64_t dsp_va;
+    uint32_t bytes;
+    uint32_t active;
+} g_mapped_banks[BR_SLOTS];
 
 static void byte_zero(void *dst, size_t n) {
     volatile uint8_t *d = (volatile uint8_t *)dst;
@@ -846,6 +851,114 @@ static int doorbell_loop(DoorbellState *db, uint8_t *arena, size_t arena_len) {
     return 0;
 }
 
+static int doorbell_moe_pairs_mapped(DoorbellState *db, const uint8_t *w_base, size_t w_len,
+                                     const uint8_t *x_buf, size_t x_len,
+                                     uint8_t *y_buf, size_t y_len,
+                                     void *vtcm, size_t vtcm_bytes) {
+    uint32_t fmt = db->fmt, H = db->rows, E = db->cols, had = db->had_block;
+    uint32_t n_pairs = db->pad[0], tot_y = db->pad[1];
+    const uint32_t desc_bytes = 8u * (uint32_t)sizeof(MoePairDesc);
+    if (fmt > 3u || !H || !E || (H & 63u) || (E & 63u)) return -1;
+    if (H > 4096u || E > 4096u) return -2;
+    if ((fmt == 0u && had != 0u) || (fmt >= 1u && had != 0u && had != 64u)) return -6;
+    if (!n_pairs || n_pairs > 8u || !tot_y || tot_y > 8u ||
+        x_len < desc_bytes || ((uintptr_t)x_buf & 3u) || ((uintptr_t)y_buf & 3u) ||
+        (uint64_t)tot_y * H > y_len / 4u) return -7;
+    MoePairDesc descs[8];
+    byte_copy(descs, x_buf, (size_t)n_pairs * sizeof(MoePairDesc));
+    uint32_t bits = (fmt == 0u) ? 8u : (fmt == 1u) ? 4u : (fmt == 2u) ? 3u : 2u;
+    uint32_t tst = 64u * 8u * bits + 128u, gu_rows = 2u * E;
+    uint64_t need_gu = (uint64_t)(gu_rows >> 6) * (H >> 6) * tst;
+    uint64_t need_dn = (uint64_t)(H >> 6) * (E >> 6) * tst;
+    size_t x_data_len = x_len - desc_bytes;
+    for (uint32_t k = 0; k < n_pairs; k++) {
+        uint32_t mb = descs[k].mb, xr = descs[k].x_row, yr = descs[k].y_row;
+        uint64_t gu64 = descs[k].gu_off, dn64 = descs[k].dn_off;
+        if (!mb || mb > 8u || yr + mb > tot_y || ((gu64 | dn64) & 3u) ||
+            gu64 >= w_len || dn64 >= w_len ||
+            (uint64_t)(xr + mb) * H > x_data_len / 4u) return -7;
+        if (need_gu > w_len - gu64 || need_dn > w_len - dn64) return -3;
+    }
+    float *gu_buf, *mid_buf;
+    size_t sub_vtcm = 0u;
+    int locked = 0, rc = 0;
+    if (vtcm && ((uintptr_t)vtcm & 127u) == 0u && vtcm_bytes >= (2u << 20)) {
+        gu_buf = (float *)((uint8_t *)vtcm + (1u << 20));
+        mid_buf = gu_buf + 8u * 8192u;
+        sub_vtcm = 1u << 20;
+    } else {
+        spin_lock(&g_leaf_mu);
+        locked = 1;
+        gu_buf = g_moe_gu;
+        mid_buf = g_moe_mid;
+    }
+    const float *x_rows = (const float *)(x_buf + desc_bytes);
+    float *y_rows = (float *)y_buf;
+    uint64_t t0 = qurt_sysclock_get_hw_ticks ? qurt_sysclock_get_hw_ticks() : 0u;
+    for (uint32_t k = 0; k < n_pairs; k++) {
+        uint32_t mb = descs[k].mb;
+        const float *xk = x_rows + (size_t)descs[k].x_row * H;
+        float *yk = y_rows + (size_t)descs[k].y_row * H;
+        rc = gemm_supertiles(fmt, mb, gu_rows, H, gu_rows, had, 0u,
+                             w_base + descs[k].gu_off, w_len - (size_t)descs[k].gu_off,
+                             xk, (size_t)mb * H * 4u, gu_buf, (size_t)mb * gu_rows * 4u, vtcm, sub_vtcm);
+        if (rc != 0) break;
+        for (uint32_t m = 0; m < mb; m++) {
+            const float *g = gu_buf + (size_t)m * gu_rows;
+            float *mid = mid_buf + (size_t)m * E;
+            for (uint32_t i = 0; i < E; i++) mid[i] = linfer_siluf(g[i]) * g[E + i];
+        }
+        rc = gemm_supertiles(fmt, mb, H, E, H, had, 0u,
+                             w_base + descs[k].dn_off, w_len - (size_t)descs[k].dn_off,
+                             mid_buf, (size_t)mb * E * 4u, yk, (size_t)mb * H * 4u, vtcm, sub_vtcm);
+        if (rc != 0) break;
+    }
+    uint64_t t1 = qurt_sysclock_get_hw_ticks ? qurt_sysclock_get_hw_ticks() : 0u;
+    if (locked) spin_unlock(&g_leaf_mu);
+    db->ticks = t1 - t0;
+    return rc;
+}
+
+static int doorbell_step_mapped(DoorbellState *db, const uint8_t *w_base, size_t w_len,
+                                const uint8_t *x_buf, size_t x_len,
+                                uint8_t *y_buf, size_t y_len) {
+    cdsp_vote_burst();
+    void *vtcm = (HAP_request_VTCM && HAP_release_VTCM) ? HAP_request_VTCM(8u << 20, 1u) : NULL;
+    size_t vtcm_bytes = vtcm ? (8u << 20) : 0u;
+    uint32_t seq = __atomic_load_n(&db->seq, __ATOMIC_ACQUIRE);
+    uint32_t cmd = db->cmd;
+    int rc = 0;
+    if (cmd == 0xFFFFFFFFu) {
+        doorbell_done(db, seq, 0u);
+    } else if (cmd == 3u) {
+        rc = doorbell_moe_pairs_mapped(db, w_base, w_len, x_buf, x_len, y_buf, y_len, vtcm, vtcm_bytes);
+        doorbell_done(db, seq, (uint32_t)rc);
+    } else if (cmd != 1u && cmd != 2u) {
+        doorbell_done(db, seq, (uint32_t)-11);
+    } else {
+        uint32_t fmt = db->fmt, rows = db->rows, cols = db->cols, had_block = db->had_block;
+        uint32_t m_tok = (cmd == 2u) ? db->pad[0] : 1u, accum = (cmd == 2u) ? (db->pad[1] & 1u) : 0u;
+        uint64_t w64 = db->w_off, rows64 = rows, cols64 = cols, m64 = m_tok;
+        int bad = (m64 == 0u || m64 > 4096u) || (w64 & 3u) || rows64 > 65536u || cols64 > 65536u ||
+                  w64 >= w_len || ((uintptr_t)x_buf & 3u) || ((uintptr_t)y_buf & 3u) ||
+                  cols64 * m64 > x_len / 4u || rows64 * m64 > y_len / 4u;
+        if (bad) {
+            doorbell_done(db, seq, (uint32_t)-7);
+        } else {
+            uint64_t t0 = qurt_sysclock_get_hw_ticks ? qurt_sysclock_get_hw_ticks() : 0u;
+            rc = gemm_supertiles(fmt, m_tok, rows, cols, rows, had_block, accum,
+                                 w_base + w64, w_len - (size_t)w64,
+                                 (const float *)x_buf, (size_t)(cols64 * m64 * 4u),
+                                 (float *)y_buf, (size_t)(rows64 * m64 * 4u), vtcm, vtcm_bytes);
+            uint64_t t1 = qurt_sysclock_get_hw_ticks ? qurt_sysclock_get_hw_ticks() : 0u;
+            db->ticks = t1 - t0;
+            doorbell_done(db, seq, (uint32_t)rc);
+        }
+    }
+    if (vtcm && HAP_release_VTCM) HAP_release_VTCM(vtcm);
+    return 0;
+}
+
 int linfer_cdsp_skel_handle_invoke(uint64_t _h, uint32_t sc, remote_arg *pra) {
     (void)_h;
     uint32_t method = (sc >> 24) & 0xffu, n_in = (sc >> 16) & 0xffu, n_out = (sc >> 8) & 0xffu;
@@ -896,6 +1009,53 @@ int linfer_cdsp_skel_handle_invoke(uint64_t _h, uint32_t sc, remote_arg *pra) {
         DoorbellState *db = (DoorbellState *)pra[0].buf.pv;
         if (db->magic != 0x4C494E46u) return -9;
         return doorbell_loop(db, (uint8_t *)pra[1].buf.pv, pra[1].buf.nLen);
+    }
+    if (method == 3u) {
+        if (n_in != 1u || !pra || !pra[0].buf.pv || pra[0].buf.nLen < sizeof(BankMapDesc) ||
+            ((uintptr_t)pra[0].buf.pv & 7u)) return -8;
+        const BankMapDesc *desc = (const BankMapDesc *)pra[0].buf.pv;
+        if (desc->slot >= BR_SLOTS) return -7;
+        spin_lock(&g_pool_mu);
+        if (desc->bytes == 0u) {
+            g_mapped_banks[desc->slot].dsp_va = 0u;
+            g_mapped_banks[desc->slot].bytes = 0u;
+            g_mapped_banks[desc->slot].active = 0u;
+            spin_unlock(&g_pool_mu);
+            return 0;
+        }
+        if ((desc->bytes & 4095u) || desc->bytes > BR_LIMIT - BR_EXTRA ||
+            !desc->dsp_va || (desc->dsp_va & 7u)) {
+            spin_unlock(&g_pool_mu);
+            return -7;
+        }
+        g_mapped_banks[desc->slot].dsp_va = desc->dsp_va;
+        g_mapped_banks[desc->slot].bytes = desc->bytes;
+        g_mapped_banks[desc->slot].active = 1u;
+        spin_unlock(&g_pool_mu);
+        return 0;
+    }
+    if (method == 4u) {
+        if (n_in != 3u || n_out != 2u || !pra || !pra[0].buf.pv || !pra[1].buf.pv ||
+            !pra[2].buf.pv || !pra[3].buf.pv || !pra[4].buf.pv ||
+            pra[0].buf.nLen < sizeof(DoorbellState) || pra[2].buf.nLen < 8u ||
+            pra[3].buf.nLen < sizeof(DoorbellState) ||
+            ((uintptr_t)pra[0].buf.pv & 7u) || ((uintptr_t)pra[2].buf.pv & 3u) ||
+            ((uintptr_t)pra[3].buf.pv & 7u)) return -8;
+        DoorbellState *db = (DoorbellState *)pra[0].buf.pv;
+        if (db->magic != 0x4C494E46u) return -9;
+        uint32_t slot = ((const uint32_t *)pra[2].buf.pv)[0];
+        if (slot >= BR_SLOTS) return -7;
+        spin_lock(&g_pool_mu);
+        uint64_t va = g_mapped_banks[slot].dsp_va;
+        uint32_t w_len = g_mapped_banks[slot].bytes;
+        uint32_t active = g_mapped_banks[slot].active;
+        spin_unlock(&g_pool_mu);
+        if (!active || !va || !w_len) return -10;
+        int rc = doorbell_step_mapped(db, (const uint8_t *)(uintptr_t)va, (size_t)w_len,
+                                      (const uint8_t *)pra[1].buf.pv, pra[1].buf.nLen,
+                                      (uint8_t *)pra[4].buf.pv, pra[4].buf.nLen);
+        if (pra[3].buf.pv != pra[0].buf.pv) byte_copy(pra[3].buf.pv, db, sizeof(DoorbellState));
+        return rc;
     }
     return 0;
 }

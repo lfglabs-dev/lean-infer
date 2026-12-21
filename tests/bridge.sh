@@ -15,6 +15,9 @@ int32_t linfer_cdsp_deltanet_chunk(void *a,void *b,void *c) { return 0; }
 int32_t linfer_cdsp_qsa_block4_flash(void *a,void *b,void *c,void *d,void *e) { return 0; }
 static int fd = -1;
 static int size;
+static int mapped_calls = 0;
+static int map_count = 0;
+static int unmap_count = 0;
 void *rpcmem_alloc(int heap, unsigned flags, int n) {
     assert(heap == 25 && flags == 1 && fd == -1);
     fd = memfd_create("mock-rpc", MFD_CLOEXEC);
@@ -24,12 +27,34 @@ void *rpcmem_alloc(int heap, unsigned flags, int n) {
 }
 int rpcmem_to_fd(void *p) { return p == MAP_FAILED ? -1 : fd; }
 void rpcmem_free(void *p) { munmap(p, size); close(fd); fd = -1; }
+int remote_mem_map(int domain, int mfd, int flags, uint64_t vaddrin, size_t n, uint64_t *vaddrout) {
+    if (domain != CDSP_DOMAIN_ID || mfd != fd || flags != 0 || !vaddrin || n != (size_t)size) return -1;
+    *vaddrout = vaddrin;
+    map_count++;
+    return 0;
+}
+int remote_mem_unmap(int domain, uint64_t vaddrout, size_t n) {
+    if (domain != CDSP_DOMAIN_ID || !vaddrout || n != (size_t)size) return -1;
+    unmap_count++;
+    return 0;
+}
 int remote_session_control(unsigned c, void *p, unsigned n) {
     return !(c == 2 && n == 8 && ((int *)p)[0] == 3 && ((int *)p)[1] == 1);
 }
 int remote_handle64_open(const char *uri, uint64_t *h) { *h = 42; return !*uri; }
-int remote_handle64_close(uint64_t h) { return h != 42; }
+int remote_handle64_close(uint64_t h) {
+    assert(map_count > 0 && map_count == unmap_count && mapped_calls > 0);
+    return h != 42;
+}
 int remote_handle64_invoke(uint64_t h, uint32_t sc, remote_arg *a) {
+    uint32_t method = (sc >> 24) & 0xffu;
+    if (method == 4u) {
+        /* Persistent VA fast path: never marshal the weight bank. */
+        assert(a[0].buf.nLen == sizeof(DoorbellState));
+        assert(a[1].buf.nLen <= BR_VECTOR);
+        assert(a[4].buf.nLen <= BR_VECTOR);
+        mapped_calls++;
+    }
     return linfer_cdsp_skel_handle_invoke(h, sc, a);
 }
 C

@@ -62,7 +62,8 @@ def usage : String :=
   "[--paged-moe | --page-expert-banks] [--preload-limit-mib N [--expert-cache-mib N]] " ++
   "[--op-profile NEW_FILE] [--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N] [--ppl-trace NEW_DIR]] " ++
   "[--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]\n" ++
-  "--page-expert-banks requires --preload-limit-mib N.\n" ++
+  "--page-expert-banks requires --preload-limit-mib N (recommended >= 2048 MiB on Razr so bank 0 + bank 1 lm_head [1935 MiB] stay resident).\n" ++
+  "When --cdsp is active without --preload-limit-mib or --paged-moe, defaults to 2048 MiB.\n" ++
   "Qwen4-35B-A3B requires --engram PATH.hqpage (full 20B shard)."
 
 /-- Open and probe CDSP. If `keepOpen = true`, returns `(some handle, some receipt)` so the runtime
@@ -150,6 +151,11 @@ def main (args : List String) : IO UInt32 := do
   if pageExpertBanks && (pagedMoe || preloadLimitMiB.isNone) then
     IO.eprintln "[linfer-serve] --page-expert-banks requires --preload-limit-mib and excludes --paged-moe"
     return 1
+  let preloadLimitMiB :=
+    if cdspUri.isSome && preloadLimitMiB.isNone && !pagedMoe then
+      some defaultRazrPreloadLimitMiB
+    else
+      preloadLimitMiB
   let cacheFlag := "--expert-cache-mib"
   if args.count cacheFlag > 1 || args.any (·.startsWith (cacheFlag ++ "=")) then
     IO.eprintln "[linfer-serve] use --expert-cache-mib N once"

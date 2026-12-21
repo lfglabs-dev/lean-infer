@@ -81,4 +81,13 @@ theorem expertBudget_nonvacuous :
     expertBudgetMiB 1935 4096 none (some 4096) = 0 := by
   decide
 
+/-- The default Razr preload limit (`2048 MiB`) admits both bank 0 (`1399 MiB`) and
+    bank 1 `lm_head` (`536 MiB`, cumulative `1935 MiB`) while leaving `113 MiB` headroom
+    under the cap whenever live memory exceeds the safety floor. -/
+theorem razr_default_preload_fits_bank0_and_bank1 :
+    2048 ≤ defaultRazrPreloadLimitMiB ∧
+    preloadTotal? 0 (1399 * 1048576) (some 4600) (some defaultRazrPreloadLimitMiB) = some 1399 ∧
+    preloadTotal? 1399 (536 * 1048576) (some 3200) (some defaultRazrPreloadLimitMiB) = some 1935 := by
+  decide
+
 end LeanInfer.Contracts
