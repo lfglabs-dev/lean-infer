@@ -302,7 +302,7 @@ static uint32_t cdsp_m_threshold(void) {
     for (const char *p = env; *p; ++p) {
         if (*p < '0' || *p > '9') return 4u;
         v = v * 10u + (uint32_t)(*p - '0');
-        if (v > 64u) return 4u;
+        if (v > 4096u) return 4u;
     }
     return (v < 1u) ? 4u : v;
 }
@@ -1727,6 +1727,7 @@ LEAN_EXPORT lean_obj_res linfer_bank_gemm(uint64_t cdsp_h64, uint64_t src_bank_i
     const float *x_in = (const float *)lean_sarray_cptr(x_obj);
 
     if (cdsp_h64 != 0 && b->is_rpcmem && fmt_tag <= 3u &&
+        m_tokens >= cdsp_m_threshold() &&
         (uint64_t)rows * cols >= 4194304ULL && cdsp_bind() == 0) {
         const char *opt = getenv("LINFER_CDSP_BATCH");
         int batched = (opt && !strcmp(opt, "1")) || m_tokens >= 3u;
