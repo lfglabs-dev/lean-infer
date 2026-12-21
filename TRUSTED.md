@@ -74,9 +74,9 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 `c/linfer_backend_cpu.h`, 23 lines, fnv1a64=0xf29f190f1eaec37d
 `c/linfer_backend_cdsp.h`, 25 lines, fnv1a64=0x95904146ae26eb19
 `c/linfer_backend_cuda.h`, 30 lines, fnv1a64=0xea0703cc0d3b9360
-`c/linfer_backend_amx.h`, 30 lines, fnv1a64=0x722df163aaf1159b
-`c/linfer_backend_ane.h`, 31 lines, fnv1a64=0xad026731b81a16f7
-`c/linfer_backend_gpu.h`, 30 lines, fnv1a64=0x8accc98f3d5268ea
+`c/linfer_backend_amx.h`, 209 lines, fnv1a64=0xe11fee579349e2db
+`c/linfer_backend_ane.h`, 128 lines, fnv1a64=0x39bb25e13fdbbb06
+`c/linfer_backend_gpu.h`, 49 lines, fnv1a64=0x967a2b031c8b4555
 `LeanInfer/Host/OdirectFfi.lean`, 116 lines, fnv1a64=0xc7e67ceaafb410f8
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
@@ -209,6 +209,7 @@ parity in a standalone Linux executable.
 
 `tests/expert_dsp.c`, 254 lines, fnv1a64=0xca0c446fcc8d253a
 `tests/backend_vtable.c`, 33 lines, fnv1a64=0x81262bcbfb74dd3d
+`tests/apple_silicon.c`, 87 lines, fnv1a64=0x3fa8e1460d5fc386
 
 `tests/expert_dsp.sh` compares the exported host and CDSP expert paths
 using the scalar skeleton behind a mock provider in an isolated executable.

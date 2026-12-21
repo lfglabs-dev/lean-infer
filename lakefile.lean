@@ -43,10 +43,15 @@ lean_lib «LeanInferCpu» where
   roots := #[`LeanInferCpu]
   globs := #[.one `LeanInferCpu, .submodules `LeanInfer.Cpu]
 
-/-- Opt-in Apple Metal 3.0 inference backend plugin hook (`lake build LeanInferMetal`). -/
+/-- Opt-in Apple Metal 3.0 / Vulkan compute inference backend plugin hook (`lake build LeanInferMetal`). -/
 lean_lib «LeanInferMetal» where
   roots := #[`LeanInferMetal]
   globs := #[.one `LeanInferMetal, .submodules `LeanInfer.Metal]
+
+/-- Opt-in Apple ANE Linux `/dev/accel/accel*` backend plugin (`lake build LeanInferAne`). -/
+lean_lib «LeanInferAne» where
+  roots := #[`LeanInferAne]
+  globs := #[.one `LeanInferAne, .submodules `LeanInfer.Ane]
 
 /-- Opt-in NVIDIA CUDA PTX 8.0 inference backend plugin hook (`lake build LeanInferCuda`). -/
 lean_lib «LeanInferCuda» where
