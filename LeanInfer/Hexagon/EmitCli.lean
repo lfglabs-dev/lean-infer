@@ -1,4 +1,5 @@
 import LeanInfer.Targets.TargetProfile
+import LeanInfer.Targets.SealedEmit
 import LeanInfer.Planner.SramArena
 import LeanInfer.Contracts.VtcmMoe
 import LeanInfer.Contracts.DeltaNet
@@ -27,7 +28,9 @@ def renderQwen4HexagonLayerLL : Option String := do
     4
     512
     1277952
-  pure (ppModule mod)
+  match sealEmitToken .cdspHexagon TargetProfile.sm8750HexagonV79 "qwen4_fused_layer" arena.totalBytes (ppModule mod) with
+  | .ok tok => pure tok.emit
+  | .error _ => none
 
 /-- Qwen4 MoE geometry: 8 MB VTCM, two 2 MB slots, top-8, hidden 2048, interm 512, batch 8.
     Matches `VtcmMoeProofs.qwen4MoeCfg`. BF16 (`elemBytes = 2`), `alignUp128`:
@@ -79,7 +82,9 @@ def renderQwen4DeltaNetLL : Option String := do
   if !isFreestandingHexagonModule TargetProfile.sm8750HexagonV79 cdspLeafExterns mod then
     none
   else
-    pure (ppModule mod)
+    match sealEmitToken .cdspHexagon TargetProfile.sm8750HexagonV79 "qwen4_deltanet" qwen4DeltaNetCfg.vtcmTotalBytes (ppModule mod) with
+    | .ok tok => pure tok.emit
+    | .error _ => none
 
 /-- Qwen4 QSA: 10 layers, 16 Q heads, 2 KV heads, `headDim = 256`, `ropeDim = 64`,
     block-4, top-512. Matches `QsaFlashProofs.qwen4QsaCfg`. -/
@@ -117,7 +122,9 @@ def renderQwen4QsaLL : Option String := do
   if !isFreestandingHexagonModule TargetProfile.sm8750HexagonV79 cdspLeafExterns mod then
     none
   else
-    pure (ppModule mod)
+    match sealEmitToken .cdspHexagon TargetProfile.sm8750HexagonV79 "qwen4_qsa" qwen4QsaCfg.vtcmTotalBytes (ppModule mod) with
+    | .ok tok => pure tok.emit
+    | .error _ => none
 
 def renderQwen4MoePingPongLL : Option String := do
   let mod ← lowerMoePingPongModule TargetProfile.sm8750HexagonV79 qwen4MoeCfg qwen4MoeIds
@@ -125,7 +132,9 @@ def renderQwen4MoePingPongLL : Option String := do
   if !isFreestandingHexagonModule TargetProfile.sm8750HexagonV79 cdspLeafExterns mod then
     none
   else
-    pure (ppModule mod)
+    match sealEmitToken .cdspHexagon TargetProfile.sm8750HexagonV79 "qwen4_moe" qwen4MoeCfg.vtcmTotalBytes (ppModule mod) with
+    | .ok tok => pure tok.emit
+    | .error _ => none
 
 end LeanInfer.Hexagon
 
