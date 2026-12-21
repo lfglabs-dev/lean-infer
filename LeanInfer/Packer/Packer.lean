@@ -1,4 +1,5 @@
 import LeanInfer.Packer.Safetensors
+import LeanInfer.Packer.HessianMixedPrecision
 
 /-!
 # `LeanInfer.Packer.Packer` — Wave 2 offline packer core (`BF16 + Hessian → .linfer`)

@@ -130,6 +130,13 @@ private def seqMixWeightBytes (h : Nat) : SequenceMixOp → Nat
   | .denseCausalAttn nq nkv hd fmt =>
     fmt.tiledBytes h (nq * hd) + 2 * fmt.tiledBytes h (nkv * hd) + fmt.tiledBytes (nq * hd) h
 
+  | .windowedCausalAttn nq nkv hd _ _ fmt =>
+    fmt.tiledBytes h (nq * hd) + 2 * fmt.tiledBytes h (nkv * hd) + fmt.tiledBytes (nq * hd) h
+  | .multiLatentAttn nh qr kr nd rd vd fmt =>
+    fmt.tiledBytes h qr + fmt.tiledBytes qr (nh * (nd + rd)) +
+    fmt.tiledBytes h (kr + rd) + fmt.tiledBytes kr (nh * (nd + vd)) +
+    fmt.tiledBytes (nh * vd) h
+
 private def hcBridgeBytes (h streams lowRank : Nat) : Nat :=
   if streams ≤ 1 || lowRank == 0 then 0
   else
@@ -155,7 +162,7 @@ private def layerWeightDescriptors (l : LayerBlock) : List WeightTensorDesc :=
       let shared := 3 * sFmt.tiledBytes h si
       let oneExpert := 3 * rFmt.tiledBytes h ei
       (router + shared, nExp * oneExpert)
-    | .denseSwiGlu h i fmt =>
+    | .denseSwiGlu h i fmt | .denseGeGlu h i fmt =>
       (3 * fmt.tiledBytes h i, 0)
   let base : List WeightTensorDesc := [
     { name := s!"blk.{l.layerIdx}.seq_and_hc",        layerIdx := l.layerIdx, byteLen := seqBytes + pleProjBytes },

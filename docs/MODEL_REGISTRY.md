@@ -1,0 +1,119 @@
+# Declarative model plugins and packing policies
+
+Import `LeanInfer.Models.Registry` (also exported by `LeanInfer`) and call
+`lookupModel id : Option ModelPlugin`. A plugin's `arch` is the existing
+`ModelArchSpec` / `LayerBlock` / `SequenceMixOp` / `ChannelMixOp` IR. Unknown ids
+return `none`. `validateRegistry` checks canonical id uniqueness, metadata,
+architecture validity, consecutive layer indices, normalization mode, and operator
+shape constraints. Adding a plugin requires no changes to registry consumers.
+
+| Canonical id | Layers | Width | Decoder operators |
+| --- | ---: | ---: | --- |
+| `qwen3-8b` | 36 | 4096 | GQA, dense SwiGLU |
+| `qwen4-35b-a3b-engram20b-mtp` | 40 + MTP | 2048 × 4 streams | Existing DeltaNet/QSA, MoE, Engram |
+| `llama-3-8b` | 32 | 4096 | GQA, dense SwiGLU |
+| `llama-4-scout` | 48 | 5120 | GQA with interleaved RoPE/NoPE, 16-expert top-1 MoE + shared |
+| `deepseek-v3` | 61 | 7168 | MLA; 3 dense layers, then 256-expert top-8 MoE + shared |
+| `gemma-3-4b` | 34 | 2560 | 5 local / 1 global attention pattern, GeGLU |
+
+Width validation retains all legacy power-of-two widths and additionally accepts
+positive multiples of 64. `model_valid_legacy_compatible` proves preservation of
+the previous validity contract, including small diagnostic widths.
+
+Architecture geometry was checked against these Hugging Face `config.json`
+revisions (the mirrors provide public configs for gated upstream models):
+
+| Config source | Revision |
+| --- | --- |
+| `Qwen/Qwen3-8B` | `b968826d9c46dd6066d109eabc6255188de91218` |
+| `deepseek-ai/DeepSeek-V3` | `e815299b0bcbac849fa540c768ef21845365c9eb` |
+| `NousResearch/Meta-Llama-3-8B` | `315b20096dc791d381d514deb5f8bd9c8d6d3061` |
+| `unsloth/Llama-4-Scout-17B-16E-Instruct` | `afd8e498c87bda51c7ea8ec68ea2f7c066e6340b` |
+| `unsloth/gemma-3-4b-pt` | `52aba93981c6ad7712b030eb6dd496ece1d279d6` |
+
+Qwen4 retains the existing specification and provenance. Quantization choices
+are compiler policy, not properties of the original checkpoints. These specs
+cover decoder geometry. Tokenizers, vision encoders, complete normalization and
+RoPE numerics, Q/K normalization, router scoring/grouping, training auxiliary
+heads, and backend execution support are outside this IR's current scope.
+
+## Layout plans
+
+`planLayoutTranscode source target precision tiles` returns a pure plan for
+canonical 64×64 tiles. The HMX layout is four row-major 32×32 subtiles in quadrant
+order. The other interchange layouts transpose into lane widths 8 (NEON),
+4 (I8MM), 64 (AMX), 16 (PTX), and 64 (ANE). These are explicit compiler storage
+conventions; they do not claim compatibility with opaque vendor tensor ABIs.
+
+`destination` maps a source physical element to its target offset;
+`destinationBit` gives its bit address. `transcodeElements` is the executable
+functional reference on arbitrary element types. INT4 uses packed nibbles,
+INT8 bytes, FP16 two-byte elements. A transcode keeps precision fixed; ANE admits
+FP16 and INT4. Payload plus canonical group-64 FP16 scales occupies 2176, 4224,
+or 8192 bytes per tile, all 128-byte aligned. Scales retain logical group order
+and consumers locate the group through the layout decoder. Native byte-buffer
+materialization and vendor kernel adapters remain separate from this plan API.
+
+## Hessian allocation
+
+Import `LeanInfer.Packer` or `LeanInfer.Packer.HessianMixedPrecision`.
+`allocateMixedPrecision layers budget` uses nonnegative fixed-point
+`hessianTrace * sensitivity` scores, sorted in descending order. It reserves
+all layer minima, then funds score-driven promotions from remaining capacity.
+Layer ids survive sorting. Ties are allowed. The policy is deterministic and
+may leave budget unused; it does not claim optimal quantization error.
+
+Budgets are rational average bits, weighted by layer parameter counts:
+
+```
+allocationCost * denominator ≤ numerator * totalParameters
+```
+
+Metadata/scales do not enter this parameter-bit budget. Each layer has explicit
+integer bounds from 2 through 8 bits; its minimum must have an existing codec.
+Promotions round down to a supported width: 2, 3, 4, or 8. `mixedPrecision_supported`
+proves every returned width has a codec. The policy is declarative; applying it
+to actual checkpoint tensors remains an offline packer integration step. Invalid
+bounds, unsupported minima, zero elements, duplicate layer ids,
+zero budget denominators, and infeasible minima return `none`.
+
+A reachable trace is `calibrationExample` with 64 high-score parameters and 128
+zero-score parameters: a 3-bit average budget returns widths `[4, 2]`, whose
+weighted cost is `512 ≤ 576 = 3 × 192`. The remaining budget cannot fund the next
+supported width (8). A 1-bit budget is rejected.
+
+## Human Spec Card
+
+- Repository: `lfglabs-dev/lean-infer`; sync commit:
+  `efbe2ab9b1c786a3a2f7f5a42ca8e6d37cbe2103`.
+- Covered files: `IR/BlockGraph.lean`, `Models/{Llama,DeepSeekV3,Gemma,Registry}.lean`,
+  `Models/Qwen4.lean`, `Pack/LayoutTranscode.lean`,
+  `Packer/HessianMixedPrecision.lean`, `Proofs/ModelRegistryProofs.lean`, and the
+  Core, proofs, packer, and packer-audit import roots.
+- **Kernel-checked:** `modelRegistry_valid`, `registered_models_valid`,
+  `lookupModel_sound`, and `model_valid_legacy_compatible` establish registry
+  validation, lookup soundness, and legacy validity preservation.
+- **Kernel-checked:** `layout_decode_encode`, `layout_encode_decode`,
+  `transcode_destination_roundTrip`, and `transcode_inverse` establish a
+  bijection and tensor round trips for every layout pair and tile count.
+  `transcode_tensor_inverse`, `transcode_scales_preserved`, `transcode_bit_bounds`,
+  `transcode_no_alias`, `transcode_bytes_elements`, and `transcode_128B_aligned`
+  cover bounded codes, scales, nonaliasing, and storage invariants.
+- **Kernel-checked:** `allocateExtras_bounds`, `allocateExtras_cost`, and
+  `mixedPrecision_sound` establish bounds and the weighted rational budget.
+  `mixedPrecision_preserves_layers` prevents dropping/duplicating inputs;
+  `mixedPrecision_priority` establishes Hessian priority order, and
+  `mixedPrecision_supported` establishes codec availability.
+- **Mutant-refuted / regression witnesses:** duplicate registry ids, zero hidden
+  width, unsupported ANE INT8, duplicate calibration ids, infeasible minima,
+  zero denominator, and an unbounded-promotion mutant that exceeds the budget.
+  `hmx_quadrants` pins two nonidentity HMX basis mappings.
+- **Source-derived:** checkpoint geometry at the config revisions above.
+  Config correspondence is not a kernel theorem.
+- **Unchecked / outside scope:** checkpoint loading, complete model numerical
+  semantics, native device ABIs, bitstream materialization, checkpoint policy application,
+  Float calibration accuracy, quantization quality, and optimality. No hardware
+  execution or end-to-end equivalence is claimed.
+
+All new proofs use the Lean kernel; the existing aggregate axiom audit checks
+their transitive closure. Core imports neither `Lean` nor proof modules.

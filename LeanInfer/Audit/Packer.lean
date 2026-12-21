@@ -1,3 +1,4 @@
+import LeanInfer.Packer
 import LeanInfer.Packer.PackCli
 import LeanInfer.Proofs.AuditCore
 

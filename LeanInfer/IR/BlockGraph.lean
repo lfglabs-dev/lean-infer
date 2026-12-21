@@ -109,6 +109,14 @@ inductive SequenceMixOp where
       (numKvHeads : Nat)
       (headDim    : Nat)
       (projQuant  : QuantFormat)
+  /-- MLA keeps the compressed KV latent and decoupled RoPE dimensions explicit. -/
+  | multiLatentAttn
+      (numHeads qLoraRank kvLoraRank qkNopeDim qkRopeDim valueDim : Nat)
+      (projQuant : QuantFormat)
+  /-- `window = 0` denotes global attention; `useRope = false` models Scout NoPE. -/
+  | windowedCausalAttn
+      (numQHeads numKvHeads headDim window : Nat) (useRope : Bool)
+      (projQuant : QuantFormat)
   deriving Repr, DecidableEq, Inhabited, BEq
 
 /-- Feed-forward / Mixture-of-Experts operator kind inside a decoder block. -/
@@ -128,6 +136,7 @@ inductive ChannelMixOp where
       (hiddenDim : Nat)
       (intermDim : Nat)
       (quant     : QuantFormat)
+  | denseGeGlu (hiddenDim intermDim : Nat) (quant : QuantFormat)
   deriving Repr, DecidableEq, Inhabited, BEq
 
 /-- Auxiliary external-memory n-gram lookup (`per_layer_token_embd.weight`, 20.48B Engram):
@@ -195,10 +204,12 @@ def numLayers (m : ModelArchSpec) : Nat :=
 def isPowerOfTwo (n : Nat) : Bool :=
   decide (0 < n) && (n &&& (n - 1) == 0)
 
+/-- Preserve legacy power-of-two widths (including tiny fixtures) and admit
+    positive 64-aligned widths used by Llama4, DeepSeek and Gemma. -/
 def isValid (m : ModelArchSpec) : Bool :=
   decide (0 < m.vocabSize) &&
   decide (0 < m.residualStreams) &&
-  isPowerOfTwo m.hiddenDim &&
+  (isPowerOfTwo m.hiddenDim || decide (0 < m.hiddenDim ∧ m.hiddenDim % 64 = 0)) &&
   decide (0 < m.layers.length) &&
   m.layers.all (fun l =>
     l.hiddenDim == m.hiddenDim &&
