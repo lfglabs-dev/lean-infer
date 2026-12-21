@@ -77,8 +77,22 @@ target linfer_host_shim_o pkg : FilePath := do
   let oFile := pkg.buildDir / "c" / "linfer_host_shim.o"
   let srcJob ← inputTextFile <| pkg.dir / "c" / "linfer_host_shim.c"
   let header ← inputTextFile <| pkg.dir / "c" / "linfer_bridge.h"
+  let bCore ← inputTextFile <| pkg.dir / "c" / "linfer_backend.h"
+  let bCpu ← inputTextFile <| pkg.dir / "c" / "linfer_backend_cpu.h"
+  let bCdsp ← inputTextFile <| pkg.dir / "c" / "linfer_backend_cdsp.h"
+  let bCuda ← inputTextFile <| pkg.dir / "c" / "linfer_backend_cuda.h"
+  let bAmx ← inputTextFile <| pkg.dir / "c" / "linfer_backend_amx.h"
+  let bAne ← inputTextFile <| pkg.dir / "c" / "linfer_backend_ane.h"
+  let bGpu ← inputTextFile <| pkg.dir / "c" / "linfer_backend_gpu.h"
   let leanIncludeDir ← getLeanIncludeDir
-  let src := srcJob.zipWith (fun src _ => src) header
+  let src := ((((((srcJob.zipWith (fun src _ => src) header)
+    |>.zipWith (fun src _ => src) bCore)
+    |>.zipWith (fun src _ => src) bCpu)
+    |>.zipWith (fun src _ => src) bCdsp)
+    |>.zipWith (fun src _ => src) bCuda)
+    |>.zipWith (fun src _ => src) bAmx)
+    |>.zipWith (fun src _ => src) bAne
+    |>.zipWith (fun src _ => src) bGpu
   let flags := #["-O3", "-pthread", "-fPIC", "-Wall", "-Wextra", "-Werror"]
   if (get_config? linferCuda) == some "1" then
     let driver ← inputTextFile <| pkg.dir / "cuda" / "driver.h"
