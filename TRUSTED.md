@@ -69,7 +69,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 3200 lines, fnv1a64=0xa5dca75e05ce4e23
+`c/linfer_host_shim.c`, 3204 lines, fnv1a64=0x78686526ac235142
 `c/linfer_backend.h`, 107 lines, fnv1a64=0x1c1ddc7cd018a46b
 `c/linfer_backend_cpu.h`, 23 lines, fnv1a64=0xf29f190f1eaec37d
 `c/linfer_backend_cdsp.h`, 25 lines, fnv1a64=0x95904146ae26eb19

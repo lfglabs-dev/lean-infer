@@ -1736,8 +1736,12 @@ LEAN_EXPORT lean_obj_res linfer_bank_gemm(uint64_t cdsp_h64, uint64_t src_bank_i
         static uint64_t vk_min_e = 0ULL;
         if (!vk_min_e) {
             const char *ev = getenv("LINFER_VULKAN_MIN_ELEMS");
-            unsigned long long v = (ev && ev[0]) ? strtoull(ev, NULL, 10) : 67108864ULL;
-            vk_min_e = (v >= 1048576ULL) ? (uint64_t)v : 1048576ULL;
+            uint64_t v = 67108864ULL;
+            if (ev && ev[0] >= '0' && ev[0] <= '9') {
+                v = 0ULL;
+                for (const char *p = ev; *p >= '0' && *p <= '9'; ++p) v = v * 10ULL + (uint64_t)(*p - '0');
+            }
+            vk_min_e = (v >= 1048576ULL) ? v : 1048576ULL;
         }
         if ((uint64_t)rows * cols >= vk_min_e) {
             uint32_t slot = (uint32_t)(b - g_banks);
