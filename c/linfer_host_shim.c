@@ -913,7 +913,6 @@ LEAN_EXPORT lean_obj_res linfer_bank_open(b_lean_obj_arg path, uint64_t file_off
             g_banks[i] = (LinferBank){ 1, 0, paged ? 1 : 0, is_rpc, fd, g, 0u, ptr, file_off, byte_len, fsz, NULL };
             uint64_t hid = ((uint64_t)g << 16) | (i + 1u);
             pthread_mutex_unlock(&g_bank_mu);
-            if (!paged && ptr) linfer_vk_register_bank(i, ptr, (size_t)byte_len);
             return lean_io_result_mk_ok(lean_box_uint64(hid));
         }
     }
@@ -1733,13 +1732,26 @@ LEAN_EXPORT lean_obj_res linfer_bank_gemm(uint64_t cdsp_h64, uint64_t src_bank_i
     float *y_out = (float *)lean_sarray_cptr(y_ba);
     const float *x_in = (const float *)lean_sarray_cptr(x_obj);
 
-    if (linfer_vk_enabled() && !b->paged && fmt_tag <= 3u &&
-        (uint64_t)rows * cols >= 1048576ULL) {
-        if (linfer_vk_bank_gemm((uint32_t)(b - g_banks), cdsp_fmt,
-                                (had_block == 64u && fmt_tag <= 2u) ? 64u : 0u,
-                                m_tokens, rows, cols, in_bank_off, x_in, y_out) == 0) {
-            free(tmp_w); bank_release(b);
-            return lean_io_result_mk_ok(y_ba);
+    if (linfer_vk_enabled() && !b->paged && fmt_tag <= 3u) {
+        static uint64_t vk_min_e = 0ULL;
+        if (!vk_min_e) {
+            const char *ev = getenv("LINFER_VULKAN_MIN_ELEMS");
+            uint64_t v = 67108864ULL;
+            if (ev && ev[0] >= '0' && ev[0] <= '9') {
+                v = 0ULL;
+                for (const char *p = ev; *p >= '0' && *p <= '9'; ++p) v = v * 10ULL + (uint64_t)(*p - '0');
+            }
+            vk_min_e = (v >= 1048576ULL) ? v : 1048576ULL;
+        }
+        if ((uint64_t)rows * cols >= vk_min_e) {
+            uint32_t slot = (uint32_t)(b - g_banks);
+            linfer_vk_register_bank(slot, b->ptr, (size_t)b->byte_len);
+            if (linfer_vk_bank_gemm(slot, cdsp_fmt,
+                                    (had_block == 64u && fmt_tag <= 2u) ? 64u : 0u,
+                                    m_tokens, rows, cols, in_bank_off, x_in, y_out) == 0) {
+                free(tmp_w); bank_release(b);
+                return lean_io_result_mk_ok(y_ba);
+            }
         }
     }
 

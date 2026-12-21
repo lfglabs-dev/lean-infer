@@ -255,7 +255,76 @@ static void gemm_run_slice(GemmJob *j) {
         HVX_Vector m1_lo = *(const HVX_Vector *)g_hvx_bmask[2], m1_hi = *(const HVX_Vector *)g_hvx_bmask[3];
         uint32_t bits = j->bits, group_bytes = j->group_bytes, plane_bytes = j->plane_bytes;
         int aligned8 = (((uintptr_t)j->w_bytes & 7u) == 0u);
-        for (uint32_t r = j->r_begin; r < j->r_end; r += 2u) {
+        uint32_t r = j->r_begin;
+        for (; r + 4u <= j->r_end; r += 4u) {
+            uint32_t rt = r >> 6, lr = r & 63u;
+            float a0[8], a1[8], a2[8], a3[8];
+            for (uint32_t m = 0; m < m_blk; m++) a0[m] = a1[m] = a2[m] = a3[m] = 0.f;
+            for (uint32_t cg = 0; cg < col_tiles; cg++) {
+                const uint8_t *st = j->w_bytes + (size_t)(rt * col_tiles + cg) * total_st;
+                const uint8_t *gp0 = st + lr * group_bytes, *gp1 = gp0 + group_bytes;
+                const uint8_t *gp2 = gp1 + group_bytes, *gp3 = gp2 + group_bytes;
+                const uint8_t *sp = st + plane_bytes + lr * 2u;
+                float s0 = fp16_fast(read_u16_le(sp)), s1 = fp16_fast(read_u16_le(sp + 2u));
+                float s2 = fp16_fast(read_u16_le(sp + 4u)), s3 = fp16_fast(read_u16_le(sp + 6u));
+                HVX_Vector vla = HVX(lvsplatb)(0), vlb = HVX(lvsplatb)(0);
+                for (uint32_t p = bits; p-- > 0u; ) {
+                    uint32_t r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h;
+                    if (__builtin_expect(aligned8, 1)) {
+                        uint64_t d0 = *(const uint64_t *)(const void *)(gp0 + 8u * p);
+                        uint64_t d1 = *(const uint64_t *)(const void *)(gp1 + 8u * p);
+                        uint64_t d2 = *(const uint64_t *)(const void *)(gp2 + 8u * p);
+                        uint64_t d3 = *(const uint64_t *)(const void *)(gp3 + 8u * p);
+                        r0l = (uint32_t)d0; r0h = (uint32_t)(d0 >> 32);
+                        r1l = (uint32_t)d1; r1h = (uint32_t)(d1 >> 32);
+                        r2l = (uint32_t)d2; r2h = (uint32_t)(d2 >> 32);
+                        r3l = (uint32_t)d3; r3h = (uint32_t)(d3 >> 32);
+                    } else {
+                        __builtin_memcpy(&r0l, gp0 + 8u * p, 4u); __builtin_memcpy(&r0h, gp0 + 8u * p + 4u, 4u);
+                        __builtin_memcpy(&r1l, gp1 + 8u * p, 4u); __builtin_memcpy(&r1h, gp1 + 8u * p + 4u, 4u);
+                        __builtin_memcpy(&r2l, gp2 + 8u * p, 4u); __builtin_memcpy(&r2h, gp2 + 8u * p + 4u, 4u);
+                        __builtin_memcpy(&r3l, gp3 + 8u * p, 4u); __builtin_memcpy(&r3h, gp3 + 8u * p + 4u, 4u);
+                    }
+                    HVX_Vector va0 = HVX(vor)(HVX(vand)(HVX(lvsplatw)((int)r0l), m0_lo),
+                                              HVX(vand)(HVX(lvsplatw)((int)r0h), m0_hi));
+                    HVX_Vector va1 = HVX(vor)(HVX(vand)(HVX(lvsplatw)((int)r1l), m1_lo),
+                                              HVX(vand)(HVX(lvsplatw)((int)r1h), m1_hi));
+                    HVX_Vector vb0 = HVX(vor)(HVX(vand)(HVX(lvsplatw)((int)r2l), m0_lo),
+                                              HVX(vand)(HVX(lvsplatw)((int)r2h), m0_hi));
+                    HVX_Vector vb1 = HVX(vor)(HVX(vand)(HVX(lvsplatw)((int)r3l), m1_lo),
+                                              HVX(vand)(HVX(lvsplatw)((int)r3h), m1_hi));
+                    HVX_Vector ba = HVX(vminub)(HVX(vor)(va0, va1), vone);
+                    HVX_Vector bb = HVX(vminub)(HVX(vor)(vb0, vb1), vone);
+                    if (p + 1u == bits) { vla = ba; vlb = bb; }
+                    else {
+                        vla = HVX(vaddb)(HVX(vaddb)(vla, vla), ba);
+                        vlb = HVX(vaddb)(HVX(vaddb)(vlb, vlb), bb);
+                    }
+                }
+                for (uint32_t m = 0; m < m_blk; m++) {
+                    size_t idx = (size_t)m * col_tiles + cg;
+                    HVX_Vector vx = j->v_seq4[idx];
+                    HVX_Vector da = HVX(vrmpybusv)(vla, vx);
+                    HVX_Vector db = HVX(vrmpybusv)(vlb, vx);
+                    uint32_t rk = 32u;
+                    da = HVX(vaddw)(da, HVX(vror)(da, rk)); db = HVX(vaddw)(db, HVX(vror)(db, rk)); rk = 16u;
+                    da = HVX(vaddw)(da, HVX(vror)(da, rk)); db = HVX(vaddw)(db, HVX(vror)(db, rk)); rk = 8u;
+                    da = HVX(vaddw)(da, HVX(vror)(da, rk)); db = HVX(vaddw)(db, HVX(vror)(db, rk)); rk = 4u;
+                    da = HVX(vaddw)(da, HVX(vror)(da, rk)); db = HVX(vaddw)(db, HVX(vror)(db, rk));
+                    float xs = j->xs_all[idx], bs = j->bias_all[idx];
+                    a0[m] += s0 * ((float)HVX(extractw)(da, 0)  * xs + bs);
+                    a1[m] += s1 * ((float)HVX(extractw)(da, 64) * xs + bs);
+                    a2[m] += s2 * ((float)HVX(extractw)(db, 0)  * xs + bs);
+                    a3[m] += s3 * ((float)HVX(extractw)(db, 64) * xs + bs);
+                }
+            }
+            for (uint32_t m = 0; m < m_blk; m++) {
+                float *ym = j->y_out + (size_t)m * j->out_stride;
+                if (j->accum) { ym[r] += a0[m]; ym[r+1u] += a1[m]; ym[r+2u] += a2[m]; ym[r+3u] += a3[m]; }
+                else          { ym[r]  = a0[m]; ym[r+1u]  = a1[m]; ym[r+2u]  = a2[m]; ym[r+3u]  = a3[m]; }
+            }
+        }
+        for (; r < j->r_end; r += 2u) {
             uint32_t rt = r >> 6, lr = r & 63u;
             float a0[8], a1[8];
             for (uint32_t m = 0; m < m_blk; m++) a0[m] = a1[m] = 0.f;
