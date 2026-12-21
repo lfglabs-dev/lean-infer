@@ -276,6 +276,14 @@ static void linfer_dmabuf_sync_write_end(int fd) {
 static void linfer_dmabuf_sync_write_end(int fd) { (void)fd; }
 #endif
 
+#include "linfer_backend.h"
+#include "linfer_backend_cpu.h"
+#include "linfer_backend_cdsp.h"
+#include "linfer_backend_cuda.h"
+#include "linfer_backend_amx.h"
+#include "linfer_backend_ane.h"
+#include "linfer_backend_gpu.h"
+
 static pthread_mutex_t rpc_mu = PTHREAD_MUTEX_INITIALIZER;
 static const char *bridge_path;
 static struct {
@@ -1007,6 +1015,12 @@ static int g_use_avx2 = 0;
 static pthread_once_t g_gemm_once = PTHREAD_ONCE_INIT;
 
 static void gemm_init_once(void) {
+    (void)linfer_backend_register(&g_linfer_backend_cpu);
+    (void)linfer_backend_register(&g_linfer_backend_cdsp);
+    (void)linfer_backend_register(&g_linfer_backend_cuda);
+    (void)linfer_backend_register(&g_linfer_backend_amx);
+    (void)linfer_backend_register(&g_linfer_backend_ane);
+    (void)linfer_backend_register(&g_linfer_backend_gpu);
     for (uint32_t b = 0; b < 256u; b++) {
         uint64_t v = 0;
         for (uint32_t j = 0; j < 8u; j++) v |= (uint64_t)((b >> j) & 1u) << (8u * j);

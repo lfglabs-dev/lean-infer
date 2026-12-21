@@ -2,6 +2,7 @@ import LeanInfer.Contracts.BankPreload
 import LeanInfer.Contracts.CdspDispatch
 import LeanInfer.IR.BlockGraph
 import LeanInfer.Targets.TargetProfile
+import LeanInfer.Targets.AcceleratorBackend
 import LeanInfer.Planner.SramArena
 import LeanInfer.Planner.VaBanks
 import LeanInfer.Planner.DirectIo
