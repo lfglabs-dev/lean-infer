@@ -69,14 +69,14 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 3180 lines, fnv1a64=0x2c59c1ffd0d8cfe7
+`c/linfer_host_shim.c`, 3192 lines, fnv1a64=0x48883d9d695b131d
 `c/linfer_backend.h`, 107 lines, fnv1a64=0x1c1ddc7cd018a46b
 `c/linfer_backend_cpu.h`, 23 lines, fnv1a64=0xf29f190f1eaec37d
 `c/linfer_backend_cdsp.h`, 25 lines, fnv1a64=0x95904146ae26eb19
 `c/linfer_backend_cuda.h`, 30 lines, fnv1a64=0xea0703cc0d3b9360
 `c/linfer_backend_amx.h`, 209 lines, fnv1a64=0x1b09d601569856a1
 `c/linfer_backend_ane.h`, 128 lines, fnv1a64=0x39bb25e13fdbbb06
-`c/linfer_backend_gpu.h`, 49 lines, fnv1a64=0x967a2b031c8b4555
+`c/linfer_backend_gpu.h`, 667 lines, fnv1a64=0xfeea17cea0a94073
 `LeanInfer/Host/OdirectFfi.lean`, 116 lines, fnv1a64=0xc7e67ceaafb410f8
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
