@@ -53,6 +53,8 @@ extern int32_t linfer_cdsp_qsa_block4_flash(void *vtcm, void *kv, void *cs, void
 static volatile uint32_t g_dma_calls, g_hmx_calls, g_hvx_calls, g_probe_dry_run;
 static int g_power_init, g_pool_mu, g_leaf_mu;
 static uint64_t g_pwr_ctx;
+static void *g_vtcm_cached;
+static size_t g_vtcm_cached_bytes;
 static float g_x_fallback[4096], g_xs_fallback[64], g_bias_fallback[64];
 static HVX_Vector g_veven_fb[64], g_vodd_fb[64], g_vseq_fb[64];
 static float g_leaf_x[8 * 4096], g_leaf_y[8 * 4096], g_leaf_tmp[4096];
@@ -919,16 +921,35 @@ static int doorbell_moe_pairs_mapped(DoorbellState *db, const uint8_t *w_base, s
     return rc;
 }
 
+static void *acquire_cached_vtcm(size_t *out_bytes) {
+    spin_lock(&g_pool_mu);
+    if (!g_vtcm_cached && HAP_request_VTCM && HAP_release_VTCM) {
+        g_vtcm_cached = HAP_request_VTCM(8u << 20, 1u);
+        g_vtcm_cached_bytes = g_vtcm_cached ? (8u << 20) : 0u;
+    }
+    void *v = g_vtcm_cached;
+    *out_bytes = g_vtcm_cached_bytes;
+    spin_unlock(&g_pool_mu);
+    return v;
+}
+
+static void release_cached_vtcm_locked(void) {
+    if (g_vtcm_cached && HAP_release_VTCM) HAP_release_VTCM(g_vtcm_cached);
+    g_vtcm_cached = NULL;
+    g_vtcm_cached_bytes = 0u;
+}
+
 static int doorbell_step_mapped(DoorbellState *db, const uint8_t *w_base, size_t w_len,
                                 const uint8_t *x_buf, size_t x_len,
                                 uint8_t *y_buf, size_t y_len) {
     cdsp_vote_burst();
-    void *vtcm = (HAP_request_VTCM && HAP_release_VTCM) ? HAP_request_VTCM(8u << 20, 1u) : NULL;
-    size_t vtcm_bytes = vtcm ? (8u << 20) : 0u;
+    size_t vtcm_bytes = 0u;
+    void *vtcm = acquire_cached_vtcm(&vtcm_bytes);
     uint32_t seq = __atomic_load_n(&db->seq, __ATOMIC_ACQUIRE);
     uint32_t cmd = db->cmd;
     int rc = 0;
     if (cmd == 0xFFFFFFFFu) {
+        spin_lock(&g_pool_mu); release_cached_vtcm_locked(); spin_unlock(&g_pool_mu);
         doorbell_done(db, seq, 0u);
     } else if (cmd == 3u) {
         rc = doorbell_moe_pairs_mapped(db, w_base, w_len, x_buf, x_len, y_buf, y_len, vtcm, vtcm_bytes);
@@ -955,7 +976,6 @@ static int doorbell_step_mapped(DoorbellState *db, const uint8_t *w_base, size_t
             doorbell_done(db, seq, (uint32_t)rc);
         }
     }
-    if (vtcm && HAP_release_VTCM) HAP_release_VTCM(vtcm);
     return 0;
 }
 
@@ -1020,6 +1040,9 @@ int linfer_cdsp_skel_handle_invoke(uint64_t _h, uint32_t sc, remote_arg *pra) {
             g_mapped_banks[desc->slot].dsp_va = 0u;
             g_mapped_banks[desc->slot].bytes = 0u;
             g_mapped_banks[desc->slot].active = 0u;
+            uint32_t any_active = 0u;
+            for (uint32_t k = 0; k < BR_SLOTS; k++) any_active |= g_mapped_banks[k].active;
+            if (!any_active) release_cached_vtcm_locked();
             spin_unlock(&g_pool_mu);
             return 0;
         }
