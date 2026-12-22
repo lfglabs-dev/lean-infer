@@ -89,20 +89,29 @@ linfer-pack pack mixed.json model.safetensors imatrix.dat out.linfer
 linfer-pack verify mixed.json model.safetensors out.linfer 0.9
 ```
 
-`mix` changes only `fmt` and `hadBlock`. All routed experts of a layer form one
-unit because the runtime decodes them with one format and stride. Each other
-tiled tensor is its own unit. Tensors whose column count is not a multiple of 64
-keep their format, as do raw and page tensors. None of these count toward the
-budget. The score is the mean squared activation times the mean squared weight.
-An expert that calibration never routed to scores zero. Any other tensor without
-calibration data is an error.
+`mix` changes only `fmt` and `hadBlock`. A layer's `exp_gu` and `exp_dn` form one
+unit because the runtime decodes them with one format and rotation. Each other
+tiled tensor is its own unit. Widths 2, 3 and 4 use the 64-wide rotation and
+width 8 uses none, including for tensors that had another rotation before.
 
-`MixedPlanProofs` proves that `retarget?` preserves the source, name, layer, shape
-and expert index, and that every allocated width has a format. Grouping, scores
-and JSON output are covered by `linfer-pack selftest` only. The score ranks
-tensors and does not predict perplexity: measure any new mix with
-[QUALITY.md](QUALITY.md) before use. `mix` reads one safetensors file with 2-D
-tensors, like `pack`.
+The score is the mean squared activation per calibration token times the mean
+squared weight. An expert reached by few tokens counts for little, and one that
+was never reached counts for zero. This needs token counts, so `mix` takes the
+legacy matrix written by [CALIBRATION.md](CALIBRATION.md) and rejects GGUF ones.
+
+A tiled tensor without calibration data, such as the MTP layer, is reported,
+keeps its format and does not count toward the budget. A source that is missing
+from the checkpoint, has another shape, or has data for only some experts is an
+error.
+
+`MixedPlanProofs` proves properties of `retarget?`: it preserves the source,
+name, layer, shape and expert index, equal widths give equal format and rotation,
+and the rotation is 0 or 64. Scoring, grouping, the budget of the rewritten plan
+and JSON output are not proved; `linfer-pack selftest` exercises them. The score
+does not predict perplexity, and a unit too large for the remaining budget is left
+at its width, so the average can end below the budget. Measure any new mix with [QUALITY.md](QUALITY.md)
+before use. `mix` reads one safetensors file and accepts merged `[E, rows, cols]`
+experts. `pack` accepts 2-D sources only, so it cannot pack merged experts.
 
 ## Human Spec Card
 
@@ -133,7 +142,7 @@ tensors, like `pack`.
 - **Source-derived:** checkpoint geometry at the config revisions above.
   Config correspondence is not a kernel theorem.
 - **Unchecked / outside scope:** checkpoint loading, complete model numerical
-  semantics, native device ABIs, bitstream materialization,
+  semantics, native device ABIs, bitstream materialization, checkpoint policy application,
   Float calibration accuracy, quantization quality, and optimality. No hardware
   execution or end-to-end equivalence is claimed.
 

@@ -404,6 +404,25 @@ def readSafetensorFloats? (buf : ByteArray) (dataStart : Nat) (t : SafetensorInf
     | none => return none
   return some out
 
+/-- Mean of squares of `count` elements starting at element `first`, without building an array. -/
+def safetensorMeanSquare? (buf : ByteArray) (dataStart : Nat) (t : SafetensorInfo) (first count : Nat) :
+    Option Float := Id.run do
+  let width := (dtypeByteWidth? t.dtype).getD 0
+  if width == 0 || count == 0 then return none
+  if (first + count) * width > t.dataEnd - t.dataBegin || dataStart + t.dataEnd > buf.size then return none
+  let base := dataStart + t.dataBegin + first * width
+  let mut acc := 0.0
+  if t.dtype == "BF16" then
+    for i in [0:count] do
+      let v := bf16ToFloat (readU16LE buf (base + i * 2))
+      acc := acc + v * v
+  else
+    for i in [0:count] do
+      match decodeFloatAt? t.dtype buf (base + i * width) with
+      | some v => acc := acc + v * v
+      | none => return none
+  return some (acc / count.toFloat)
+
 /-! ## Importance-matrix (`imatrix`) readers -/
 
 /-- One importance-matrix entry: per-column mean squared activation statistics for a named tensor.

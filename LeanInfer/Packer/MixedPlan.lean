@@ -3,12 +3,12 @@ import LeanInfer.Packer.Packer
 /-!
 # `LeanInfer.Packer.MixedPlan` — apply `allocateMixedPrecision` to a pack plan
 
-Input: a pack plan, one error weight per quantized tensor and an average-bits budget.
+Input: a pack plan, a weight for each calibrated tensor and an average-bits budget.
 Output: the same plan with new tile formats. Names, sources, shapes and order do not change.
 
-The runtime decodes all routed experts of a layer with one format and one stride, so they form
-one allocation unit. Every other quantized tensor is its own unit. The weight is the mean squared
-activation times the mean squared weight. It ranks units; it does not predict perplexity.
+The runtime decodes a layer's `exp_gu` and `exp_dn` with one format and one rotation, so the pair
+is one allocation unit. Every other tiled tensor is its own unit. Tensors without a weight keep
+their format and stay outside the budget. Weights rank units; they do not predict perplexity.
 -/
 
 namespace LeanInfer.Packer
@@ -24,28 +24,29 @@ def quantFormatOfBits? : Nat → Option QuantFormat
   | 8 => some .hq8Tile
   | _ => none
 
-/-- Change only the format and rotation. HQ2/HQ3 need the 64-wide rotation, HQ4 keeps the
-    rotation it had and HQ8 has none. Fails when the shape cannot be rotated. -/
+/-- Rotation used for a width. The runtime has kernels for 0 and 64 only, and HQ8 is unrotated. -/
+def rotationOfBits (bits : Nat) : Nat := if bits == 8 then 0 else 64
+
+/-- Change only the format and rotation. Both depend on the width alone, so tensors retargeted
+    to one width always match. Fails when the shape cannot be rotated. -/
 def retarget? (e : PackPlanEntry) (bits : Nat) : Option PackPlanEntry :=
   match quantFormatOfBits? bits with
   | none => none
   | some fmt =>
-    if isHadamardRotatedQuant fmt then
-      if e.cols % 64 == 0 then
-        some { e with fmt := fmt, hadBlock := if e.hadBlock == 0 then 64 else e.hadBlock }
-      else none
-    else some { e with fmt := fmt, hadBlock := if allowsOptionalHadamardQuant fmt then e.hadBlock else 0 }
+    if e.cols % 64 == 0 then some { e with fmt := fmt, hadBlock := rotationOfBits bits } else none
 
 /-- Tensors the allocator may change: super-tiled and rotatable. -/
 def isMixable (e : PackPlanEntry) : Bool :=
   (tileFmtOfQuantFormat? e.fmt).isSome && e.cols % 64 == 0
 
-def isRoutedExpert (e : PackPlanEntry) : Bool :=
-  (e.name.splitOn ".routed_exps.").length > 1
+/-- Runtime names of routed experts: `b.<i>.moe.exp_gu|exp_dn` and `mtp.l.moe.exp_gu|exp_dn`. -/
+def routedPair? (name : String) : Option String :=
+  if name.endsWith ".moe.exp_gu" || name.endsWith ".moe.exp_dn" then
+    some (String.ofList (name.toList.take (name.length - 3)))
+  else none
 
 /-- Tensors with equal keys always receive the same format. -/
-def mixKey (e : PackPlanEntry) : String :=
-  if isRoutedExpert e then s!"layer {e.layerIdx} routed experts" else e.name
+def mixKey (e : PackPlanEntry) : String := (routedPair? e.name).getD e.name
 
 /-- One allocation unit. `weight` is the element-weighted sum of member weights. -/
 structure MixUnit where
@@ -54,51 +55,59 @@ structure MixUnit where
   weight   : Float
   deriving Inhabited
 
-def mixUnits (plan : Array PackPlanEntry) (weights : Array Float) : Array MixUnit := Id.run do
+/-- Group calibrated tensors. `weights` are already scaled to at most 1. -/
+def mixUnits (plan : Array PackPlanEntry) (weights : Array (Option Float)) : Array MixUnit := Id.run do
   let mut units : Array MixUnit := #[]
-  for (e, w) in plan.zip weights do
-    if isMixable e then
+  for (e, w?) in plan.zip weights do
+    if let some w := w? then
       let n := QuantFormat.padTo64 e.rows * QuantFormat.padTo64 e.cols
       let key := mixKey e
       match units.findIdx? (·.key == key) with
       | some i =>
         units := units.modify i fun u =>
           { u with elements := u.elements + n, weight := u.weight + w * n.toFloat }
-      | none =>
-        units := units.push { key, elements := n, weight := w * n.toFloat }
+      | none => units := units.push { key, elements := n, weight := w * n.toFloat }
   return units
 
 /-- Fixed-point resolution of the largest mean weight. -/
 def mixScoreScale : Nat := 1000000000
 
 /-- Allocate widths for the units and rewrite the plan. -/
-def applyMixedPrecision (plan : Array PackPlanEntry) (weights : Array Float)
+def applyMixedPrecision (plan : Array PackPlanEntry) (weights : Array (Option Float))
     (minBits maxBits : Nat) (budget : AverageBitsBudget) :
     Except String (Array PackPlanEntry × Array (MixUnit × Nat)) := do
-  if weights.size != plan.size then .error "mixed plan: one weight per tensor is required"
-  if !(weights.all fun w => w.isFinite && w ≥ 0.0) then
-    .error "mixed plan: weights must be finite and non-negative"
-  let units := mixUnits plan weights
-  if units.isEmpty then .error "mixed plan: no tensor can change format"
-  let mean (u : MixUnit) : Float := u.weight / u.elements.toFloat
-  let top := units.foldl (fun m u => max m (mean u)) 0.0
-  if !(top > 0.0) then .error "mixed plan: all weights are zero"
+  if weights.size != plan.size then .error "mixed plan: one weight slot per tensor is required"
+  for (e, w?) in plan.zip weights do
+    if let some w := w? then
+      if !(w.isFinite && w ≥ 0.0) then .error s!"mixed plan: `{e.name}` has an invalid weight"
+      if !isMixable e then .error s!"mixed plan: `{e.name}` cannot change format"
+    else if (routedPair? e.name).isSome &&
+        (plan.zip weights).any (fun p => p.2.isSome && mixKey p.1 == mixKey e) then
+      .error s!"mixed plan: only half of the expert pair `{mixKey e}` is calibrated"
+  let top := weights.foldl (fun m w => max m (w.getD 0.0)) 0.0
+  if !(top > 0.0) then .error "mixed plan: no positive weight"
+  let units := mixUnits plan (weights.map (·.map (· / top)))
+  -- A positive weight may always request the maximum width. Rank decides who gets the budget.
+  let score (u : MixUnit) : Nat :=
+    if u.weight > 0.0 then
+      8 + (u.weight / u.elements.toFloat * mixScoreScale.toFloat).floor.toUInt64.toNat
+    else 0
   let layers := units.toList.zipIdx.map fun (u, i) =>
-    { layerId := i, elements := u.elements, sensitivity := 1, minBits := minBits, maxBits := maxBits
-      hessianTrace := (mean u / top * mixScoreScale.toFloat).floor.toUInt64.toNat : LayerCalibration }
+    { layerId := i, elements := u.elements, hessianTrace := score u, sensitivity := 1,
+      minBits := minBits, maxBits := maxBits : LayerCalibration }
   match allocateMixedPrecision layers budget with
   | none => .error "mixed plan: invalid bounds or the budget is below the minimum width"
   | some alloc =>
     let mut bits : Array Nat := Array.replicate units.size 0
     for a in alloc do bits := bits.set! a.calibration.layerId a.bits
     let chosen := units.zip bits
-    let out ← plan.mapM fun e =>
-      if isMixable e then
+    let out ← (plan.zip weights).mapM fun (e, w?) =>
+      if w?.isNone then .ok e
+      else
         let key := mixKey e
         match (chosen.find? (·.1.key == key)).bind (fun p => retarget? e p.2) with
         | some e' => .ok e'
         | none => .error s!"mixed plan: no valid format for `{e.name}`"
-      else .ok e
     .ok (out, chosen)
 
 private def jsonStr (s : String) : String :=
