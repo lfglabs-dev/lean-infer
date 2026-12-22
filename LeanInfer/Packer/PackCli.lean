@@ -1,4 +1,4 @@
-import LeanInfer.Packer.Packer
+import LeanInfer.Packer.MixedPlan
 
 /-!
 # `LeanInfer.Packer.PackCli` — `linfer-pack` (Wave 2 offline packer CLI)
@@ -7,6 +7,7 @@ import LeanInfer.Packer.Packer
 linfer-pack selftest
 linfer-pack pack <plan.json> <model.safetensors> <imatrix|-> <out.linfer>
 linfer-pack inspect <file.linfer>
+linfer-pack mix <plan.json> <model.safetensors> <imatrix> <minBits> <maxBits> <avgBits> <out.json>
 linfer-pack verify <plan.json> <model.safetensors> <file.linfer> <minCos>  (explicit floor in (0, 1])
 ```
 
@@ -710,6 +711,38 @@ private def testEmit : IO Bool := do
   ok := (← testHcDownInject) && ok
   return ok
 
+private def testMixedPlan : IO Bool := do
+  let mk (name : String) (layer : Nat) (fmt : QuantFormat) (had cols : Nat) (expert : Option Nat := none) :
+      PackPlanEntry := { src := "src." ++ name, name, layerIdx := layer, fmt, hadBlock := had, rows := 64, cols, expert }
+  let plan := #[
+    mk "blk.0.attn" 0 .hq3Had 64 64, mk "blk.1.attn" 1 .hq3Had 64 64,
+    mk "blk.0.routed_exps.0.w_gu" 0 .hq3Had 64 64 (some 0), mk "blk.0.routed_exps.1.w_gu" 0 .hq3Had 64 64 (some 1),
+    mk "blk.0.router" 0 .f32 0 64, mk "blk.0.odd" 0 .hq4Tile 0 65]
+  let weights := #[8.0, 1.0, 6.0, 0.0, 99.0, 99.0]
+  let mut ok := true
+  -- 4 mixable tensors of 4096 elements at an average of 3 bits: 4 extra bits per element unit.
+  match applyMixedPrecision plan weights 2 4 { numerator := 3, denominator := 1 } with
+  | .error e => ok := (← check "mixed plan allocation" false e) && ok
+  | .ok (out, _) =>
+    let fmts := out.toList.map (·.fmt)
+    ok := (← check "mixed plan promotes by weight and keeps experts uniform"
+      (fmts == [.hq4Tile, .hq2Had, .hq3Had, .hq3Had, .f32, .hq4Tile]) s!"{fmts.map quantFormatName}") && ok
+    ok := (← check "mixed plan yields a valid layout" (planLinferLayout? TargetProfile.sm8750HexagonV79
+      (out.map fun p => { name := p.name, layerIdx := p.layerIdx, fmt := p.fmt, hadBlock := p.hadBlock,
+                          rows := p.rows, cols := p.cols })).isSome) && ok
+    ok := (← check "mixed plan survives a JSON round trip" (match parsePackPlan (renderPackPlan out) with
+      | .ok back => reprStr back == reprStr out
+      | .error _ => false)) && ok
+  let rejects (ws : Array Float) (lo hi n d : Nat) : Bool :=
+    match applyMixedPrecision plan ws lo hi { numerator := n, denominator := d } with
+    | .error _ => true
+    | .ok _ => false
+  ok := (← check "mixed plan rejects low budgets, bad bounds and bad weights"
+    (rejects weights 3 4 5 2 && rejects weights 2 4 3 0 && rejects weights 5 8 6 1 && rejects weights 4 2 4 1 &&
+     rejects #[1.0] 2 4 3 1 && rejects (weights.set! 0 (0.0 / 0.0)) 2 4 3 1 &&
+     rejects (weights.set! 0 (-1.0)) 2 4 3 1 && rejects (weights.map fun _ => 0.0) 2 4 3 1)) && ok
+  return ok
+
 /-! ## Commands -/
 
 private def runSelfTest : IO UInt32 := do
@@ -719,6 +752,7 @@ private def runSelfTest : IO UInt32 := do
   ok := (← testRotatedHessian) && ok
   ok := (← testWeightedQuantizer) && ok
   ok := (← testEmit) && ok
+  ok := (← testMixedPlan) && ok
   if ok then
     IO.println "[linfer-pack] PASS"
     return 0
@@ -826,6 +860,58 @@ plan selects expert {k}")
   IO.println s!"[linfer-pack] wrote {outPath}"
   IO.println s!"  banks={manifest.banks.length} tensors={manifest.tensors.length} \
 dataOffset={manifest.dataOffset} bytes={layout.totalBytes}"
+  return 0
+
+/-- `"3"` or `"2.75"` as an exact rational. -/
+private def parseBudget? (s : String) : Option AverageBitsBudget :=
+  match s.splitOn "." with
+  | [i] => i.toNat?.map fun n => { numerator := n, denominator := 1 }
+  | [i, f] => do
+    let a ← i.toNat?
+    let b ← f.toNat?
+    if f.length > 6 || !f.all Char.isDigit then none
+    else some { numerator := a * 10 ^ f.length + b, denominator := 10 ^ f.length }
+  | _ => none
+
+/-- Mean squared activation times mean squared weight. An expert the calibration never routed to
+    counts as zero. Any other mixable tensor without statistics is an error. -/
+private def mixWeight (modelBuf : ByteArray) (dataStart : Nat) (index : Array SafetensorInfo)
+    (imatrix : Array ImatrixEntry) (e : PackPlanEntry) : IO Float := do
+  if !isMixable e then return 0.0
+  let fail {α : Type} (m : String) : IO α := throw (IO.userError s!"linfer-pack: `{e.src}` {m}")
+  let some im := imatrix.find? (·.name == e.src)
+    | if isRoutedExpert e then return 0.0 else fail "has no calibration entry"
+  let blk ← match e.expert with
+    | none => if im.blocks.size == 1 then pure im.blocks[0]! else fail "needs an `expert` index"
+    | some k => if k < im.blocks.size then pure im.blocks[k]! else fail s!"has no expert block {k}"
+  if blk.size != e.cols then fail s!"has {blk.size} calibration values, expected {e.cols}"
+  let some info := index.find? (·.name == e.src) | fail "is not in the checkpoint"
+  if info.shape != #[e.rows, e.cols] then fail s!"has shape {info.shape}, expected [{e.rows}, {e.cols}]"
+  let some w := readSafetensorFloats? modelBuf dataStart info | fail s!"cannot be decoded (dtype {info.dtype})"
+  let act := blk.foldl (· + ·) 0.0 / blk.size.toFloat
+  return act * (w.foldl (fun a v => a + v * v) 0.0 / w.size.toFloat)
+
+private def runMix (planPath modelPath imatrixPath lo hi avg outPath : String) : IO UInt32 := do
+  let get {α : Type} (x : Except String α) : IO α :=
+    match x with
+    | .ok v => pure v
+    | .error e => throw (IO.userError s!"linfer-pack: {e}")
+  let some minBits := lo.toNat? | throw (IO.userError "linfer-pack: minBits must be an integer")
+  let some maxBits := hi.toNat? | throw (IO.userError "linfer-pack: maxBits must be an integer")
+  let some budget := parseBudget? avg | throw (IO.userError s!"linfer-pack: cannot parse avgBits `{avg}`")
+  let plan ← get (parsePackPlan (← IO.FS.readFile planPath))
+  let (some es, _) ← loadImatrix? imatrixPath
+    | throw (IO.userError "linfer-pack: mix requires an importance matrix")
+  let modelBuf ← IO.FS.readBinFile modelPath
+  let (infos, dataStart) ← get (parseSafetensorsIndex? modelBuf)
+  let weights ← plan.mapM (mixWeight modelBuf dataStart infos es)
+  let (out, units) ← get (applyMixedPrecision plan weights minBits maxBits budget)
+  for (u, b) in units do
+    IO.println s!"[linfer-pack] {u.key}: {b} bits, {u.elements} weights, score={u.weight / u.elements.toFloat}"
+  let total := units.foldl (fun n p => n + p.1.elements) 0
+  let spent := units.foldl (fun n p => n + p.1.elements * p.2) 0
+  IO.FS.writeFile outPath (renderPackPlan out)
+  IO.println s!"[linfer-pack] wrote {outPath}: {units.size} units, average {spent.toFloat / total.toFloat} bits (budget {avg})"
   return 0
 
 private def runInspect (path : String) : IO UInt32 := do
@@ -977,6 +1063,8 @@ def runCliUnchecked (args : List String) : IO UInt32 := do
   | ["pack", planPath, modelPath, imatrixPath, outPath] =>
     runPack planPath modelPath imatrixPath outPath
   | ["inspect", path] => runInspect path
+  | ["mix", planPath, modelPath, imatrixPath, lo, hi, avg, outPath] =>
+    runMix planPath modelPath imatrixPath lo hi avg outPath
   | ["verify", _, _, _] =>
     IO.eprintln "linfer-pack: verify requires an explicit minCos floor (e.g. 0.99)"
     return 1
@@ -991,7 +1079,7 @@ def runCliUnchecked (args : List String) : IO UInt32 := do
       IO.eprintln s!"linfer-pack: cannot parse minCos `{minCos}`"
       return 1
   | _ =>
-    IO.println "Usage: linfer-pack <selftest | pack <plan.json> <model.safetensors> <imatrix|-> <out.linfer> | inspect <file.linfer> | verify <plan.json> <model.safetensors> <file.linfer> <minCos>>"
+    IO.println "Usage: linfer-pack <selftest | pack <plan.json> <model.safetensors> <imatrix|-> <out.linfer> | inspect <file.linfer> | mix <plan.json> <model.safetensors> <imatrix> <minBits> <maxBits> <avgBits> <out.json> | verify <plan.json> <model.safetensors> <file.linfer> <minCos>>"
     return (if args.isEmpty || args == ["--help"] then 0 else 1)
 
 /-- CLI entry point: every failure surfaces as a one-line error and exit code 1. -/

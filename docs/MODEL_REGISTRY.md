@@ -72,8 +72,7 @@ allocationCost * denominator ≤ numerator * totalParameters
 Metadata/scales do not enter this parameter-bit budget. Each layer has explicit
 integer bounds from 2 through 8 bits; its minimum must have an existing codec.
 Promotions round down to a supported width: 2, 3, 4, or 8. `mixedPrecision_supported`
-proves every returned width has a codec. The policy is declarative; applying it
-to actual checkpoint tensors remains an offline packer integration step. Invalid
+proves every returned width has a codec. Invalid
 bounds, unsupported minima, zero elements, duplicate layer ids,
 zero budget denominators, and infeasible minima return `none`.
 
@@ -81,6 +80,29 @@ A reachable trace is `calibrationExample` with 64 high-score parameters and 128
 zero-score parameters: a 3-bit average budget returns widths `[4, 2]`, whose
 weighted cost is `512 ≤ 576 = 3 × 192`. The remaining budget cannot fund the next
 supported width (8). A 1-bit budget is rejected.
+
+### Applying the policy to a checkpoint
+
+```sh
+linfer-pack mix plan.json model.safetensors imatrix.dat 2 4 2.75 mixed.json
+linfer-pack pack mixed.json model.safetensors imatrix.dat out.linfer
+linfer-pack verify mixed.json model.safetensors out.linfer 0.9
+```
+
+`mix` changes only `fmt` and `hadBlock`. All routed experts of a layer form one
+unit because the runtime decodes them with one format and stride. Each other
+tiled tensor is its own unit. Tensors whose column count is not a multiple of 64
+keep their format, as do raw and page tensors. None of these count toward the
+budget. The score is the mean squared activation times the mean squared weight.
+An expert that calibration never routed to scores zero. Any other tensor without
+calibration data is an error.
+
+`MixedPlanProofs` proves that `retarget?` preserves the source, name, layer, shape
+and expert index, and that every allocated width has a format. Grouping, scores
+and JSON output are covered by `linfer-pack selftest` only. The score ranks
+tensors and does not predict perplexity: measure any new mix with
+[QUALITY.md](QUALITY.md) before use. `mix` reads one safetensors file with 2-D
+tensors, like `pack`.
 
 ## Human Spec Card
 
@@ -111,7 +133,7 @@ supported width (8). A 1-bit budget is rejected.
 - **Source-derived:** checkpoint geometry at the config revisions above.
   Config correspondence is not a kernel theorem.
 - **Unchecked / outside scope:** checkpoint loading, complete model numerical
-  semantics, native device ABIs, bitstream materialization, checkpoint policy application,
+  semantics, native device ABIs, bitstream materialization,
   Float calibration accuracy, quantization quality, and optimality. No hardware
   execution or end-to-end equivalence is claimed.
 
