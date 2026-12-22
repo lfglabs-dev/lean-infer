@@ -66,6 +66,40 @@ static void run(lean_object *path, const char *name, unsigned tag, unsigned m, u
     for (unsigned i=0; i<4; ++i) lean_dec(a[i]);
 }
 
+/* A set but unusable budget is an error. It must not run on the CPU. */
+static void budget_errors(lean_object *path) {
+    const char *saved = getenv("LINFER_CUDA_MIB"), *bad[] = {"", "0", "00", "16x"};
+    char keep[32];
+    assert(saved && strlen(saved) < sizeof keep);
+    strcpy(keep, saved);
+    lean_object *opened = linfer_bank_open(path, 0, 4096, 0, 0);
+    assert(lean_io_result_is_ok(opened));
+    uint64_t bank = lean_unbox_uint64(lean_io_result_get_value(opened));
+    lean_dec(opened);
+    lean_object *x = lean_alloc_sarray(1, 256, 256);
+    memset(lean_sarray_cptr(x), 0, 256);
+#define GEMM() linfer_bank_gemm(0, bank, 0, 1, 1, 64, 64, 64, x)
+    for (unsigned i = 0; i < sizeof bad / sizeof *bad; ++i) {
+        assert(!setenv("LINFER_CUDA_MIB", bad[i], 1));
+        lean_object *r = GEMM();
+        assert(!lean_io_result_is_ok(r));
+        lean_dec(r);
+    }
+    assert(!unsetenv("LINFER_CUDA_MIB"));
+    lean_object *cpu = GEMM();
+    assert(lean_io_result_is_ok(cpu) && !gpu.lib);
+    lean_dec(cpu);
+    assert(!setenv("LINFER_CUDA_MIB", keep, 1));
+    lean_object *cuda = GEMM();
+    assert(lean_io_result_is_ok(cuda) && gpu.stats.completed == 1);
+    lean_dec(cuda);
+#undef GEMM
+    lean_dec(x);
+    lean_object *closed = linfer_bank_close(bank);
+    assert(lean_io_result_is_ok(closed) && !gpu.lib);
+    lean_dec(closed);
+}
+
 int main(int argc, char **argv) {
     assert(argc==2 && dlsym(RTLD_DEFAULT,"linfer_test_driver"));
     lean_initialize_runtime_module();
@@ -74,7 +108,9 @@ int main(int argc, char **argv) {
     for (unsigned tag=0; tag<4; ++tag) run(path,argv[1],tag,10,128,64);
     run(path,argv[1],0,1,2048,512);
     run(path,argv[1],1,2049,64,64);
+    budget_errors(path);
     lean_dec(path);
+    puts("PASS invalid CUDA budgets fail");
     puts("PASS grouped CUDA mock vs CPU, four formats, HQ2 decode and split HQ3 hit list");
     return 0;
 }

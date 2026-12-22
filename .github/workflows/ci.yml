@@ -33,6 +33,8 @@ jobs:
           bash tests/expert_dsp.sh
           bash tests/cdsp_replay.sh
           bash tests/backend_vtable.sh
+          python3 -B cuda/embed.py .lake/build/cuda
+          bash tests/cuda_moe.sh
           bash tests/apple_silicon.sh
           LINFER_ORACLE_CUDA=mock bash tests/diff_oracle.sh
           PYTHONPATH=tests:scripts python3 -m unittest tests/bench_cpu_test.py
