@@ -21,7 +21,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=build) as folder:
         tmp = Path(folder)
         ptx = fixture.compile_tests(tmp, {})
-        digest = embed.embed(tmp)
+        digest = embed.embed(tmp)["projection.cu"]
         if digest != fixture.digest(ptx):
             raise ValueError("embedded and standalone PTX differ")
         subprocess.run([os.environ.get("CC", "cc"), "-O2", "-ffp-contract=off", "-Wall",

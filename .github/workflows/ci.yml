@@ -37,6 +37,7 @@ jobs:
           bash tests/par_pool.sh
           python3 -B cuda/embed.py .lake/build/cuda
           bash tests/cuda_moe.sh
+          bash tests/cuda_resident.sh
           bash tests/apple_silicon.sh
           LINFER_ORACLE_CUDA=mock bash tests/diff_oracle.sh
           PYTHONPATH=tests:scripts python3 -m unittest tests/bench_cpu_test.py

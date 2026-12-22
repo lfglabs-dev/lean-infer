@@ -1,0 +1,58 @@
+# GPU-resident Qwen4 engine
+
+This card covers `cuda/resident.cu`, `cuda/resident.h`, the `linfer_resident_session_*`
+exports of the host shim and the resident paths of `generateTokens` and `evalPerplexity`.
+
+## Invocation
+
+Generate the PTX headers and build with `-R -KlinferCuda=1` as in the
+[projection card](CUDA_PROJECTION.md). Then set `LINFER_CUDA_RESIDENT=1` and start
+`linfer-serve` with `--model` and `--engram` as usual. Unset or `0` keeps the previous
+engine, any other value is an error. There is no fallback to the CPU: a failed driver
+call ends the session, and every later call reports the first cause. A refused request (too
+long, bad token, call out of order) launches nothing and leaves the session usable.
+
+The engine supports one model shape: Qwen4-35B-A3B with the 20B Engram and one MTP
+layer, 3-bit experts, 4-bit dense and 8-bit hyper-connection matrices. A pack with
+other shapes or formats is rejected by tensor name.
+
+## Data flow
+
+All weights, the Engram shard, caches, recurrent states and activations stay on the
+device, about 28 GB. One step stages its tokens, 16 Engram row numbers per token and a
+position, replays one captured graph and reads back the greedy tokens. The host CPU does no
+tensor arithmetic. Prompts run in chunks of 64 tokens.
+
+- **Rejected drafts.** Keys, values and convolution inputs are stored by position, so a
+  rejected token is overwritten later. Recurrent updates wait in a list and enter the state
+  every 16 tokens. Accepting `n` tokens only shortens that list.
+- **Drafting.** The MTP layer drafts one token at a time, up to `--mtp-width`. Drafting
+  stops when the product of the draft probabilities falls below 0.5, and the last
+  draft is dropped below 0.25. Drafts come from the first 65,536 token ids and from the
+  high four bits of the output matrix. This affects speed only.
+- **Acceptance** is decided in Lean by `verifyMtpDraft`, from the greedy token after
+  each verified position.
+- **Greedy token without full logits.** A scan of the high four bits gives every row a
+  logit estimate and an upper bound on its error (Cauchy-Schwarz over the dropped bits).
+  Rows that could still win are recomputed from all eight bits. The result equals the
+  argmax of the full output matrix.
+
+## Limits
+
+- 2,048 positions for prompt and output together. A longer request is an error.
+- One session per process, one request at a time, greedy decoding only.
+- Engram page checksums are not verified on this path. The CPU path verifies them.
+- `evalPerplexity` writes no trace on this path.
+
+## Evidence boundary
+
+The kernels, the driver JIT and the address arithmetic are trusted. No Lean theorem covers
+them. The output is **not bit-identical to the CPU engine**: rounding differs, and a changed
+last bit can move an 8-bit activation code. Within this engine, the tokens and
+logits must not depend on the number of tokens per step, on rejected drafts or on when
+recurrent updates are applied.
+
+`tests/cuda_resident.sh` runs the host logic under ASan and UBSan against a scripted
+driver: malformed containers, positions, rejected drafts, staging reuse, refused requests
+and sticky driver errors.
+It executes no kernel. Kernel evidence needs a GPU and is recorded with each change.
