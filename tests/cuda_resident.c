@@ -61,6 +61,7 @@ static int table(int edit) { /* one bank, one 64x64 4-bit tensor (2176 bytes) at
         case 8: put(t + 76, 0, 4); break;          /* no rows */
         case 10: put(t + 76, INT32_MAX, 4); break; /* tile count near overflow */
         case 9: put(b + 16, 4088, 8); break;       /* unaligned tiles */
+        case 11: put(t + 68, 6, 2); put(b + 16, 4092, 8); break; /* unaligned float32 */
         default: break;
     }
     char path[] = "build-resident-XXXXXX"; int fd = mkstemp(path); CHECK(fd >= 0 && write(fd, f, sizeof f) == (ssize_t)sizeof f); close(fd);
@@ -71,7 +72,7 @@ static int table(int edit) { /* one bank, one 64x64 4-bit tensor (2176 bytes) at
 }
 
 int main(void) {
-    CHECK(!table(0)); for (int i = 1; i <= 10; ++i) CHECK(table(i));
+    CHECK(!table(0)); for (int i = 1; i <= 11; ++i) CHECK(table(i));
 
     int32_t p[150], next[RSTEP], d; float q; for (int i = 0; i < 150; ++i) p[i] = 10 + i;
     fresh(); reply[0] = 500;
@@ -104,14 +105,17 @@ int main(void) {
         CHECK(s.pos == pos + i && s.np <= RPEND && s.flush == (s.np == RPEND)); flushes += s.flush; CHECK(!linfer_resident_accept(r, 1) && r->nslot <= RSLOTS);
     }
     CHECK(flushes >= 5 && captures == cap && r->ng <= 64);
-    /* an open step, a stale drafter, bad tokens and the context limit are errors, and errors stick */
-    CHECK(linfer_resident_draft(r, 1, &d, &q) == EIO && strstr(r->err, "behind") && linfer_resident_verify(r, &t, 1, next, NULL) == EIO);
+    /* an open step, a stale drafter, bad tokens and the context limit are refused without a launch, and the session goes on */
+    int before = launches; CHECK(linfer_resident_draft(r, 1, &d, &q) == EINVAL && strstr(r->bad, "behind") && launches == before);
+    CHECK(!linfer_resident_verify(r, &t, 1, next, NULL) && !linfer_resident_accept(r, 1));
     fresh(); CHECK(!linfer_resident_prefill(r, p, 9, 0, next) && r->npend == 0 && !linfer_resident_verify(r, &t, 1, next, NULL));
-    CHECK(linfer_resident_verify(r, &t, 1, next, NULL) == EIO && strstr(r->err, "open"));
-    fresh(); CHECK(!linfer_resident_prefill(r, p, 5, 0, next) && r->npend == 5); t = RVOCAB; CHECK(linfer_resident_verify(r, &t, 1, next, NULL) == EIO);
+    CHECK(linfer_resident_verify(r, &t, 1, next, NULL) == EINVAL && strstr(r->bad, "open") && !linfer_resident_accept(r, 1) && r->len == 10);
+    fresh(); CHECK(!linfer_resident_prefill(r, p, 5, 0, next) && r->npend == 5); t = RVOCAB; CHECK(linfer_resident_verify(r, &t, 1, next, NULL) == EINVAL && strstr(r->bad, "range") && r->len == 5);
     CHECK(linfer_resident_verify(r, &t, 0, next, NULL) == EINVAL && linfer_resident_verify(r, &t, 9, next, NULL) == EINVAL);
-    static int32_t big[RMAXPOS + 1]; t = 1; fresh(); CHECK(!linfer_resident_prefill(r, big, RMAXPOS, 1, next) && linfer_resident_verify(r, &t, 1, next, NULL) == EIO);
-    fresh(); CHECK(linfer_resident_prefill(r, big, RMAXPOS + 1, 0, next) == EIO && strstr(r->err, "2048"));
+    static int32_t big[RMAXPOS + 1]; t = 1; fresh(); CHECK(!linfer_resident_prefill(r, big, RMAXPOS, 1, next) && linfer_resident_verify(r, &t, 1, next, NULL) == EINVAL && linfer_resident_draft(r, 1, &d, &q) == EINVAL);
+    fresh(); CHECK(linfer_resident_prefill(r, big, RMAXPOS + 1, 0, next) == EINVAL && strstr(r->bad, "2048") && !launches && !r->err[0]);
+    CHECK(!linfer_resident_prefill(r, p, 5, 1, next) && !linfer_resident_draft(r, next[0], &d, &q) && !linfer_resident_verify(r, &t, 1, next, NULL)); /* a valid request follows */
+    /* a driver error ends the session */
     fresh(); CHECK(!linfer_resident_prefill(r, p, 5, 0, next)); fail_launch = 700; t = 1; CHECK(linfer_resident_verify(r, &t, 1, next, NULL) == EIO && strstr(r->err, "700"));
     fail_launch = 0; CHECK(linfer_resident_prefill(r, p, 5, 0, next) == EIO);
     free(r->slot); free(r); puts("cuda resident host: ok"); return 0;

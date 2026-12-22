@@ -1295,6 +1295,9 @@ def decodeRateTenths (emitted elapsedMs : Nat) : Nat :=
 /-- Smallest probability of a whole draft chain that is still worth verifying (`SPEC_CARDS/CUDA_RESIDENT.md`). -/
 private def residentDraftFloor : Float := 0.5
 
+/-- Positions of a CUDA session (`RMAXPOS` in `cuda/resident.h`). -/
+private def residentPositions : Nat := 2048
+
 /-- `generateTokens` on the CUDA session: greedy tokens, drafts accepted by `verifyMtpDraft` alone. -/
 private def generateResident (rt : Qwen4Runtime) (promptIds : Array Nat) (maxNewTokens mtpWidth : Nat)
     (isStop : Nat → Bool) (publish : Nat → Nat → IO Unit) : IO (List Nat × RuntimeGenStats) := do
@@ -1310,7 +1313,9 @@ private def generateResident (rt : Qwen4Runtime) (promptIds : Array Nat) (maxNew
   let mut anchor := first.toNat
   let mut stopped := false
   while !stopped && emitted.size < maxNewTokens do
-    let w := min width (maxNewTokens - emitted.size + 1)
+    -- The anchor sits at position `prompt + emitted - 1`; drafts must fit behind it.
+    let room := residentPositions + 1 - promptIds.size - emitted.size
+    let w := min (min width (maxNewTokens - emitted.size + 1)) (max 1 room)
     let mut chain : Array Nat := #[anchor]
     let mut p : Float := 1.0
     let mut drafting := true

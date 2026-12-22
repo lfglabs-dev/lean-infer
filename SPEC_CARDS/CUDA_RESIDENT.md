@@ -9,7 +9,8 @@ Generate the PTX headers and build with `-R -KlinferCuda=1` as in the
 [projection card](CUDA_PROJECTION.md). Then set `LINFER_CUDA_RESIDENT=1` and start
 `linfer-serve` with `--model` and `--engram` as usual. Unset or `0` keeps the previous
 engine, any other value is an error. There is no fallback to the CPU: a failed driver
-call ends the session, and every later call reports the first cause.
+call ends the session, and every later call reports the first cause. A refused request (too
+long, bad token, call out of order) launches nothing and leaves the session usable.
 
 The engine supports one model shape: Qwen4-35B-A3B with the 20B Engram and one MTP
 layer, 3-bit experts, 4-bit dense and 8-bit hyper-connection matrices. A pack with
@@ -52,5 +53,6 @@ logits must not depend on the number of tokens per step, on rejected drafts or o
 recurrent updates are applied.
 
 `tests/cuda_resident.sh` runs the host logic under ASan and UBSan against a scripted
-driver: malformed containers, positions, rejected drafts, staging reuse and sticky errors.
+driver: malformed containers, positions, rejected drafts, staging reuse, refused requests
+and sticky driver errors.
 It executes no kernel. Kernel evidence needs a GPU and is recorded with each change.

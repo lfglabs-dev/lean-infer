@@ -63,7 +63,8 @@ typedef struct LinferResident {
 #define X(name, args) int (*name) args;
     RDRIVER(X)
 #undef X
-    char err[160];
+    char err[160]; // first driver or model error; ends the session
+    const char *bad; // why the last request was refused
     RTensor *t; int nt; RLayer l[RLAYERS], mt; RHyper fin, mix; RMat head, head4, pk, pv, fce, fch;
     Dev G, E, emb, headc, pnk, pnq, pnc, pcw, nemb, nhid, st, rope, part;
     Dev hy, nr, dn, up, inj, bufA, bufZ, b32a, b32b, br, att, exg, exo, shg, shu, sho, shw, rl, lg, wt, gv, kp, vp, qnm, knm, plecv, mhy, emb1, embp;
@@ -149,7 +150,7 @@ static inline void r_table(LinferResident *r, const char *path) { // tensor reco
         for (; k < nb; ++k) if (r_u32(h + 64 + 32 * k) == bank) { bo = r_u64(h + 64 + 32 * k + 16); break; }
         if (k == nb || bo > size || off > size - bo || len > size - bo - off || t->rows <= 0 || t->cols <= 0) { RF(r, "tensor %s: bad span", t->name); break; }
         t->d = r->G + bo + off; int bits = t->fmt == 1 ? 3 : t->fmt == 2 ? 4 : t->fmt == 3 ? 8 : 0;
-        if (bits && ((t->d & 15) || r_tile_count(t) * (512 * bits + 128) > len)) { RF(r, "tensor %s: short or unaligned", t->name); break; }
+        if ((t->d & 15) || (bits && r_tile_count(t) * (512 * bits + 128) > len)) { RF(r, "tensor %s: short or unaligned", t->name); break; }
         r->nt = i + 1;
     }
     free(h);
@@ -367,16 +368,19 @@ static inline void r_run(LinferResident *r, const int32_t *tok, int M, int all, 
     r_backbone(r, M, all ? M : 1, logits); if (rec) r_recorded(r, G_STEP, M);
 }
 
+_Static_assert(RMAXPOS == 2048, "message below");
+// A refused request sets `bad` and returns EINVAL; it launches nothing and the session stays usable. Driver errors set `err` and stick.
+static inline int r_refuse(LinferResident *r) { int e = r_leave(r); return e ? e : EINVAL; }
 static inline int r_tokens_ok(LinferResident *r, const int32_t *t, int n) {
-    if (r->verified || r->len + n > RMAXPOS) { r->verified ? RF(r, "a step is still open") : RF(r, "context limit of %d tokens", RMAXPOS); return 0; }
-    for (int i = 0; i < n; ++i) if (t[i] < 0 || t[i] >= RVOCAB) { RF(r, "token out of range"); return 0; }
-    return 1;
+    r->bad = r->verified ? "a step is still open" : n > RMAXPOS - r->len ? "context limit of 2048 tokens" : NULL;
+    for (int i = 0; i < n && !r->bad; ++i) if (t[i] < 0 || t[i] >= RVOCAB) r->bad = "token out of range";
+    return !r->bad;
 }
 // Reset, run the prompt, return the token after it. With `mtp` the drafter's cache is filled as well.
 static inline int linfer_resident_prefill(LinferResident *r, const int32_t *tok, int n, int mtp, int32_t *next) {
     if (n < 1) return EINVAL;
     if (linfer_resident_reset(r) || r_enter(r)) return EIO;
-    if (!r_tokens_ok(r, tok, n)) return r_leave(r);
+    if (!r_tokens_ok(r, tok, n)) return r_refuse(r);
     for (int p = 0; p < n; p += RCHUNK) {
         const int M = n - p < RCHUNK ? n - p : RCHUNK, k = p + M < n ? M : M - 1;
         r_run(r, tok + p, M, 0, 0); RC(cuMemcpyDtoHAsync_v2(r->out, r->amax, 4, r->s));
@@ -389,7 +393,8 @@ static inline int linfer_resident_prefill(LinferResident *r, const int32_t *tok,
 static inline int linfer_resident_draft(LinferResident *r, int32_t tok, int32_t *next, float *prob) {
     int32_t t[RSTEP]; int M = 1, rec, first = !r->chain, pos = first ? r->hpos : r->len + r->chain - 1;
     if (r_enter(r)) return EIO;
-    if (!r_tokens_ok(r, &tok, 1) || pos >= RMAXPOS || r->hcount < 1 || (first && r->mtpos != r->hpos)) { if (!r->err[0]) RF(r, "the drafter is behind or full"); return r_leave(r); }
+    if (!r_tokens_ok(r, &tok, 1)) return r_refuse(r);
+    if (pos >= RMAXPOS || r->hcount < 1 || (first && r->mtpos != r->hpos)) { r->bad = "the drafter is behind or full"; return r_refuse(r); }
     if (first) { M = r->hcount; memcpy(t, r->hist + r->hpos + 1, 4 * (M - 1)); }
     t[M - 1] = tok; r_stage(r, t, M, (RStep){ pos, 0, 0 });
     const int kind = first ? G_DRAFT : G_CHAIN; const Dev hid = first ? r->hy + (uint64_t)r->hoff * RHW * 4 : r->mhy;
@@ -403,7 +408,7 @@ static inline int linfer_resident_draft(LinferResident *r, int32_t tok, int32_t 
 static inline int linfer_resident_verify(LinferResident *r, const int32_t *tok, int n, int32_t *next, float *logits) {
     if (n < 1 || n > RSTEP) return EINVAL;
     if (r_enter(r)) return EIO;
-    if (!r_tokens_ok(r, tok, n)) return r_leave(r);
+    if (!r_tokens_ok(r, tok, n)) return r_refuse(r);
     r_run(r, tok, n, 1, logits != NULL); RC(cuMemcpyDtoHAsync_v2(r->out, r->amax, 4 * n, r->s)); RC(cuStreamSynchronize(r->s));
     memcpy(next, r->out, 4 * n); if (logits) RC(cuMemcpyDtoH_v2(logits, r->lg, 4ull * n * RVOCAB)); return r_leave(r);
 }

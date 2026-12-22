@@ -467,7 +467,7 @@ __global__ void k_attn(const float *qg, const float *qn, const float *Kc, const 
 __global__ void k_route(const float *rl, int *sel, float *wt) {
     __shared__ float p[256], t[256]; __shared__ int ix[256];
     int m = blockIdx.x, e = threadIdx.x;
-    p[e] = rl[(size_t)m * NE + e];
+    { float x = rl[(size_t)m * NE + e]; p[e] = x >= -3e38f ? x : -3e38f; } // NaN ranks last, so the ranks stay a permutation
     __syncthreads();
     float me = p[e]; int rank = 0;
     for (int i = 0; i < NE; ++i) rank += p[i] > me || (p[i] == me && i < e);

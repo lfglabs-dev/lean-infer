@@ -70,7 +70,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 3170 lines, fnv1a64=0x0f2d7f32b352415c
+`c/linfer_host_shim.c`, 3177 lines, fnv1a64=0xccd88a4543fcd17e
 `c/linfer_backend.h`, 149 lines, fnv1a64=0x29eb174e7e2fc9fe
 `c/linfer_backend_cpu.h`, 28 lines, fnv1a64=0xabdc863058bf8cf9
 `c/linfer_backend_cdsp.h`, 30 lines, fnv1a64=0xf96c68f0c1e0ac3f
@@ -298,7 +298,7 @@ addressing. PTX compilation alone leaves GPU execution and parity unverified.
 ## Optional Linux CUDA driver adapter
 
 `cuda/driver.h`, 238 lines, fnv1a64=0xfe4d461023b860cd
-`cuda/embed.py`, 48 lines, fnv1a64=0x661542a6f9b1c483
+`cuda/embed.py`, 48 lines, fnv1a64=0xa09196dd649d1884
 `tests/cuda_driver.c`, 207 lines, fnv1a64=0x55342fb95f3f9520
 
 The driver adapter is excluded unless `LINFER_ENABLE_CUDA` is defined. The
@@ -327,9 +327,9 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 
 ## Optional GPU-resident Qwen4 engine
 
-`cuda/resident.cu`, 729 lines, fnv1a64=0x0be02a6c98414d5f
-`cuda/resident.h`, 424 lines, fnv1a64=0x8ec8a7eb901c1d28
-`tests/cuda_resident.c`, 118 lines, fnv1a64=0x948f45f681c168ad
+`cuda/resident.cu`, 729 lines, fnv1a64=0xef830854318069bf
+`cuda/resident.h`, 429 lines, fnv1a64=0xd40c4931377747ef
+`tests/cuda_resident.c`, 122 lines, fnv1a64=0xb8c884799bcf1e27
 
 Excluded unless `LINFER_ENABLE_CUDA` is defined, and idle unless
 `LINFER_CUDA_RESIDENT=1`. Trust the kernels, Clang NVPTX, the driver JIT and the

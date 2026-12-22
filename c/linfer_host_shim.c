@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
@@ -3098,7 +3099,7 @@ static LinferResident *g_resident;
 
 static lean_obj_res resident_done(int rc, lean_object *value) { /* called with the lock held; consumes value */
     char msg[256];
-    const char *why = !g_resident ? "no open session" : g_resident->err[0] ? g_resident->err : "invalid argument";
+    const char *why = !g_resident ? "no open session" : g_resident->err[0] ? g_resident->err : g_resident->bad ? g_resident->bad : "invalid argument";
     if (rc) snprintf(msg, sizeof msg, "cuda resident: %s (errno %d)", why, rc);
     pthread_mutex_unlock(&g_resident_mu);
     if (!rc) return lean_io_result_mk_ok(value);
@@ -3106,6 +3107,8 @@ static lean_obj_res resident_done(int rc, lean_object *value) { /* called with t
     return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
 }
 LEAN_EXPORT lean_obj_res linfer_resident_session_open(b_lean_obj_arg model, b_lean_obj_arg engram, b_lean_obj_arg rope) {
+    if (strlen(lean_string_cstr(model)) + 1 != lean_string_size(model) || strlen(lean_string_cstr(engram)) + 1 != lean_string_size(engram))
+        return linfer_err("resident open: NUL in path", EINVAL);
     pthread_mutex_lock(&g_resident_mu);
     if (g_resident || lean_sarray_size(rope) != (RMAXPOS + 64) * 32 * 8) {
         pthread_mutex_unlock(&g_resident_mu);
@@ -3131,8 +3134,9 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_close(uint32_t tag) {
 LEAN_EXPORT lean_obj_res linfer_resident_session_prefill(b_lean_obj_arg tokens, uint32_t mtp) {
     int32_t next = 0;
     pthread_mutex_lock(&g_resident_mu);
+    if (g_resident) g_resident->bad = NULL;
     size_t n = lean_sarray_size(tokens) / 4;
-    int rc = !g_resident || !n || n > RMAXPOS ? EINVAL
+    int rc = !g_resident || !n || n > INT_MAX || lean_sarray_size(tokens) % 4 ? EINVAL
              : linfer_resident_prefill(g_resident, (const int32_t *)lean_sarray_cptr(tokens), (int)n, mtp != 0, &next);
     return resident_done(rc, lean_box_uint32((uint32_t)next));
 }
@@ -3141,6 +3145,7 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_draft(uint32_t token) { /* low 
     float prob = 0.f;
     uint32_t bits;
     pthread_mutex_lock(&g_resident_mu);
+    if (g_resident) g_resident->bad = NULL;
     int rc = g_resident ? linfer_resident_draft(g_resident, (int32_t)token, &next, &prob) : EINVAL;
     memcpy(&bits, &prob, 4);
     return resident_done(rc, lean_box_uint64((uint64_t)bits << 32 | (uint32_t)next));
@@ -3150,12 +3155,14 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_verify(b_lean_obj_arg tokens, u
     lean_object *out = lean_alloc_sarray(1, bytes, bytes);
     uint8_t *p = lean_sarray_cptr(out);
     pthread_mutex_lock(&g_resident_mu);
-    int rc = !g_resident || !n || n > RSTEP ? EINVAL
+    if (g_resident) g_resident->bad = NULL;
+    int rc = !g_resident || !n || n > RSTEP || lean_sarray_size(tokens) % 4 ? EINVAL
              : linfer_resident_verify(g_resident, (const int32_t *)lean_sarray_cptr(tokens), (int)n, (int32_t *)p, logits ? (float *)(p + 4 * n) : NULL);
     return resident_done(rc, out);
 }
 LEAN_EXPORT lean_obj_res linfer_resident_session_accept(uint32_t n) {
     pthread_mutex_lock(&g_resident_mu);
+    if (g_resident) g_resident->bad = NULL;
     int rc = g_resident && n <= RSTEP ? linfer_resident_accept(g_resident, (int)n) : EINVAL;
     return resident_done(rc, lean_box(0));
 }
