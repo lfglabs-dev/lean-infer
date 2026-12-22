@@ -70,7 +70,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 3177 lines, fnv1a64=0xccd88a4543fcd17e
+`c/linfer_host_shim.c`, 3244 lines, fnv1a64=0xd4e1b1f3fcb54df0
 `c/linfer_backend.h`, 149 lines, fnv1a64=0x29eb174e7e2fc9fe
 `c/linfer_backend_cpu.h`, 28 lines, fnv1a64=0xabdc863058bf8cf9
 `c/linfer_backend_cdsp.h`, 30 lines, fnv1a64=0xf96c68f0c1e0ac3f
@@ -78,7 +78,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 `c/linfer_backend_amx.h`, 209 lines, fnv1a64=0x1b09d601569856a1
 `c/linfer_backend_ane.h`, 131 lines, fnv1a64=0x01343d2d2095d4b0
 `c/linfer_backend_gpu.h`, 691 lines, fnv1a64=0x732a9545c8daaf36
-`LeanInfer/Host/OdirectFfi.lean`, 139 lines, fnv1a64=0x7f0983cf5b90404d
+`LeanInfer/Host/OdirectFfi.lean`, 140 lines, fnv1a64=0x50fc786cd4bb598c
 
 - **Does:** Thirty-one Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
   `linfer_odirect_size`, `linfer_odirect_pread`, `linfer_odirect_pwrite`, `linfer_odirect_close`,
@@ -336,3 +336,17 @@ Excluded unless `LINFER_ENABLE_CUDA` is defined, and idle unless
 address arithmetic. The host checks tensor names, shapes, formats and file spans
 before any launch. Lean decides which drafts are accepted. See
 [the resident engine](SPEC_CARDS/CUDA_RESIDENT.md) for limits and evidence.
+
+## Optional resident Vulkan session
+
+`vulkan/resident.comp`, 233 lines, fnv1a64=0xc91547fc739ed1ae
+`vulkan/resident.h`, 556 lines, fnv1a64=0xcd0bb8b08d80842c
+`vulkan/pager.h`, 92 lines, fnv1a64=0xec29de1b6feb288a
+`vulkan/guard.h`, 77 lines, fnv1a64=0xd5163251b14a7385
+`tests/vulkan_resident.c`, 222 lines, fnv1a64=0xe7c86d3eba3f972e
+
+Excluded unless `LINFER_ENABLE_VULKAN` is defined, and idle unless
+`LINFER_RESIDENT=vulkan`. Trust the shaders, the GLSL compiler, the driver, the direct
+reads into mapped GPU memory and the address arithmetic. The host checks tensor names,
+shapes, formats and file spans before it loads the driver. Lean decides which drafts are
+accepted. See [the Vulkan session](SPEC_CARDS/VULKAN_RESIDENT.md) for limits and evidence.
