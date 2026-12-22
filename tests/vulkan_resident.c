@@ -8,7 +8,7 @@ static LinferVulkan *r;
 typedef struct { int pos, np, flush; } Seen;
 static Seen seen[1 << 16];
 static void put_file(const char *path, const char *text);
-static int hot_at, nseen, submits, live, sparse, fail_submit, lost_event, nan_routes, piece = -1, layers_bound, dispatches; static uint32_t push[20], rnd = 1; static int32_t reply[VSTEP]; static float prob = .75f;
+static int ahead, foreign, hot_at, nseen, submits, live, sparse, fail_submit, lost_event, nan_routes, piece = -1, layers_bound, dispatches; static uint32_t push[20], rnd = 1; static int32_t reply[VSTEP]; static float prob = .75f;
 
 /* --- scripted driver ------------------------------------------------------------------------------------------------------- */
 typedef struct { size_t n; void *p; } Mem;
@@ -20,12 +20,15 @@ F(VkResult, vkCreateInstance, const VkInstanceCreateInfo *c, const VkAllocationC
 F(void, vkDestroyInstance, VkInstance i, const VkAllocationCallbacks *a) { U i; U a; --live; }
 F(VkResult, vkEnumeratePhysicalDevices, VkInstance i, uint32_t *n, VkPhysicalDevice *d) { U i; *n = 1; *d = (VkPhysicalDevice)(uintptr_t)64; return VK_INCOMPLETE; }
 F(void, vkGetPhysicalDeviceProperties, VkPhysicalDevice d, VkPhysicalDeviceProperties *p) { U d; memset(p, 0, sizeof *p); p->apiVersion = VK_API_VERSION_1_3; p->limits.maxPerStageDescriptorStorageBuffers = 64; p->limits.maxComputeWorkGroupInvocations = 1024; p->limits.maxComputeSharedMemorySize = 32768; p->limits.maxStorageBufferRange = 1u << 27; }
+F(void, vkGetPhysicalDeviceProperties2, VkPhysicalDevice d, VkPhysicalDeviceProperties2 *p) { U d; ((VkPhysicalDeviceDriverProperties *)p->pNext)->driverID = foreign ? VK_DRIVER_ID_MESA_LLVMPIPE : VK_DRIVER_ID_MESA_TURNIP; }
 F(void, vkGetPhysicalDeviceMemoryProperties, VkPhysicalDevice d, VkPhysicalDeviceMemoryProperties *p) { U d; memset(p, 0, sizeof *p); p->memoryTypeCount = 3; p->memoryTypes[0].propertyFlags = 1; p->memoryTypes[1].propertyFlags = 7; p->memoryTypes[2].propertyFlags = 15; }
 F(void, vkGetPhysicalDeviceFeatures2, VkPhysicalDevice d, VkPhysicalDeviceFeatures2 *f) { U d; f->features.shaderStorageBufferArrayDynamicIndexing = 1; f->features.sparseBinding = 1; VkPhysicalDeviceVulkan13Features *g = f->pNext; g->shaderIntegerDotProduct = 1; if (g->pNext) ((VkPhysicalDeviceMapMemoryPlacedFeaturesEXT *)g->pNext)->memoryMapPlaced = 1; }
 F(VkResult, vkEnumerateDeviceExtensionProperties, VkPhysicalDevice d, const char *l, uint32_t *n, VkExtensionProperties *p) { U d; U l; *n = sparse ? 2 : 0; if (p && sparse) { strcpy(p[0].extensionName, "VK_KHR_map_memory2"); strcpy(p[1].extensionName, "VK_EXT_map_memory_placed"); } return 0; }
 F(VkResult, vkCreateDevice, VkPhysicalDevice d, const VkDeviceCreateInfo *c, const VkAllocationCallbacks *a, VkDevice *o) { U d; U a; CHECK(c->enabledExtensionCount == (sparse ? 2 : 0)); *o = H(VkDevice); return 0; }
 F(void, vkDestroyDevice, VkDevice d, const VkAllocationCallbacks *a) { U d; U a; --live; }
-F(VkResult, vkDeviceWaitIdle, VkDevice d) { U d; return 0; }
+static uint64_t is_set, waiting, waits_for[1 << 16]; /* bit l: go[l] is set; submitted layers wait for go[l]; by command buffer */
+static int go_index(VkEvent e) { int l = 0; while (l < VLAYERS && r->go[l] != e) ++l; return l; }
+F(VkResult, vkDeviceWaitIdle, VkDevice d) { U d; CHECK(!(waiting & ~is_set)); waiting = 0; return 0; } /* else it would never return */
 F(void, vkGetDeviceQueue, VkDevice d, uint32_t f, uint32_t i, VkQueue *q) { U d; U f; U i; *q = (VkQueue)(uintptr_t)64; }
 F(VkResult, vkCreateBuffer, VkDevice d, const VkBufferCreateInfo *c, const VkAllocationCallbacks *a, VkBuffer *o) { U d; U a; CHECK(c->size && c->size <= 1u << 27); Mem *m = calloc(1, sizeof *m); CHECK(m); m->n = c->size; ++live; *o = (VkBuffer)m; return 0; }
 F(void, vkDestroyBuffer, VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { U d; U a; free((void *)b); --live; }
@@ -66,12 +69,15 @@ F(void, vkCmdDispatch, VkCommandBuffer c, uint32_t x, uint32_t y, uint32_t z) { 
     const uint32_t tile = push[2] * (kernel >= VP_GEMM + 15 ? 264 : 136), rows = push[1], M = push[8]; CHECK(rows && x == (rows + 63) / 64 && ((uint64_t)push[0] + (uint64_t)x * tile) * 16 <= r->wused[piece]);
     CHECK((push[3] + (uint64_t)M * push[4] * 9) * 4 <= r->sused); if (push[11] == V_TO_LAYER) CHECK(layers_bound && push[7]); else CHECK((uint64_t)push[5] + (M - 1) * push[6] + rows <= (push[11] ? r->hused : r->sused));
 }
+F(void, vkCmdWaitEvents, VkCommandBuffer c, uint32_t n, const VkEvent *e, VkPipelineStageFlags a, VkPipelineStageFlags b, uint32_t k, const VkMemoryBarrier *m, uint32_t x, const VkBufferMemoryBarrier *y, uint32_t z, const VkImageMemoryBarrier *w) { U a; U b; U m; U x; U y; U z; U w; CHECK(ahead && n == 1 && k == 1 && go_index(*e) < VLAYERS); waits_for[(uintptr_t)c / 64 & 65535] = 1ull << go_index(*e); }
+F(VkResult, vkSetEvent, VkDevice d, VkEvent e) { U d; CHECK(ahead && !r->io.inflight && go_index(e) < VLAYERS); is_set |= 1ull << go_index(e); return 0; }
 F(void, vkCmdPipelineBarrier, VkCommandBuffer c, VkPipelineStageFlags a, VkPipelineStageFlags b, VkDependencyFlags f, uint32_t n, const VkMemoryBarrier *m, uint32_t x, const VkBufferMemoryBarrier *y, uint32_t z, const VkImageMemoryBarrier *w) { U c; U a; U b; U f; U m; U x; U y; U z; U w; CHECK(n == 1); }
 F(void, vkCmdSetEvent, VkCommandBuffer c, VkEvent e, VkPipelineStageFlags s) { U c; U s; CHECK(e == r->ev); }
 F(VkResult, vkResetFences, VkDevice d, uint32_t n, const VkFence *f) { U d; U n; U f; return 0; }
-F(VkResult, vkWaitForFences, VkDevice d, uint32_t n, const VkFence *f, VkBool32 a, uint64_t t) { U d; U n; U f; U a; CHECK(t); return 0; }
+F(VkResult, vkWaitForFences, VkDevice d, uint32_t n, const VkFence *f, VkBool32 a, uint64_t t) { U d; U n; U f; U a; CHECK(t && !(waiting & ~is_set)); waiting = 0; return 0; }
 F(VkResult, vkQueueSubmit, VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) {
     U q; U f; CHECK(n == 1 && s->pCommandBuffers[0] && !r->io.inflight); ++submits; if (fail_submit && !--fail_submit) return VK_ERROR_OUT_OF_DEVICE_MEMORY; /* no read may still be running */
+    { uint64_t w = waits_for[(uintptr_t)s->pCommandBuffers[0] / 64 & 65535]; CHECK(!(w & is_set)); waiting |= w; }
     if (submits == hot_at) put_file("feed", "3 40\n");
     seen[nseen++ & 65535] = (Seen){ (int)r->hi[0], (int)r->hi[1], (int)r->hi[2] };
     for (int i = 0; i < VCHUNK * VNE; ++i) { rnd = rnd * 1664525 + 1013904223; r->hf[r->h_rl + i] = nan_routes && !(rnd >> 29) ? NAN : (float)(rnd >> 31) * 1.5f - (float)(i % VNE); } /* few different experts, or every step reads gigabytes */
@@ -80,7 +86,7 @@ F(VkResult, vkQueueSubmit, VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence
 }
 F(VkResult, vkQueueWaitIdle, VkQueue q) { U q; return 0; }
 F(VkResult, vkGetEventStatus, VkDevice d, VkEvent e) { U d; U e; return lost_event ? VK_ERROR_DEVICE_LOST : VK_EVENT_SET; }
-F(VkResult, vkResetEvent, VkDevice d, VkEvent e) { U d; U e; return 0; }
+F(VkResult, vkResetEvent, VkDevice d, VkEvent e) { U d; if (ahead && go_index(e) < VLAYERS) { CHECK(!waiting); is_set &= ~(1ull << go_index(e)); } return 0; }
 static const char *hidden; /* entry point that the driver lacks */
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL entry(VkInstance i, const char *n) {
     U i; if (hidden && !strcmp(n, hidden)) return NULL;
@@ -134,7 +140,7 @@ static int table(int edit) { /* one bank, one 64x64 4-bit tensor (2176 bytes) at
 }
 static void fresh(int with_sparse, int mib) { /* a session without its dense weights */
     if (r) CHECK(!linfer_vulkan_close(r) && !live);
-    commands = nseen = submits = fail_submit = lost_event = nan_routes = 0; sparse = with_sparse; r = v_new(); CHECK(r); CHECK(!v_open_files(r, "model", "engram", 0)); pthread_mutex_lock(&r->mu); CHECK(!v_device(r, entry) && r->sparse == with_sparse);
+    commands = nseen = submits = fail_submit = lost_event = nan_routes = 0; sparse = with_sparse; is_set = waiting = 0; r = v_new(); CHECK(r); r->ahead = ahead; CHECK(!v_open_files(r, "model", "engram", 0)); pthread_mutex_lock(&r->mu); CHECK(!v_device(r, entry) && r->sparse == with_sparse);
     CHECK(!v_pager_open(&r->io, (VLAYERS + 1) * VNE, (int)(((uint64_t)mib << 20) / VEX)) && !posix_memalign((void **)&r->pages, 4096, (size_t)VCHUNK * (VEBUF + 16 * 4096))); CHECK(!v_buffers(r) && !v_pipelines(r)); r->loading = 0; CHECK(!v_leave(r));
 }
 
@@ -203,17 +209,20 @@ static void sessions(void) {
     fresh(1, 700); CHECK(!linfer_vulkan_prefill(r, p, 40, 1, next) && !linfer_vulkan_verify(r, &t, 1, next, NULL)); r->stop = "memory pressure"; CHECK(linfer_vulkan_accept(r, 1) == EIO && strstr(r->err, "given back") && !live); /* the guard's mark */
     fresh(1, VMIN_MIB); CHECK(!linfer_vulkan_prefill(r, p, 3, 0, next)); proc(0, 0, 0, 4000); CHECK(!v_guard_open(&r->guard, "proc") && !pthread_create(&r->watcher, NULL, v_watch, r)); r->watching = 1; usleep(500000); CHECK(live); proc(0, 0, 0, 900); /* idle: the guard frees the memory itself */
     for (int i = 0; i < 50; ++i) { usleep(100000); pthread_mutex_lock(&r->mu); int gone = !r->dv; pthread_mutex_unlock(&r->mu); if (gone) break; } CHECK(linfer_vulkan_verify(r, &t, 1, next, NULL) == EIO && strstr(r->err, "1500") && !live);
+    ahead = 1; fresh(1, 700); CHECK(!linfer_vulkan_prefill(r, p, 40, 1, next)); before = submits; for (int i = 0; i < 3; ++i) CHECK(!linfer_vulkan_verify(r, &t, 1, next, NULL) && !linfer_vulkan_accept(r, 1) && !r->held && !is_set); CHECK(submits == before + 3 * 41); /* queue-ahead: every waiting layer is released */
+    for (int at = 1; at <= 41; at += 8) { fail_submit = at; CHECK(linfer_vulkan_verify(r, &t, 1, next, NULL) == EIO && strstr(r->err, "-2") && !live && !waiting); fresh(1, 700); CHECK(!linfer_vulkan_prefill(r, p, 3, 0, next)); } /* also when a step breaks off */
+    ahead = 0;
     fresh(0, VMIN_MIB); CHECK(!linfer_vulkan_prefill(r, p, 3, 0, next)); int n = live; lost_event = 1; CHECK(linfer_vulkan_verify(r, &t, 1, next, NULL) == EIO && strstr(r->err, "60 s") && r->lost && live == n); /* a lost device keeps its memory: the GPU may still use it */
     r->lost = 0; v_release(r); CHECK(!live); CHECK(!linfer_vulkan_close(r)); r = NULL;
 }
 static void refusals(void) { /* open: files, shapes, driver, options */
     float *rope = calloc((VMAXPOS + 64) * 64, 4); CHECK(rope);
 #define OPEN_FAILS(text, ...) do { CHECK(linfer_vulkan_open(&r, __VA_ARGS__) == EIO && strstr(r->err, text)); CHECK(!linfer_vulkan_close(r)); r = NULL; } while (0)
-    OPEN_FAILS("model:", "absent", "engram", rope, 1024, "x", "off"); OPEN_FAILS("Engram", "model", "absent", rope, 1024, "x", "off"); OPEN_FAILS("384", "model", "engram", rope, 100, "x", "off"); OPEN_FAILS("384", "model", "engram", rope, 4096, "x", "off");
-    OPEN_FAILS("no guard", "model", "engram", rope, 1024, "x", NULL); OPEN_FAILS("missing", "model", "engram", rope, 1024, "x", "no-feed"); OPEN_FAILS("Vulkan library", "model", "engram", rope, 1024, "./absent.so", "off"); OPEN_FAILS("not a Vulkan library", "model", "engram", rope, 1024, "libm.so.6", "off"); OPEN_FAILS("too short", "model", "table", rope, 1024, "x", "off");
+    OPEN_FAILS("model:", "absent", "engram", rope, 1024, "x", "off", 0); OPEN_FAILS("Engram", "model", "absent", rope, 1024, "x", "off", 0); OPEN_FAILS("384", "model", "engram", rope, 100, "x", "off", 0); OPEN_FAILS("384", "model", "engram", rope, 4096, "x", "off", 0);
+    OPEN_FAILS("no guard", "model", "engram", rope, 1024, "x", NULL, 0); OPEN_FAILS("missing", "model", "engram", rope, 1024, "x", "no-feed", 0); OPEN_FAILS("Vulkan library", "model", "engram", rope, 1024, "./absent.so", "off", 0); OPEN_FAILS("not a Vulkan library", "model", "engram", rope, 1024, "libm.so.6", "off", 0); OPEN_FAILS("too short", "model", "table", rope, 1024, "x", "off", 0);
     static const char *names[] = { "tok_embd", "lm_head", "hc_mix.down", "b.0.ahc.up", "b.7.mhc.inj", "b.3.sa.q", "b.4.dn.qkv", "b.39.moe.exp_gu", "b.12.moe.exp_dn", "mtp.l.moe.gate", "mtp.fc_hid", "b.1.ple.v_proj" };
     for (size_t i = 0; i < sizeof names / sizeof *names; ++i) { model("bad", names[i]); r = v_new(); CHECK(v_open_files(r, "bad", "engram", 0) && strstr(r->err, names[i])); CHECK(!linfer_vulkan_close(r)); r = NULL; }
-    r = v_new(); hidden = "vkCmdDispatch"; CHECK(v_device(r, entry) && strstr(r->err, "vkCmdDispatch")); hidden = NULL; CHECK(!linfer_vulkan_close(r) && !live); r = NULL; free(rope);
+    r = v_new(); hidden = "vkCmdDispatch"; CHECK(v_device(r, entry) && strstr(r->err, "vkCmdDispatch")); hidden = NULL; CHECK(!linfer_vulkan_close(r) && !live); r = v_new(); r->ahead = foreign = 1; CHECK(v_device(r, entry) && strstr(r->err, "only on Mesa")); foreign = 0; CHECK(!linfer_vulkan_close(r) && !live); r = NULL; free(rope);
 }
 int main(void) {
     CHECK(!table(0)); for (int i = 1; i <= 12; ++i) CHECK(table(i));

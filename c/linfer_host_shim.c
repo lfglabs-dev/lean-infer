@@ -3154,13 +3154,14 @@ static int resident_start(const ResidentOps **ops, void **s, const char **why, c
 #endif
     } else if (!strcmp(b, "vulkan")) {
 #ifdef LINFER_ENABLE_VULKAN
-        const char *mib = getenv("LINFER_VULKAN_CACHE_MIB"), *driver = getenv("LINFER_VULKAN_DRIVER");
+        const char *mib = getenv("LINFER_VULKAN_CACHE_MIB"), *driver = getenv("LINFER_VULKAN_DRIVER"), *ahead = getenv("LINFER_VULKAN_QUEUE_AHEAD");
         char *end = NULL;
         long n = 1024;
         if (mib) { errno = 0; n = strtol(mib, &end, 10); }
         if (mib && (errno || end == mib || *end || n < 1 || n > 65536)) { *why = "LINFER_VULKAN_CACHE_MIB is not a size in MiB"; return EINVAL; }
+        if (ahead && strcmp(ahead, "0") && strcmp(ahead, "1")) { *why = "LINFER_VULKAN_QUEUE_AHEAD must be 0 or 1"; return EINVAL; }
         LinferVulkan *r = NULL;
-        int rc = linfer_vulkan_open(&r, model, engram, rope, (int)n, driver ? driver : "libvulkan.so.1", getenv("LINFER_VULKAN_GUARD"));
+        int rc = linfer_vulkan_open(&r, model, engram, rope, (int)n, driver ? driver : "libvulkan.so.1", getenv("LINFER_VULKAN_GUARD"), ahead && *ahead == '1');
         *ops = &vulkan_ops; *s = r;
         return rc;
 #endif

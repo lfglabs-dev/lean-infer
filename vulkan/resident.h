@@ -25,12 +25,12 @@ enum { VH = 2048, VHC = 4, VHW = 8192, VNE = 256, VTK = 8, VEI = 512, VLAYERS = 
 enum VKernel { VP_QUANT, VP_HNORM, VP_SILUQ, VP_HMIX, VP_SWIGLU, VP_INJECT, VP_DELTA, VP_KV, VP_ATTN, VP_EXPERT, VP_MOEOUT, VP_LOADH, VP_PLEGATE, VP_PLEOUT, VP_BCAST, VP_ARGMAX, VP_COPY, VP_GEMM, VP_KERNELS = VP_GEMM + 30 };
 _Static_assert(sizeof linfer_resident_spv / sizeof *linfer_resident_spv == VP_KERNELS, "vulkan/embed.py order");
 
-#define VDEVICE(X) X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceFeatures2) X(vkEnumerateDeviceExtensionProperties) \
+#define VDEVICE(X) X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceFeatures2) X(vkEnumerateDeviceExtensionProperties) \
     X(vkCreateDevice) X(vkDestroyDevice) X(vkDeviceWaitIdle) X(vkGetDeviceQueue) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory) X(vkMapMemory) \
     X(vkQueueBindSparse) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateComputePipelines) \
     X(vkDestroyPipeline) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkFreeCommandBuffers) \
     X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) X(vkCmdSetEvent) X(vkCreateFence) X(vkDestroyFence) \
-    X(vkResetFences) X(vkWaitForFences) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkCreateEvent) X(vkDestroyEvent) X(vkGetEventStatus) X(vkResetEvent)
+    X(vkResetFences) X(vkWaitForFences) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkCreateEvent) X(vkDestroyEvent) X(vkGetEventStatus) X(vkResetEvent) X(vkSetEvent) X(vkCmdWaitEvents)
 
 typedef struct { VkBuffer b; uint8_t *p; uint64_t n; } VBuf;
 typedef struct { char name[65]; int fmt, had, rows, cols; uint64_t off, bytes; uint32_t w; } VTensor; // w: place among the dense weights, in 16-byte units
@@ -50,6 +50,7 @@ typedef struct LinferVulkan {
     int lost, sparse;               // the GPU did not answer; buffers made of 2 MiB memories
     struct { int kind; uint64_t h; } *own; int nown, cown; struct { void *p; size_t n; } maps[VPIECES + VBANKS + VLAYERS + 8]; int nmaps;
     VkDescriptorSetLayout dsl[2]; VkPipelineLayout pl; VkPipeline k[VP_KERNELS]; VkDescriptorPool pool; VkDescriptorSet ws[VPIECES]; VkCommandPool cp; VkFence fence; VkEvent ev;
+    int ahead, held; VkEvent go[VLAYERS]; // queue-ahead (opt-in): layer l + 1 is submitted early and waits for go[l]; held: such layers may be waiting
     VkCommandBuffer cb; int curw; const VLayer *curl; VProg prog[VPROGS], tmp; int nprog; long dispatches, submits;
     VTensor *t; int nt, mfd, efd, next_tensor, load_failed; VBuf W[VPIECES], S, Hb, E[VBANKS]; uint64_t wused[VPIECES]; float *hf; uint32_t *hi; uint8_t *pages; uint64_t emb; int emb_had;
     VPager io; uint64_t mult[3], vs[16], vo[16], erow[VCHUNK][16];
@@ -72,6 +73,8 @@ static inline void v_check_stop(LinferVulkan *r) { const char *s = __atomic_load
 // Give everything back. Reads into GPU memory finish first. A GPU that does not answer keeps its memory until the process ends.
 static inline void v_release(LinferVulkan *r) {
     if (r->io.map) v_drain(&r->io);
+    if (r->dv && r->held) for (int l = 0; l < VLAYERS; ++l) r->vkSetEvent(r->dv, r->go[l]); // a waiting layer must run out, or the queue never empties
+    r->held = 0;
     if (r->dv && !r->lost && r->vkDeviceWaitIdle(r->dv)) r->lost = 1;
     if (r->dv && !r->lost) {
         while (r->nown) { uint64_t h = r->own[--r->nown].h;
@@ -121,6 +124,9 @@ static inline int v_device(LinferVulkan *r, PFN_vkGetInstanceProcAddr gi) {
     VkPhysicalDeviceProperties pr; r->vkGetPhysicalDeviceProperties(r->pd, &pr); r->vkGetPhysicalDeviceMemoryProperties(r->pd, &r->mp);
     if (pr.apiVersion < VK_API_VERSION_1_3) return v_fail(r, "%.60s: Vulkan 1.3 is required", pr.deviceName);
     if (pr.limits.maxPerStageDescriptorStorageBuffers < 22 || pr.limits.maxComputeWorkGroupInvocations < 512 || pr.limits.maxComputeSharedMemorySize < 16384 || pr.limits.maxStorageBufferRange < 1u << 27) return v_fail(r, "%.60s: compute limits are too low", pr.deviceName);
+    if (r->ahead) { // outside the Vulkan rules (VUID-vkSetEvent-event-09543), so only for the driver whose implementation is known: it polls memory
+        VkPhysicalDeviceDriverProperties d = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES }; VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d };
+        r->vkGetPhysicalDeviceProperties2(r->pd, &p2); if (d.driverID != VK_DRIVER_ID_MESA_TURNIP) return v_fail(r, "queue-ahead works only on Mesa's Adreno driver"); }
     uint32_t ne = 0; VKC(vkEnumerateDeviceExtensionProperties(r->pd, NULL, &ne, NULL)); VkExtensionProperties *x = calloc(ne + 1, sizeof *x); int have = 0; if (!x) return v_fail(r, "out of memory");
     VKC(vkEnumerateDeviceExtensionProperties(r->pd, NULL, &ne, x)); for (uint32_t i = 0; i < ne; ++i) { if (!strcmp(x[i].extensionName, "VK_KHR_map_memory2")) have |= 1; if (!strcmp(x[i].extensionName, "VK_EXT_map_memory_placed")) have |= 2; }
     free(x); if (r->err[0]) return EIO;
@@ -142,6 +148,7 @@ static inline int v_device(LinferVulkan *r, PFN_vkGetInstanceProcAddr gi) {
     VKC(vkCreateCommandPool(dv, V_INFO(CommandPoolCreateInfo, COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = 0), NULL, &r->cp)); if (!r->err[0]) v_own(r, VO_COMMANDS, (uint64_t)r->cp);
     VKC(vkCreateFence(dv, V_INFO(FenceCreateInfo, FENCE_CREATE_INFO, .flags = 0), NULL, &r->fence)); if (!r->err[0]) v_own(r, VO_FENCE, (uint64_t)r->fence);
     VKC(vkCreateEvent(dv, V_INFO(EventCreateInfo, EVENT_CREATE_INFO, .flags = 0), NULL, &r->ev)); if (!r->err[0]) v_own(r, VO_EVENT, (uint64_t)r->ev);
+    for (int l = 0; l < VLAYERS && r->ahead; ++l) { VKC(vkCreateEvent(dv, V_INFO(EventCreateInfo, EVENT_CREATE_INFO, .flags = 0), NULL, &r->go[l])); if (!r->err[0]) v_own(r, VO_EVENT, (uint64_t)r->go[l]); }
     return r->err[0] ? EIO : 0;
 }
 static inline int v_pipelines(LinferVulkan *r) {
@@ -430,16 +437,28 @@ static inline void v_engram(LinferVulkan *r, int M, float *out) {
         float *o = out + m * VH + h * 128, k[2] = { v_half(f[0]), v_half(f[1]) }; for (int c = 0; c < 128; ++c) o[c] = k[c >> 6] * ((float)(b[s * 64 + (c >> 1)] >> (4 * (c & 1)) & 15) - 8.f); }
 }
 static inline void v_set_step(LinferVulkan *r, int pos, int np, int flush) { r->hi[0] = (uint32_t)pos; r->hi[1] = (uint32_t)np; r->hi[2] = (uint32_t)flush; }
-enum { V_FORWARD = 1 << 24, V_MTP = 2 << 24 };
+enum { V_FORWARD = 1 << 24, V_MTP = 2 << 24, V_AHEAD = 1 << 20 };
+static inline void v_wait_go(LinferVulkan *r, int l) {
+    VkMemoryBarrier m = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT };
+    if (!r->err[0]) r->vkCmdWaitEvents(r->cb, 1, &r->go[l], VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 1, &m, 0, NULL, 0, NULL);
+}
 static inline void v_run(LinferVulkan *r, const int32_t *tok, int M, int all) { // backbone over M tokens at position len; greedy token of the last or of all
-    const int flush = r->npend >= VPEND, pos = r->len, n = all ? M : 1; int fresh; memcpy(r->hist + pos, tok, 4 * (size_t)M); r->pbase = flush || M > VSTEP ? 0 : r->npend; r->verified = M;
+    const int flush = r->npend >= VPEND, pos = r->len, n = all ? M : 1, ahead = r->ahead && all; int fresh; memcpy(r->hist + pos, tok, 4 * (size_t)M); r->pbase = flush || M > VSTEP ? 0 : r->npend; r->verified = M;
     v_queue_embedding(r, tok, M); v_queue_engram(r, M, pos); v_drain(&r->io); v_io(r); if (r->err[0]) return;
     v_embedding(r, tok, M, r->hf + r->h_emb); v_engram(r, M, r->hf + r->h_ple); v_set_step(r, pos, r->npend, flush);
-    VProg *p = v_program(r, V_FORWARD | M | n << 8, M == VCHUNK || M <= VSTEP, &fresh);
+    VProg *p = v_program(r, V_FORWARD | M | n << 8 | (ahead ? V_AHEAD : 0), M == VCHUNK || M <= VSTEP, &fresh);
     for (int l = 0; fresh && l <= VLAYERS && !r->err[0]; ++l) {
-        v_begin(r, p); if (!l) { GO(LOADH, M * VH / 64, 1, r->h_emb, r->hy, (uint32_t)M, VHC); BAR(); } else v_experts(r, M, r->hy);
+        v_begin(r, p); if (l && ahead) v_wait_go(r, l - 1);
+        if (!l) { GO(LOADH, M * VH / 64, 1, r->h_emb, r->hy, (uint32_t)M, VHC); BAR(); } else v_experts(r, M, r->hy);
         if (l < VLAYERS) v_layer(r, l, M); else v_logits(r, &r->fin, n, r->hy + (uint32_t)(M - n) * VHW, VVOCAB, 0);
         v_end(r); }
+    if (ahead) { // on any error v_release sets every event before it waits for the queue
+        if (!r->err[0]) { r->held = 1; v_submit(r, p->c[0], 0); }
+        for (int l = 0; l < VLAYERS && !r->err[0]; ++l) { v_submit(r, p->c[l + 1], l + 1 == VLAYERS); v_wait_router(r); v_route(r, l, M); __sync_synchronize(); VKC(vkSetEvent(r->dv, r->go[l])); }
+        v_done(r); for (int l = 0; l < VLAYERS && !r->err[0]; ++l) VKC(vkResetEvent(r->dv, r->go[l]));
+        if (!r->err[0]) r->held = 0;
+        return;
+    }
     for (int l = 0; l < VLAYERS && !r->err[0]; ++l) { v_submit(r, p->c[l], 0); v_wait_router(r); v_route(r, l, M); }
     if (!r->err[0]) { v_submit(r, p->c[VLAYERS], 1); v_done(r); }
 }
@@ -519,9 +538,10 @@ static inline int v_open_files(LinferVulkan *r, const char *model, const char *e
     return v_table(r, (uint64_t)a.st_size) || v_place(r) || v_layers(r) ? EIO : 0;
 }
 // `rope`: VMAXPOS + 64 rows of 32 (cos, sin) pairs. `cache_mib`: expert cache. `driver`: loader or driver library. `guard`: thermal status file,
-// or "off" for no guard at all. On error *out still holds the message.
-static inline int linfer_vulkan_open(LinferVulkan **out, const char *model, const char *engram, const float *rope, int cache_mib, const char *driver, const char *guard) {
+// or "off" for no guard at all. `ahead`: queue-ahead. On error *out still holds the message.
+static inline int linfer_vulkan_open(LinferVulkan **out, const char *model, const char *engram, const float *rope, int cache_mib, const char *driver, const char *guard, int ahead) {
     LinferVulkan *r = *out = v_new(); const char *why; if (!r) return ENOMEM;
+    r->ahead = ahead;
     if (cache_mib < VMIN_MIB || cache_mib > VMAX_MIB) return v_fail(r, "expert cache must be %d to %d MiB", VMIN_MIB, VMAX_MIB);
     if (!guard || !*guard) return v_fail(r, "no guard: name the thermal status file, or off");
     if (v_open_files(r, model, engram, O_DIRECT)) return EIO; // every tensor is checked before the driver is loaded

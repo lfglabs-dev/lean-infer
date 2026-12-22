@@ -16,6 +16,7 @@ the host shim, and the `LINFER_RESIDENT` switch. The session logic in Lean is sh
 | `LINFER_VULKAN_GUARD` | path of the thermal status file, or `off` for no guard at all. Required |
 | `LINFER_VULKAN_CACHE_MIB` | expert cache, 384 to 2047, default 1024 |
 | `LINFER_VULKAN_DRIVER` | loader or driver library, default `libvulkan.so.1`. The first device it reports is used |
+| `LINFER_VULKAN_QUEUE_AHEAD` | `1` turns on queue-ahead, below. Default `0` |
 
 There is no fallback to the CPU. A failed driver call, a failed read or a memory stop ends
 the session: the first cause is kept, reported by every later call, and the GPU memory is
@@ -30,8 +31,15 @@ evicts the least recently used one. Embedding rows and Engram pages are read per
 
 A step is one submission per layer. The GPU computes the router logits and signals an
 event; the CPU picks the eight experts, reads the missing ones and submits the next
-layer, which starts with those experts. No submission ever waits for the CPU, so a
+layer, which starts with those experts. By default no submission waits for the CPU, so a
 process that dies leaves no waiting work on the GPU.
+
+**Queue-ahead** submits the next layer before its experts are read; it waits for an event
+that the CPU sets. The GPU queue never drains, so its clock stays up. **This breaks a rule of the
+Vulkan specification**: VUID-vkSetEvent-event-09543 forbids the host to set an event that a
+pending command buffer waits for. It is therefore off by default and refused on every driver but
+Mesa's Adreno driver, which implements the wait as a memory poll. If the process
+is killed in the middle of a step, the GPU waits until the kernel driver resets it.
 
 Prompts run in chunks of 32 tokens. Convolution inputs live in rings of 64 positions,
 recurrent updates of up to 16 tokens wait in a list, so a rejected draft leaves no trace.

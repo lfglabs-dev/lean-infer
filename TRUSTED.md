@@ -70,7 +70,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 3244 lines, fnv1a64=0xd4e1b1f3fcb54df0
+`c/linfer_host_shim.c`, 3245 lines, fnv1a64=0x48fd6bde8a2568fd
 `c/linfer_backend.h`, 149 lines, fnv1a64=0x29eb174e7e2fc9fe
 `c/linfer_backend_cpu.h`, 28 lines, fnv1a64=0xabdc863058bf8cf9
 `c/linfer_backend_cdsp.h`, 30 lines, fnv1a64=0xf96c68f0c1e0ac3f
@@ -340,10 +340,10 @@ before any launch. Lean decides which drafts are accepted. See
 ## Optional resident Vulkan session
 
 `vulkan/resident.comp`, 233 lines, fnv1a64=0xc91547fc739ed1ae
-`vulkan/resident.h`, 556 lines, fnv1a64=0xcd0bb8b08d80842c
+`vulkan/resident.h`, 576 lines, fnv1a64=0x4d92ab0d2e31fedf
 `vulkan/pager.h`, 92 lines, fnv1a64=0xec29de1b6feb288a
 `vulkan/guard.h`, 77 lines, fnv1a64=0xd5163251b14a7385
-`tests/vulkan_resident.c`, 222 lines, fnv1a64=0xe7c86d3eba3f972e
+`tests/vulkan_resident.c`, 231 lines, fnv1a64=0x6044369491deca5c
 
 Excluded unless `LINFER_ENABLE_VULKAN` is defined, and idle unless
 `LINFER_RESIDENT=vulkan`. Trust the shaders, the GLSL compiler, the driver, the direct
