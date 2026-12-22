@@ -38,12 +38,13 @@ theorem retarget_uniform (a a' b b' : PackPlanEntry) (bits : Nat)
   cases hg
   simp
 
-/-- The runtime accepts only these rotations. -/
-theorem retarget_rotation (e e' : PackPlanEntry) (bits : Nat) (h : retarget? e bits = some e') :
-    e'.hadBlock = 0 ∨ e'.hadBlock = 64 := by
-  obtain ⟨_, _, rfl⟩ := retarget_eq e e' bits h
-  simp only [rotationOfBits]
-  split <;> simp
+/-- HQ8 is unrotated and every other width uses the 64-wide rotation, as the runtime requires. -/
+theorem retarget_rotation (e e' : PackPlanEntry) (bits : Nat) (hb : supportedMixedBits bits = true)
+    (h : retarget? e bits = some e') :
+    e'.hadBlock = if e'.fmt = .hq8Tile then 0 else 64 := by
+  obtain ⟨f, hf, rfl⟩ := retarget_eq e e' bits h
+  simp only [supportedMixedBits, Bool.or_eq_true, beq_iff_eq] at hb
+  rcases hb with ((h | h) | h) | h <;> subst h <;> cases hf <;> rfl
 
 /-- A mixable tensor accepts every width the allocator can return. -/
 theorem retarget_total (e : PackPlanEntry) (bits : Nat) (hm : isMixable e = true)
@@ -53,7 +54,12 @@ theorem retarget_total (e : PackPlanEntry) (bits : Nat) (hm : isMixable e = true
   simp only [supportedMixedBits, Bool.or_eq_true, beq_iff_eq] at hb
   rcases hb with ((h | h) | h) | h <;> subst h <;> simp [retarget?, quantFormatOfBits?, hc]
 
-/-- Unknown widths are rejected. -/
-theorem retarget_rejects_five (e : PackPlanEntry) : retarget? e 5 = none := rfl
+/-- Widths the allocator cannot return are rejected. -/
+theorem retarget_rejects_unsupported (e : PackPlanEntry) (bits : Nat)
+    (h : supportedMixedBits bits = false) : retarget? e bits = none := by
+  have hf : quantFormatOfBits? bits = none := by
+    unfold quantFormatOfBits?
+    split <;> first | rfl | simp [supportedMixedBits] at h
+  simp [retarget?, hf]
 
 end LeanInfer.Proofs

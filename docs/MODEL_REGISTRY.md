@@ -106,8 +106,9 @@ error.
 
 `MixedPlanProofs` proves properties of `retarget?`: it preserves the source,
 name, layer, shape and expert index, equal widths give equal format and rotation,
-and the rotation is 0 or 64. Scoring, grouping, the budget of the rewritten plan
-and JSON output are not proved; `linfer-pack selftest` exercises them. The score
+and only HQ8 is unrotated. Scoring, grouping, the budget of the rewritten plan
+and JSON output are not proved; `linfer-pack selftest` checks them on small
+synthetic files. The score
 does not predict perplexity, and a unit too large for the remaining budget is left
 at its width, so the average can end below the budget. Measure any new mix with [QUALITY.md](QUALITY.md)
 before use. `mix` reads one safetensors file and accepts merged `[E, rows, cols]`
@@ -119,7 +120,8 @@ experts. `pack` accepts 2-D sources only, so it cannot pack merged experts.
   `efbe2ab9b1c786a3a2f7f5a42ca8e6d37cbe2103`.
 - Covered files: `IR/BlockGraph.lean`, `Models/{Llama,DeepSeekV3,Gemma,Registry}.lean`,
   `Models/Qwen4.lean`, `Pack/LayoutTranscode.lean`,
-  `Packer/HessianMixedPrecision.lean`, `Proofs/ModelRegistryProofs.lean`, and the
+  `Packer/{HessianMixedPrecision,MixedPlan}.lean`,
+  `Proofs/{ModelRegistryProofs,MixedPlanProofs}.lean`, and the
   Core, proofs, packer, and packer-audit import roots.
 - **Kernel-checked:** `modelRegistry_valid`, `registered_models_valid`,
   `lookupModel_sound`, and `model_valid_legacy_compatible` establish registry
@@ -135,6 +137,9 @@ experts. `pack` accepts 2-D sources only, so it cannot pack merged experts.
   `mixedPrecision_preserves_layers` prevents dropping/duplicating inputs;
   `mixedPrecision_priority` establishes Hessian priority order, and
   `mixedPrecision_supported` establishes codec availability.
+- **Kernel-checked:** `retarget_preserves`, `retarget_uniform`, `retarget_rotation`,
+  `retarget_total` and `retarget_rejects_unsupported` cover the change of one plan
+  entry. Scoring, grouping and the rewritten plan as a whole are tested only.
 - **Mutant-refuted / regression witnesses:** duplicate registry ids, zero hidden
   width, unsupported ANE INT8, duplicate calibration ids, infeasible minima,
   zero denominator, and an unbounded-promotion mutant that exceeds the budget.
@@ -142,7 +147,7 @@ experts. `pack` accepts 2-D sources only, so it cannot pack merged experts.
 - **Source-derived:** checkpoint geometry at the config revisions above.
   Config correspondence is not a kernel theorem.
 - **Unchecked / outside scope:** checkpoint loading, complete model numerical
-  semantics, native device ABIs, bitstream materialization, checkpoint policy application,
+  semantics, native device ABIs, bitstream materialization, mixed-plan scoring and grouping,
   Float calibration accuracy, quantization quality, and optimality. No hardware
   execution or end-to-end equivalence is claimed.
 

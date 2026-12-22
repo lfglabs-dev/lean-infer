@@ -35,9 +35,9 @@ def retarget? (e : PackPlanEntry) (bits : Nat) : Option PackPlanEntry :=
   | some fmt =>
     if e.cols % 64 == 0 then some { e with fmt := fmt, hadBlock := rotationOfBits bits } else none
 
-/-- Tensors the allocator may change: super-tiled and rotatable. -/
+/-- Tensors the allocator may change: nonempty, super-tiled and rotatable. -/
 def isMixable (e : PackPlanEntry) : Bool :=
-  (tileFmtOfQuantFormat? e.fmt).isSome && e.cols % 64 == 0
+  (tileFmtOfQuantFormat? e.fmt).isSome && 0 < e.rows && 0 < e.cols && e.cols % 64 == 0
 
 /-- Runtime names of routed experts: `b.<i>.moe.exp_gu|exp_dn` and `mtp.l.moe.exp_gu|exp_dn`. -/
 def routedPair? (name : String) : Option String :=
