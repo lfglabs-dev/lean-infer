@@ -37,7 +37,8 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   `linfer_hvx_swiglu_fwht`, `linfer_hvx_hc_weighted_accum`, `linfer_hmx_deltanet_chunk`,
   `linfer_hvx_qsa_block4_flash`), linked directly with the Lean-emitted `moe.o`, `deltanet.o`, and
   `qsa.o` object files using `c/hexagon_skel.lds` (classic 3-PHDR `PT_LOAD`/`PT_DYNAMIC` QuRT ELF
-  layout, zero Qualcomm Hexagon SDK headers or libraries, zero `GLOBAL UND` dynamic symbols). Exposes
+  layout, zero Qualcomm Hexagon SDK headers or libraries, zero `GLOBAL UND` dynamic symbols). It issues no HMX
+  instructions: clang 18 and 21 offer no HMX option, so the `linfer_hmx_*` entry points run HVX or scalar code. Exposes
   `linfer_cdsp_skel_handle_invoke` with Method 0 (DCVS_v3 BURST vote + persistent 5+1=6-HVX-thread
   pool startup + 8 MB VTCM probe + HVX unit count + dry-run link probe of the Lean-emitted
   MoE/DeltaNet/QSA graphs), Method 1 (bounds-checked 6-HVX-thread `HQ8`/`HQ4`/`HQ3_HAD`/`HQ2_HAD`
@@ -69,13 +70,13 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 3085 lines, fnv1a64=0x258fc29c8d0ab986
+`c/linfer_host_shim.c`, 3091 lines, fnv1a64=0x6c2478eea0815345
 `c/linfer_backend.h`, 149 lines, fnv1a64=0x29eb174e7e2fc9fe
 `c/linfer_backend_cpu.h`, 28 lines, fnv1a64=0xabdc863058bf8cf9
 `c/linfer_backend_cdsp.h`, 30 lines, fnv1a64=0xf96c68f0c1e0ac3f
 `c/linfer_backend_cuda.h`, 42 lines, fnv1a64=0xb71490e86f900adb
 `c/linfer_backend_amx.h`, 209 lines, fnv1a64=0x1b09d601569856a1
-`c/linfer_backend_ane.h`, 128 lines, fnv1a64=0x39bb25e13fdbbb06
+`c/linfer_backend_ane.h`, 131 lines, fnv1a64=0x01343d2d2095d4b0
 `c/linfer_backend_gpu.h`, 691 lines, fnv1a64=0x732a9545c8daaf36
 `LeanInfer/Host/OdirectFfi.lean`, 116 lines, fnv1a64=0xc7e67ceaafb410f8
 
@@ -123,8 +124,8 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   fits up to eight tokens and 65,536 floats per shared window. Other cases execute
   `HQ2_HAD`/`HQ3_HAD`/`HQ4`/`HQ8`/`BF16`/`F32` `M`-token batched GEMMs on a persistent `<= 16`-thread
   POSIX worker pool (`par_run`, startup-barrier synchronized, honoring Linux `sched_getaffinity`
-  CPU masks before falling back to `_SC_NPROCESSORS_ONLN`, with CPU workers and the caller polling an
-  atomic job word for 50 us before they sleep, a separate condition variable keeping overflow I/O
+  CPU masks before falling back to `_SC_NPROCESSORS_ONLN`, with CPU workers polling an
+  atomic job word, and the caller the count of unfinished workers, for 50 us before they sleep, a separate condition variable keeping overflow I/O
   workers idle until paged `O_DIRECT` MoE dispatch requests `par_run_ext`, and atomic
   row/token work-stealing in `linfer_bank_gemm` and `moe_routed_par`) with hoisted `g_byte_expand[256]` 64-weight
   group unpacking and runtime-checked x86_64 AVX2 (`vpmaddubsw`/`vpmaddwd`) or ARM64 NEON (`vmull_s8`/
