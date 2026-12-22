@@ -28,12 +28,12 @@ __device__ __forceinline__ float expf(float x) {
     float j = __builtin_rintf(x * 1.44269504f); j = fminf(fmaxf(j, -150.f), 129.f);
     float r = fmaf(j, -0.693147182f, x); r = fmaf(j, 1.90465421e-9f, r);
     float p = fmaf(fmaf(fmaf(fmaf(fmaf(1.38888889e-3f, r, 8.33333333e-3f), r, 4.16666667e-2f), r, 1.66666667e-1f), r, .5f), r, 1.f); p = fmaf(p, r, 1.f);
-    int k = (int)j, a = k >> 1, b = k - a; return p * __nvvm_bitcast_i2f((a + 127) << 23) * __nvvm_bitcast_i2f((b + 127) << 23);
+    int k = (int)j, a = k >> 1, b = k - a; return p * __builtin_bit_cast(float, (a + 127) << 23) * __builtin_bit_cast(float, (b + 127) << 23);
 }
 // log(1 + x) for x >= 0, relative error of a few ulp also for tiny x
 __device__ __forceinline__ float log1pf(float x) {
     float u = 1.f + x; if (u == 1.f) return x; if (u > 1e30f) return __nvvm_lg2_approx_f(u) * .693147181f;
-    int e = (__nvvm_bitcast_f2i(u) - 0x3f3504f3) >> 23; float m = __nvvm_bitcast_i2f(__nvvm_bitcast_f2i(u) - (e << 23)), s = (m - 1.f) / (m + 1.f), z = s * s;
+    int e = (__builtin_bit_cast(int, u) - 0x3f3504f3) >> 23; float m = __builtin_bit_cast(float, __builtin_bit_cast(int, u) - (e << 23)), s = (m - 1.f) / (m + 1.f), z = s * s;
     float l = fmaf(fmaf(fmaf(fmaf(.222222222f, z, .285714286f), z, .4f), z, .666666667f), z, 2.f) * s + (float)e * .693147181f;
     return l * (x / (u - 1.f));
 }

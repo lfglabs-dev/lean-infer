@@ -296,7 +296,7 @@ addressing. PTX compilation alone leaves GPU execution and parity unverified.
 ## Optional Linux CUDA driver adapter
 
 `cuda/driver.h`, 238 lines, fnv1a64=0xfe4d461023b860cd
-`cuda/embed.py`, 48 lines, fnv1a64=0x7d3a695c156f7486
+`cuda/embed.py`, 48 lines, fnv1a64=0xf63020e981500f5e
 `tests/cuda_driver.c`, 207 lines, fnv1a64=0x55342fb95f3f9520
 
 The driver adapter is excluded unless `LINFER_ENABLE_CUDA` is defined. The
@@ -325,7 +325,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 
 ## Optional GPU-resident Qwen4 engine
 
-`cuda/resident.cu`, 730 lines, fnv1a64=0xee6d8107c16e95c3
+`cuda/resident.cu`, 730 lines, fnv1a64=0x97a9a90d3d75e776
 `cuda/resident.h`, 420 lines, fnv1a64=0xdc455bc310e6f4e6
 `tests/cuda_resident.c`, 117 lines, fnv1a64=0xa9704e00ca04bdbd
 
