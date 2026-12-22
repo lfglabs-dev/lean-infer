@@ -342,8 +342,8 @@ before any launch. Lean decides which drafts are accepted. See
 `vulkan/resident.comp`, 233 lines, fnv1a64=0xc91547fc739ed1ae
 `vulkan/resident.h`, 576 lines, fnv1a64=0x4d92ab0d2e31fedf
 `vulkan/pager.h`, 92 lines, fnv1a64=0xec29de1b6feb288a
-`vulkan/guard.h`, 80 lines, fnv1a64=0xc55be1d24cf76af8
-`tests/vulkan_resident.c`, 231 lines, fnv1a64=0x6044369491deca5c
+`vulkan/guard.h`, 80 lines, fnv1a64=0xc212826ae0db5db0
+`tests/vulkan_resident.c`, 231 lines, fnv1a64=0x6fd6eda182c8dd4e
 
 Excluded unless `LINFER_ENABLE_VULKAN` is defined, and idle unless
 `LINFER_RESIDENT=vulkan`. Trust the shaders, the GLSL compiler, the driver, the direct

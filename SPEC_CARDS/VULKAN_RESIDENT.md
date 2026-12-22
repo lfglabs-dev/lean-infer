@@ -49,7 +49,7 @@ recurrent updates of up to 16 tokens wait in a list, so a rejected draft leaves 
 A thread samples the kernel's counters every 0.2 s and never signals another process. It
 stops the session when, within one second, all tasks stalled on memory for over 150 ms.
 Outside the load it also stops when some task stalled for over 100 ms in one second,
-under 1500 MiB are available, or swap-out goes on for over 5 s. An idle session is freed at
+under 1850 MiB are available, or swap-out goes on for over 5 s. An idle session is freed at
 once, a running one before its next submission.
 
 The thermal file is rewritten every few seconds by a process that can ask Android; its first number

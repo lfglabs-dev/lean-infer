@@ -10,7 +10,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { VG_FULL_MS = 150, VG_SOME_MS = 100, VG_AVAILABLE_MIB = 1500, VG_SWAP_PAGES = 64, VG_SWAP_SAMPLES = 25, VG_THERMAL = 3, VG_FEED_S = 20 };
+enum { VG_FULL_MS = 150, VG_SOME_MS = 100, VG_AVAILABLE_MIB = 1850, VG_SWAP_PAGES = 64, VG_SWAP_SAMPLES = 25, VG_THERMAL = 3, VG_FEED_S = 20 };
 typedef struct { // sampled every 0.2 s
     const char *proc;               // "/proc"
     double full[5], some[5]; long out; int n, swapping;
@@ -46,7 +46,7 @@ static inline const char *v_guard_sample(VGuard *g, int loading) {
     if (df > VG_FULL_MS) return "memory pressure: every task stalled for over 150 ms in 1 s";
     if (loading) return NULL;
     if (ds > VG_SOME_MS) return "memory pressure: tasks stalled for over 100 ms in 1 s";
-    if (mib / 1024 < VG_AVAILABLE_MIB) return "memory pressure: under 1500 MiB available";
+    if (mib / 1024 < VG_AVAILABLE_MIB) return "memory pressure: under 1850 MiB available";
     return g->swapping > VG_SWAP_SAMPLES ? "memory pressure: swapping out for over 5 s" : NULL;
 }
 // The feed is a file that another process rewrites every few seconds; its first number is the Android thermal status.

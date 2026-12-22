@@ -151,8 +151,8 @@ static void proc(double some, double full, long out, long mib) { char b[256]; mk
 static void guards(void) {
     VGuard g; const char *w; proc(0, 0, 10, 4000); CHECK(!v_guard_open(&g, "proc") && v_guard_open(&g, "absent")); CHECK(!v_guard_open(&g, "proc"));
 #define RUN(n, some, full, out, mib, load) do { w = NULL; for (int i = 1; i <= (n) && !w; ++i) { proc((some) * i, (full) * i, 10 + (long)(out) * i, mib); w = v_guard_sample(&g, load); } } while (0)
-    RUN(40, 15, 10, 60, 1600, 0); CHECK(!w); CHECK(!v_guard_open(&g, "proc")); RUN(10, 25, 0, 0, 4000, 0); CHECK(w && strstr(w, "100 ms")); CHECK(!v_guard_open(&g, "proc")); RUN(10, 25, 0, 0, 900, 1); CHECK(!w);
-    CHECK(!v_guard_open(&g, "proc")); RUN(10, 40, 35, 0, 4000, 1); CHECK(w && strstr(w, "150 ms")); CHECK(!v_guard_open(&g, "proc")); RUN(1, 0, 0, 0, 1499, 0); CHECK(w && strstr(w, "1500")); proc(0, 0, 10, 4000);
+    RUN(40, 15, 10, 60, 1850, 0); CHECK(!w); CHECK(!v_guard_open(&g, "proc")); RUN(10, 25, 0, 0, 4000, 0); CHECK(w && strstr(w, "100 ms")); CHECK(!v_guard_open(&g, "proc")); RUN(10, 25, 0, 0, 900, 1); CHECK(!w);
+    CHECK(!v_guard_open(&g, "proc")); RUN(10, 40, 35, 0, 4000, 1); CHECK(w && strstr(w, "150 ms")); CHECK(!v_guard_open(&g, "proc")); RUN(1, 0, 0, 0, 1849, 0); CHECK(w && strstr(w, "1850")); proc(0, 0, 10, 4000);
     CHECK(!v_guard_open(&g, "proc")); RUN(25, 0, 0, 100, 4000, 0); CHECK(!w); CHECK(!v_guard_open(&g, "proc")); RUN(27, 0, 0, 100, 4000, 0); CHECK(w && strstr(w, "swapping"));
     put_file("proc/vmstat", "x 1\n"); CHECK(v_guard_sample(&g, 0)); proc(0, 0, 10, 4000);
     CHECK(strstr(v_thermal("absent"), "missing")); put_file("feed", "2 38.5\n"); CHECK(!v_thermal("feed")); put_file("feed", "3 40\n"); CHECK(strstr(v_thermal("feed"), "status 3")); put_file("feed", "hot\n"); CHECK(strstr(v_thermal("feed"), "readable"));
@@ -208,7 +208,7 @@ static void sessions(void) {
     fail_submit = 7; CHECK(linfer_vulkan_verify(r, &t, 1, next, NULL) == EIO && strstr(r->err, "Vulkan error -2") && !live && !r->dv); CHECK(linfer_vulkan_prefill(r, p, 5, 0, next) == EIO && strstr(r->err, "-2")); /* a driver error ends the session and gives everything back */
     fresh(1, 700); CHECK(!linfer_vulkan_prefill(r, p, 40, 1, next) && !linfer_vulkan_verify(r, &t, 1, next, NULL)); r->stop = "memory pressure"; CHECK(linfer_vulkan_accept(r, 1) == EIO && strstr(r->err, "given back") && !live); /* the guard's mark */
     fresh(1, VMIN_MIB); CHECK(!linfer_vulkan_prefill(r, p, 3, 0, next)); proc(0, 0, 0, 4000); CHECK(!v_guard_open(&r->guard, "proc") && !pthread_create(&r->watcher, NULL, v_watch, r)); r->watching = 1; usleep(500000); CHECK(live); proc(0, 0, 0, 900); /* idle: the guard frees the memory itself */
-    for (int i = 0; i < 50; ++i) { usleep(100000); pthread_mutex_lock(&r->mu); int gone = !r->dv; pthread_mutex_unlock(&r->mu); if (gone) break; } CHECK(linfer_vulkan_verify(r, &t, 1, next, NULL) == EIO && strstr(r->err, "1500") && !live);
+    for (int i = 0; i < 50; ++i) { usleep(100000); pthread_mutex_lock(&r->mu); int gone = !r->dv; pthread_mutex_unlock(&r->mu); if (gone) break; } CHECK(linfer_vulkan_verify(r, &t, 1, next, NULL) == EIO && strstr(r->err, "1850") && !live);
     ahead = 1; fresh(1, 700); CHECK(!linfer_vulkan_prefill(r, p, 40, 1, next)); before = submits; for (int i = 0; i < 3; ++i) CHECK(!linfer_vulkan_verify(r, &t, 1, next, NULL) && !linfer_vulkan_accept(r, 1) && !r->held && !is_set); CHECK(submits == before + 3 * 41); /* queue-ahead: every waiting layer is released */
     for (int at = 1; at <= 41; at += 8) { fail_submit = at; CHECK(linfer_vulkan_verify(r, &t, 1, next, NULL) == EIO && strstr(r->err, "-2") && !live && !waiting); fresh(1, 700); CHECK(!linfer_vulkan_prefill(r, p, 3, 0, next)); } /* also when a step breaks off */
     ahead = 0;
