@@ -3076,6 +3076,47 @@ LEAN_EXPORT lean_obj_res linfer_cdsp_close(uint64_t h64) {
 #include "../cuda/moe.h"
 #endif
 
+/* Host and CUDA experts share quantized inputs. The CDSP reads the floats. */
+static int moe_acts_make(const LinferMoeDesc *d, MoeRoutedCtx *c, QuantActs *q) {
+    LinferGemmDesc g = { .x_in = d->x_in, .m_tokens = d->m_tokens, .cols = c->h_dim,
+                         .had_block = c->do_fwht ? 64u : 0u, .offset = c->offset };
+    int rc = quant_acts_make(&g, q);
+    if (!rc) { c->xq_in = q->xq; c->xs_in = q->xs; c->bias_in = q->bias; }
+    return rc;
+}
+
+static int linfer_cdsp_moe(const LinferMoeDesc *d, int *rc) {
+    if (!d->cdsp_h64 || (d->paged && d->m_tokens < cdsp_m_threshold())) return 0;
+    *rc = moe_routed_cdsp(d->cdsp_h64, (const MoeRoutedCtx *)d->ctx, d->x_in);
+    return 1;
+}
+
+#ifdef LINFER_ENABLE_CUDA
+static int linfer_cuda_moe(const LinferMoeDesc *d, int *rc) {
+    if (!d->use_cuda) return 0;
+    MoeRoutedCtx *c = (MoeRoutedCtx *)d->ctx;
+    QuantActs q = {0};
+    if ((*rc = moe_acts_make(d, c, &q))) return 1;
+    *rc = moe_routed_cuda(c, d->gu_bank_id, d->dn_bank_id, d->num_experts, d->m_tokens, d->hits);
+    quant_acts_free(&q);
+    return 1;
+}
+#endif
+
+static int linfer_cpu_moe(const LinferMoeDesc *d, int *rc) {
+    MoeRoutedCtx *c = (MoeRoutedCtx *)d->ctx;
+    QuantActs q = {0};
+    if ((*rc = moe_acts_make(d, c, &q))) return 1;
+    int done = 0;
+#ifdef LINFER_HAS_IO_URING
+    done = d->paged && c->num_active >= 2u && moe_routed_iouring(c) == 0;
+#endif
+    if (!done) par_run_ext(c->num_active, d->paged, moe_routed_par, c);
+    *rc = c->err_rc;
+    quant_acts_free(&q);
+    return 1;
+}
+
 LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off, uint64_t dn_bank_id, uint64_t dn_off, uint32_t fmt_tag, uint32_t had_block, uint32_t m_tok, uint32_t h_dim, uint32_t num_exp, uint32_t top_k, uint32_t ei, b_lean_obj_arg x_obj, b_lean_obj_arg rlog_obj, b_lean_obj_arg sh_out_obj, b_lean_obj_arg sh_gate_obj, uint64_t expert_cdsp) {
     if (!lean_is_sarray(x_obj) || !lean_is_sarray(rlog_obj) || !lean_is_sarray(sh_out_obj) || !lean_is_sarray(sh_gate_obj))
         return linfer_err("moe_routed arg is not ByteArray", EINVAL);
@@ -3113,27 +3154,22 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
         return linfer_err("moe_routed expert slice out of bounds", EINVAL);
     }
 
-    uint64_t use_cdsp = expert_cdsp;
-    if (use_cdsp && (b_gu->paged || b_dn->paged) && m_tok < cdsp_m_threshold()) use_cdsp = 0u;
     uint32_t tot_hits = m_tok * top_k;
     uint32_t *hit_cnt = (uint32_t *)calloc((size_t)num_exp * 3u + 1u + tot_hits, sizeof(uint32_t));
-    float *hit_w = (float *)malloc(((size_t)tot_hits + (size_t)tot_hits * h_dim + (size_t)m_tok * ct_h * 2u + h_dim + num_exp) * sizeof(float));
-    int8_t *xq_in = use_cdsp ? NULL : (int8_t *)malloc((size_t)m_tok * ct_h * 64u);
+    float *hit_w = (float *)malloc(((size_t)tot_hits + (size_t)tot_hits * h_dim + num_exp) * sizeof(float));
     uint32_t *sel_e = (uint32_t *)malloc((size_t)tot_hits * sizeof(uint32_t));
     float *sel_w = (float *)malloc((size_t)tot_hits * sizeof(float));
-    if (!hit_cnt || !hit_w || (!use_cdsp && !xq_in) || !sel_e || !sel_w) {
-        free(hit_cnt); free(hit_w); free(xq_in); free(sel_e); free(sel_w);
+    if (!hit_cnt || !hit_w || !sel_e || !sel_w) {
+        free(hit_cnt); free(hit_w); free(sel_e); free(sel_w);
         if (b_dn != b_gu) bank_release(b_dn);
         bank_release(b_gu);
         return linfer_err("moe_routed scratch alloc failed", ENOMEM);
     }
     uint32_t *hit_off = hit_cnt + num_exp, *active_eids = hit_off + num_exp + 1u, *hit_m = active_eids + num_exp;
-    float *hit_dn_out = hit_w + tot_hits, *xs_in = hit_dn_out + (size_t)tot_hits * h_dim;
-    float *bias_in = xs_in + (size_t)m_tok * ct_h, *x_work = bias_in + (size_t)m_tok * ct_h, *probs = x_work + h_dim;
+    float *hit_dn_out = hit_w + tot_hits, *probs = hit_dn_out + (size_t)tot_hits * h_dim;
 
     const float *x_in = (const float *)lean_sarray_cptr(x_obj), *rlog = (const float *)lean_sarray_cptr(rlog_obj);
     const float *sh_o = (const float *)lean_sarray_cptr(sh_out_obj), *sh_g = (const float *)lean_sarray_cptr(sh_gate_obj);
-    if (!use_cdsp) quant_act_tiles(x_in, m_tok, h_dim, do_fwht, offset, xq_in, xs_in, bias_in, x_work);
 
     for (uint32_t m = 0; m < m_tok; m++) {
         const float *rl = rlog + (size_t)m * num_exp;
@@ -3167,23 +3203,21 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
     }
     MoeRoutedCtx mctx = { b_gu, b_dn, gu_off, dn_off, gu_one, dn_one, fmt_tag, cdsp_fmt, bits, gb, pb, tst,
                           do_fwht, h_dim, ei, num_active, offset, active_eids, hit_off, hit_m,
-                          xq_in, xs_in, bias_in, hit_dn_out, 0, 0u };
-    if (use_cdsp) mctx.err_rc = moe_routed_cdsp(use_cdsp, &mctx, x_in);
-#ifdef LINFER_ENABLE_CUDA
-    else if (use_cuda) mctx.err_rc = moe_routed_cuda(&mctx, gu_bank_id, dn_bank_id, num_exp, m_tok, tot_hits);
-#endif
-#ifdef LINFER_HAS_IO_URING
-    else if ((b_gu->paged || b_dn->paged) && num_active >= 2u && moe_routed_iouring(&mctx) == 0) { }
-#endif
-    else par_run_ext(num_active, (b_gu->paged || b_dn->paged), moe_routed_par, &mctx);
+                          NULL, NULL, NULL, hit_dn_out, 0, 0u };
+    LinferMoeDesc d = {
+        .ctx = &mctx, .x_in = x_in, .gu_bank_id = gu_bank_id, .dn_bank_id = dn_bank_id,
+        .fmt_tag = fmt_tag, .m_tokens = m_tok, .num_experts = num_exp, .hits = tot_hits,
+        .paged = b_gu->paged || b_dn->paged, .cdsp_h64 = expert_cdsp, .use_cuda = use_cuda,
+    };
+    int rc = ENOTSUP;
+    const LinferBackendVtable *used = linfer_backend_dispatch_moe(&d, &rc);
     if (b_dn != b_gu) bank_release(b_dn);
     bank_release(b_gu);
-    if (mctx.err_rc != 0) {
-        int err = mctx.err_rc;
-        free(hit_cnt); free(hit_w); free(xq_in); free(sel_e); free(sel_w);
-        if (use_cdsp) return linfer_err("CDSP expert dispatch failed", err);
-        if (use_cuda) return linfer_err("CUDA expert dispatch failed", err);
-        return linfer_err("moe_routed expert read/alloc failed", err);
+    if (rc) {
+        free(hit_cnt); free(hit_w); free(sel_e); free(sel_w);
+        char what[96];
+        snprintf(what, sizeof what, "%s expert dispatch failed", used ? used->caps.name : "no backend:");
+        return linfer_err(what, rc);
     }
 
     size_t out_bytes = (size_t)m_tok * h_dim * 4u;
@@ -3204,6 +3238,6 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
             for (uint32_t i = 0; i < h_dim; i++) yo[i] += ew * dn_y[i];
         }
     }
-    free(hit_cnt); free(hit_w); free(xq_in); free(sel_e); free(sel_w);
+    free(hit_cnt); free(hit_w); free(sel_e); free(sel_w);
     return lean_io_result_mk_ok(y_ba);
 }

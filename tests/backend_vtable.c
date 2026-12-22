@@ -16,6 +16,50 @@ FAKE(fake_amx, LINFER_BACKEND_AMX)
 FAKE(fake_ane, LINFER_BACKEND_ANE)
 FAKE(fake_gpu, LINFER_BACKEND_METAL_VULKAN)
 
+static int moe_calls[LINFER_BACKEND_COUNT];
+#define FAKE_MOE(name, kind) static int name(const LinferMoeDesc *d, int *rc) { \
+    (void)d; ++moe_calls[kind]; if (!takes[kind]) return 0; *rc = result[kind]; return 1; }
+FAKE_MOE(moe_cpu, LINFER_BACKEND_CPU)
+FAKE_MOE(moe_cdsp, LINFER_BACKEND_CDSP)
+FAKE_MOE(moe_cuda, LINFER_BACKEND_CUDA)
+
+/* CDSP, then CUDA, then the CPU. A requested device that is missing must fail. */
+static void moe_contract(void) {
+    const LinferBackendKind want[] = { LINFER_BACKEND_CDSP, LINFER_BACKEND_CUDA, LINFER_BACKEND_CPU };
+    int (*fakes[])(const LinferMoeDesc *, int *) = { moe_cdsp, moe_cuda, moe_cpu };
+    const LinferBackendVtable *saved[LINFER_BACKEND_COUNT];
+    LinferBackendVtable vt[3];
+    memcpy(saved, g_linfer_backends, sizeof saved);
+    memset(g_linfer_backends, 0, sizeof g_linfer_backends);
+    LinferMoeDesc d = { .fmt_tag = 1u };
+    int rc = -7;
+    assert(!linfer_backend_dispatch_moe(&d, &rc) && rc == -7);
+    for (int i = 0; i < 3; ++i) {
+        vt[i] = *saved[want[i]];
+        vt[i].available = no;
+        vt[i].moe = fakes[i];
+        assert(!linfer_backend_register(&vt[i]));
+    }
+    memset(result, 0, sizeof result);
+    for (int i = 0; i < 3; ++i) {
+        memset(moe_calls, 0, sizeof moe_calls);
+        memset(takes, 0, sizeof takes);
+        takes[want[i]] = 1;
+        assert(linfer_backend_dispatch_moe(&d, &rc) == &vt[i] && rc == 0);
+        for (int j = 0; j < 3; ++j) assert(moe_calls[want[j]] == (j <= i));
+    }
+    for (int i = 0; i < 2; ++i) {
+        memset(moe_calls, 0, sizeof moe_calls);
+        memset(takes, 0, sizeof takes);
+        takes[want[i]] = takes[LINFER_BACKEND_CPU] = 1;
+        result[want[i]] = ENODEV;
+        assert(linfer_backend_dispatch_moe(&d, &rc) == &vt[i] && rc == ENODEV);
+        assert(!moe_calls[LINFER_BACKEND_CPU]);
+        result[want[i]] = 0;
+    }
+    memcpy(g_linfer_backends, saved, sizeof saved);
+}
+
 static void dispatch_contract(void) {
     int (*fakes[])(const LinferGemmDesc *, int *) = { fake_cpu, fake_cdsp, fake_cuda, fake_amx, fake_ane, fake_gpu };
     const LinferBackendKind want[] = { LINFER_BACKEND_METAL_VULKAN, LINFER_BACKEND_CDSP, LINFER_BACKEND_CUDA,
@@ -92,7 +136,9 @@ int main(void) {
 #else
     assert(!cuda->gemm);
 #endif
+    assert(cpu->moe && cdsp->moe && !amx->moe && !ane->moe && !gpu->moe);
     dispatch_contract();
+    moe_contract();
     puts("backend vtable registry and dispatch PASS count=6");
     return 0;
 }

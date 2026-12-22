@@ -69,6 +69,17 @@ typedef struct {
     int paged;
 } LinferGemmDesc;
 
+/* One routed expert call after routing. The caller holds both bank leases. */
+typedef struct {
+    void *ctx;               /* MoeRoutedCtx, without quantized activations */
+    const float *x_in;
+    uint64_t gu_bank_id, dn_bank_id;
+    uint32_t fmt_tag, m_tokens, num_experts, hits;
+    int paged;
+    uint64_t cdsp_h64;       /* nonzero requests the CDSP */
+    int use_cuda;            /* nonzero requests CUDA */
+} LinferMoeDesc;
+
 /* gemm returns 0 to decline: *rc is untouched and the next backend may overwrite
    y_out. It returns 1 when it took the work: *rc is 0 or an error, and an error
    ends dispatch. Declining is separate from *rc because CDSP codes are arbitrary. */
@@ -76,6 +87,7 @@ typedef struct {
     LinferBackendCaps caps;
     int (*available)(void);
     int (*gemm)(const LinferGemmDesc *d, int *rc);
+    int (*moe)(const LinferMoeDesc *d, int *rc); /* same return contract as gemm */
 } LinferBackendVtable;
 
 static const LinferBackendVtable *g_linfer_backends[LINFER_BACKEND_COUNT];
@@ -106,7 +118,7 @@ static inline int linfer_backend_supports_fmt(const LinferBackendVtable *vt, uin
     return (vt->caps.quant_mask & (1u << fmt_tag)) != 0u;
 }
 
-/* Dense GEMM priority. The CPU is last and takes every format. AMX and ANE
+/* Dense GEMM and expert priority. The CPU is last and takes every format. AMX and ANE
    have no dense kernel here (gemm == NULL) and are skipped. */
 static const LinferBackendKind linfer_gemm_order[LINFER_BACKEND_COUNT] = {
     LINFER_BACKEND_METAL_VULKAN, LINFER_BACKEND_CDSP, LINFER_BACKEND_CUDA,
@@ -120,6 +132,16 @@ static inline const LinferBackendVtable *linfer_backend_dispatch_gemm(const Linf
         const LinferBackendVtable *vt = linfer_backend_get(linfer_gemm_order[i]);
         if (vt && vt->gemm && linfer_backend_supports_fmt(vt, d->fmt_tag) && vt->available() && vt->gemm(d, rc))
             return vt;
+    }
+    return NULL;
+}
+
+/* Expert backends are requested per call, so available() is not consulted: a
+   requested device that is missing must fail in its own entry, not run on the CPU. */
+static inline const LinferBackendVtable *linfer_backend_dispatch_moe(const LinferMoeDesc *d, int *rc) {
+    for (unsigned i = 0; i < LINFER_BACKEND_COUNT; ++i) {
+        const LinferBackendVtable *vt = linfer_backend_get(linfer_gemm_order[i]);
+        if (vt && vt->moe && linfer_backend_supports_fmt(vt, d->fmt_tag) && vt->moe(d, rc)) return vt;
     }
     return NULL;
 }

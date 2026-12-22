@@ -5,6 +5,7 @@
 
 /* Defined in linfer_host_shim.c next to the ARM/x86 row kernels. */
 static int linfer_cpu_gemm(const LinferGemmDesc *d, int *rc);
+static int linfer_cpu_moe(const LinferMoeDesc *d, int *rc);
 
 static int linfer_cpu_available(void) { return 1; }
 
@@ -21,6 +22,7 @@ static const LinferBackendVtable g_linfer_backend_cpu = {
     },
     .available = linfer_cpu_available,
     .gemm      = linfer_cpu_gemm,
+    .moe       = linfer_cpu_moe,
 };
 
 #endif
