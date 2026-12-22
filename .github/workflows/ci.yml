@@ -29,6 +29,7 @@ jobs:
         run: |
           .lake/build/bin/linfer-cpu-test
           .lake/build/bin/linfer-host-test
+          .lake/build/bin/linfer-pack selftest
           bash tests/bridge.sh
           bash tests/expert_dsp.sh
           bash tests/cdsp_replay.sh

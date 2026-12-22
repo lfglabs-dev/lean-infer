@@ -72,8 +72,7 @@ allocationCost * denominator ≤ numerator * totalParameters
 Metadata/scales do not enter this parameter-bit budget. Each layer has explicit
 integer bounds from 2 through 8 bits; its minimum must have an existing codec.
 Promotions round down to a supported width: 2, 3, 4, or 8. `mixedPrecision_supported`
-proves every returned width has a codec. The policy is declarative; applying it
-to actual checkpoint tensors remains an offline packer integration step. Invalid
+proves every returned width has a codec. Invalid
 bounds, unsupported minima, zero elements, duplicate layer ids,
 zero budget denominators, and infeasible minima return `none`.
 
@@ -82,13 +81,47 @@ zero-score parameters: a 3-bit average budget returns widths `[4, 2]`, whose
 weighted cost is `512 ≤ 576 = 3 × 192`. The remaining budget cannot fund the next
 supported width (8). A 1-bit budget is rejected.
 
+### Applying the policy to a checkpoint
+
+```sh
+linfer-pack mix plan.json model.safetensors imatrix.dat 2 4 2.75 mixed.json
+linfer-pack pack mixed.json model.safetensors imatrix.dat out.linfer
+linfer-pack verify mixed.json model.safetensors out.linfer 0.9
+```
+
+`mix` changes only `fmt` and `hadBlock`. A layer's `exp_gu` and `exp_dn` form one
+unit because the runtime decodes them with one format and rotation. Each other
+tiled tensor is its own unit. Widths 2, 3 and 4 use the 64-wide rotation and
+width 8 uses none, including for tensors that had another rotation before.
+
+The score is the mean squared activation per calibration token times the mean
+squared weight. An expert reached by few tokens counts for little, and one that
+was never reached counts for zero. This needs token counts, so `mix` takes the
+legacy matrix written by [CALIBRATION.md](CALIBRATION.md) and rejects GGUF ones.
+
+A tiled tensor without calibration data, such as the MTP layer, is reported,
+keeps its format and does not count toward the budget. A source that is missing
+from the checkpoint, has another shape, or has data for only some experts is an
+error.
+
+`MixedPlanProofs` proves properties of `retarget?`: it preserves the source,
+name, layer, shape and expert index, equal widths give equal format and rotation,
+and only HQ8 is unrotated. Scoring, grouping, the budget of the rewritten plan
+and JSON output are not proved; `linfer-pack selftest` checks them on small
+synthetic files. The score
+does not predict perplexity, and a unit too large for the remaining budget is left
+at its width, so the average can end below the budget. Measure any new mix with [QUALITY.md](QUALITY.md)
+before use. `mix` reads one safetensors file and accepts merged `[E, rows, cols]`
+experts. `pack` accepts 2-D sources only, so it cannot pack merged experts.
+
 ## Human Spec Card
 
 - Repository: `lfglabs-dev/lean-infer`; sync commit:
   `efbe2ab9b1c786a3a2f7f5a42ca8e6d37cbe2103`.
 - Covered files: `IR/BlockGraph.lean`, `Models/{Llama,DeepSeekV3,Gemma,Registry}.lean`,
   `Models/Qwen4.lean`, `Pack/LayoutTranscode.lean`,
-  `Packer/HessianMixedPrecision.lean`, `Proofs/ModelRegistryProofs.lean`, and the
+  `Packer/{HessianMixedPrecision,MixedPlan}.lean`,
+  `Proofs/{ModelRegistryProofs,MixedPlanProofs}.lean`, and the
   Core, proofs, packer, and packer-audit import roots.
 - **Kernel-checked:** `modelRegistry_valid`, `registered_models_valid`,
   `lookupModel_sound`, and `model_valid_legacy_compatible` establish registry
@@ -104,6 +137,9 @@ supported width (8). A 1-bit budget is rejected.
   `mixedPrecision_preserves_layers` prevents dropping/duplicating inputs;
   `mixedPrecision_priority` establishes Hessian priority order, and
   `mixedPrecision_supported` establishes codec availability.
+- **Kernel-checked:** `retarget_preserves`, `retarget_uniform`, `retarget_rotation`,
+  `retarget_total` and `retarget_rejects_unsupported` cover the change of one plan
+  entry. Scoring, grouping and the rewritten plan as a whole are tested only.
 - **Mutant-refuted / regression witnesses:** duplicate registry ids, zero hidden
   width, unsupported ANE INT8, duplicate calibration ids, infeasible minima,
   zero denominator, and an unbounded-promotion mutant that exceeds the budget.
@@ -111,7 +147,7 @@ supported width (8). A 1-bit budget is rejected.
 - **Source-derived:** checkpoint geometry at the config revisions above.
   Config correspondence is not a kernel theorem.
 - **Unchecked / outside scope:** checkpoint loading, complete model numerical
-  semantics, native device ABIs, bitstream materialization, checkpoint policy application,
+  semantics, native device ABIs, bitstream materialization, mixed-plan scoring and grouping,
   Float calibration accuracy, quantization quality, and optimality. No hardware
   execution or end-to-end equivalence is claimed.
 
