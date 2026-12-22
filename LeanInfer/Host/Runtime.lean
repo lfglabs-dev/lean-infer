@@ -315,6 +315,8 @@ structure Qwen4Runtime where
   hasMtp     : Bool
   smallCache : Array (String × Array Float × ByteArray)
   profile?   : Option OpProfile := none
+  /-- Weights, caches and states live on the CUDA device (`SPEC_CARDS/CUDA_RESIDENT.md`). -/
+  resident   : Bool := false
 
 instance : Inhabited Qwen4Runtime where
   default := {
@@ -363,6 +365,8 @@ def logExpertCache (rt : Qwen4Runtime) : IO Unit := do
 /-- Close all open `O_DIRECT` VA banks and optional Engram shard. -/
 def close (rt : Qwen4Runtime) : IO Unit := do
   try rt.logExpertCache catch _ => pure ()
+  if rt.resident then
+    try residentClose 0 catch _ => pure ()
   for (_, h) in rt.bankIds do
     try bankClose h catch _ => pure ()
   if let some sh := rt.engram? then
@@ -537,6 +541,18 @@ private def trimExpertCaches (rt : Qwen4Runtime) : IO Unit := do
     for (_, h) in rt.cachedBanks do
       if (← bankCacheGet h 6) != 0 then discard <| bankCacheSet h 0 0 0
 
+/-- Rotary table of the resident engine: 2112 positions of 32 `(cos, sin)` F32 pairs. -/
+private def residentRope (d : Qwen4RuntimeDims) : ByteArray := Id.run do
+  let mut out := ByteArray.emptyWithCapacity (2112 * 32 * 8)
+  let push (o : ByteArray) (x : Float) : ByteArray :=
+    let u := x.toFloat32.toBits
+    ((o.push u.toUInt8).push (u >>> 8).toUInt8 |>.push (u >>> 16).toUInt8).push (u >>> 24).toUInt8
+  for p in [:2112] do
+    for k in [:32] do
+      let a := p.toFloat / Float.pow d.ropeTheta ((2 * k).toFloat / 64.0)
+      out := push (push out a.cos) a.sin
+  return out
+
 /-- Open a `.linfer` v2 model. A PLE layer requires its matching `HQ_PAGE` Engram shard. -/
 def openModel (modelPath : String) (engramPath? : Option String := none)
     (cdspH64 : UInt64 := 0) (pagedMoe : Bool := false)
@@ -552,6 +568,10 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
       if cdspH64 == 0 then throw (IO.userError "LINFER_CDSP_EXPERTS=1 requires a live CDSP handle")
       pure cdspH64
     | _ => throw (IO.userError "LINFER_CDSP_EXPERTS must be 0 or 1")
+  let resident ← match ← IO.getEnv "LINFER_CUDA_RESIDENT" with
+    | none | some "0" => pure false
+    | some "1" => pure true
+    | _ => throw (IO.userError "LINFER_CUDA_RESIDENT must be 0 or 1")
   let fd ← odirectOpen modelPath
   let (manifest, fileSize) ← try
     let fsz := (← odirectSize fd).toNat
@@ -607,7 +627,7 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
         throw (IO.userError s!"Qwen4Runtime: bank {b.bankId} exceeds file size")
       let forceExpert := pageExpertBanks && routedExpertBank dims.numLayers b.bankId manifest.tensors
       if forceExpert then IO.eprintln s!"[Qwen4Runtime] paging routed expert bank {b.bankId}"
-      let forcePaged := forceExpert || (pagedMoe && (b.residency == .pagedOdirectRing || b.bankId > 0))
+      let forcePaged := resident || forceExpert || (pagedMoe && (b.residency == .pagedOdirectRing || b.bankId > 0))
       let mut usePaged : UInt32 := 1
       unless forcePaged do
         let available ← readMemAvailableMiB
@@ -634,6 +654,9 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
         let pair ← readParamBytesAndFloats manifest tmap openedBanks t.name
         smalls := smalls.push (t.name, pair.1, pair.2)
 
+    if resident then
+      let some path := engramPath? | throw (IO.userError "LINFER_CUDA_RESIDENT=1 requires --engram")
+      residentOpen modelPath path (residentRope dims)
     let cachedBanks ← enableExpertCaches dims tmap pagedBanks residentMiB expertCacheMiB preloadLimitMiB
     if expertCacheMiB > 0 && cachedBanks.isEmpty then
       IO.eprintln "[expert-cache] disabled (no eligible pair or insufficient budget)"
@@ -649,8 +672,11 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
       pleTables := buildPleHashTables dims 0
       hasMtp := hasMtp
       smallCache := smalls
+      resident := resident
     }
   catch e =>
+    if resident then
+      try residentClose 0 catch _ => pure ()
     if let some sh := openedEngram? then
       try sh.close catch _ => pure ()
     for (_, bh) in openedBanks do
@@ -1264,6 +1290,51 @@ structure RuntimeGenStats where
 def decodeRateTenths (emitted elapsedMs : Nat) : Nat :=
   if elapsedMs == 0 then 0 else (emitted - 1) * 10000 / elapsedMs
 
+/-- Smallest probability of a whole draft chain that is still worth verifying (`SPEC_CARDS/CUDA_RESIDENT.md`). -/
+private def residentDraftFloor : Float := 0.5
+
+/-- `generateTokens` on the CUDA session: greedy tokens, drafts accepted by `verifyMtpDraft` alone. -/
+private def generateResident (rt : Qwen4Runtime) (promptIds : Array Nat) (maxNewTokens mtpWidth : Nat)
+    (isStop : Nat → Bool) (publish : Nat → Nat → IO Unit) : IO (List Nat × RuntimeGenStats) := do
+  let width := if rt.hasMtp then max 1 (min mtpWidth mtpMaxTreeNodes) else 1
+  let t0 ← IO.monoMsNow
+  let first ← residentPrefill (u32ArrayToByteArray (promptIds.map (·.toUInt32))) (if width > 1 then 1 else 0)
+  let t1 ← IO.monoMsNow
+  let mut stats : RuntimeGenStats := {
+    promptTokens := promptIds.size, emittedTokens := 0, prefillMs := t1 - t0
+    decodeMs := 0, mtpSteps := 0, mtpAccepted := 0 }
+  if maxNewTokens == 0 || isStop first.toNat then return ([], stats)
+  let mut emitted : Array Nat := #[first.toNat]
+  let mut anchor := first.toNat
+  let mut stopped := false
+  while !stopped && emitted.size < maxNewTokens do
+    let w := min width (maxNewTokens - emitted.size + 1)
+    let mut chain : Array Nat := #[anchor]
+    let mut p : Float := 1.0
+    let mut drafting := true
+    while drafting && chain.size < w do
+      let r ← residentDraft chain.back!.toUInt32
+      stats := { stats with mtpDrafted := stats.mtpDrafted + 1 }
+      p := p * (Float32.ofBits (r >>> 32).toUInt32).toFloat
+      drafting := p ≥ residentDraftFloor
+      if p ≥ residentDraftFloor / 2 then chain := chain.push r.toUInt32.toNat
+    let ids ← residentVerify (u32ArrayToByteArray (chain.map (·.toUInt32))) 0
+    let target := (List.range chain.size).map fun i => (readU32LE ids (4 * i)).toNat
+    let tree : MtpTreeSpec :=
+      { nodes := chain.size, parentIdx := (List.range chain.size).map fun i => i - 1 }
+    let some r := verifyMtpDraft tree chain.toList target
+      | throw (IO.userError "resident decode: malformed draft tree")
+    residentAccept r.emittedTokens.length.toUInt32
+    stats := { stats with mtpSteps := stats.mtpSteps + 1, mtpAccepted := stats.mtpAccepted + r.emittedTokens.length - 1 }
+    for tok in r.emittedTokens do
+      if !stopped && emitted.size < maxNewTokens then
+        if isStop tok then stopped := true
+        else
+          emitted := emitted.push tok
+          anchor := tok
+    publish emitted.size ((← IO.monoMsNow) - t1)
+  return (emitted.toList, { stats with emittedTokens := emitted.size, decodeMs := (← IO.monoMsNow) - t1 })
+
 /-- Prefill `promptIds` in `prefillChunk` batches, then decode up to `maxNewTokens` using
     lossless `blk.40` MTP speculative tree verification (`mtpWidth = 1..8`). -/
 def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens : Nat)
@@ -1281,6 +1352,13 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
   let prevTelem ← if publishTelemetry then readLiveTelemetry else pure {}
   if publishTelemetry then
     telemetrySet 1 0 prevTelem.tokensGenerated.toUInt32
+  if rt.resident then
+    let result ← rt.generateResident pIds maxNewTokens mtpWidth isStop fun n ms => do
+      if publishTelemetry then
+        telemetrySet 2 (decodeRateTenths n ms).toUInt32 (prevTelem.tokensGenerated + n).toUInt32
+    if publishTelemetry then
+      telemetrySet 0 0 (prevTelem.tokensGenerated + result.1.length).toUInt32
+    return result
   let t0 ← IO.monoMsNow
   let mut cache := Qwen4CacheState.empty d
   let mut pos := 0
@@ -1435,6 +1513,27 @@ private def checkedPpl (nllSum : Float) (count : Nat) : IO Float := do
   if !ppl.isFinite || ppl < 1.0 then throw (IO.userError "evalPerplexity invalid perplexity")
   return ppl
 
+/-- `evalPerplexity` on the CUDA session: the same windows and scored positions. -/
+private def residentPerplexity (rt : Qwen4Runtime) (tokenIds : Array Nat) (win : Nat) : IO Float := do
+  let bytes (a b : Nat) := u32ArrayToByteArray ((tokenIds.extract a b).map (·.toUInt32))
+  let mut nllSum : Float := 0.0
+  let mut scored : Nat := 0
+  for ci in [:tokenIds.size / win] do
+    let base := ci * win
+    discard <| residentPrefill (bytes base (base + win / 2)) 0
+    let mut pos := win / 2
+    while pos < win - 1 do
+      let n := min 8 (win - 1 - pos)
+      let out ← residentVerify (bytes (base + pos) (base + pos + n)) 1
+      let nll ← logitsEval n.toUInt32 rt.dims.vocabSize.toUInt32 1 (out.extract (4 * n) out.size)
+        (bytes (base + pos + 1) (base + pos + n + 1))
+      residentAccept n.toUInt32
+      nllSum := nllSum + readF64LE nll
+      scored := scored + n
+      pos := pos + n
+    IO.eprintln s!"[evalPerplexity] [{ci + 1}/{tokenIds.size / win}] scored={scored} ppl={← checkedPpl nllSum scored}"
+  checkedPpl nllSum scored
+
 /-- Exact teacher-forced cross-entropy perplexity `exp(-1/N ∑ log P(tok_{t+1} | tok_{≤t}))`.
     When `tokenIds.size >= win` and `win >= 64`, evaluates standard `llama-perplexity` non-overlapping
     `win`-token windows, prefilling the first `win / 2` context tokens without projecting logits and
@@ -1451,6 +1550,10 @@ def evalPerplexity (rt : Qwen4Runtime) (tokenIds : Array Nat) (chunkSz : Nat := 
     throw (IO.userError "evalPerplexity token outside vocabulary")
   let win := max contextWindow 2
   let step := max chunkSz 1
+  if rt.resident then
+    if traceDir.isSome || win < 64 || tokenIds.size < win then
+      throw (IO.userError "resident PPL needs complete windows of at least 64 tokens and writes no trace")
+    return ← rt.residentPerplexity tokenIds win
   if let some dir := traceDir then
     if win < 64 || tokenIds.size % win != 0 || tokenIds.size > 2^32 then
       throw (IO.userError "PPL trace requires complete windows of at least 64 tokens and UInt32 positions")

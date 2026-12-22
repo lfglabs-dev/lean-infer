@@ -24,7 +24,7 @@ def digest(path):
 
 
 def check_ptx(tmp):
-    expected = embed.embed(tmp)
+    expected = embed.embed(tmp)["projection.cu"]
     header = (tmp / "linfer_cuda_ptx.h").read_text(encoding="ascii")
     data = bytes(map(int, re.findall(r"\d+", header.split("{", 1)[1])))
     if data[-1] != 0 or sha256(data[:-1]).hexdigest() != expected:

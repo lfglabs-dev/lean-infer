@@ -113,4 +113,27 @@ opaque causalConv1d (mTokens channels kernel dilation applySilu : UInt32) (histF
 @[extern "linfer_moe_routed"]
 opaque moeRouted (guBankId guInBankOff dnBankId dnInBankOff : UInt64) (fmtTag hadBlock mTokens hiddenDim numExperts topK moeInterm : UInt32) (xF32 routerLogitsF32 shOutF32 shGateF32 : @& ByteArray) (expertCdsp : UInt64 := 0) : IO ByteArray
 
+/-- Load a model and its Engram shard onto the CUDA device (`SPEC_CARDS/CUDA_RESIDENT.md`). One session per process. -/
+@[extern "linfer_resident_session_open"]
+opaque residentOpen (modelPath engramPath : @& String) (ropeF32 : @& ByteArray) : IO Unit
+
+@[extern "linfer_resident_session_close"]
+opaque residentClose (tag : UInt32) : IO Unit
+
+/-- Reset the session, run the prompt (UInt32 tokens) and return the greedy next token. Nonzero `mtp` also fills the drafter's cache. -/
+@[extern "linfer_resident_session_prefill"]
+opaque residentPrefill (tokensU32 : @& ByteArray) (mtp : UInt32) : IO UInt32
+
+/-- Draft the token after `token`. Low 32 bits: the draft. High 32 bits: its probability as Binary32. -/
+@[extern "linfer_resident_session_draft"]
+opaque residentDraft (token : UInt32) : IO UInt64
+
+/-- Run 1 to 8 tokens. Returns the greedy UInt32 token after each, then their F32 logits when `logits` is nonzero. -/
+@[extern "linfer_resident_session_verify"]
+opaque residentVerify (tokensU32 : @& ByteArray) (logits : UInt32) : IO ByteArray
+
+/-- Keep the first `n` tokens of the last `residentVerify`; the others leave no trace. -/
+@[extern "linfer_resident_session_accept"]
+opaque residentAccept (n : UInt32) : IO Unit
+
 end LeanInfer.Host
