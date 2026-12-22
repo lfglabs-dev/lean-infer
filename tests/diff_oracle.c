@@ -8,12 +8,19 @@
 /* Automated cross-backend differential oracle:
    verifies CPU scalar == CDSP Hexagon skel == Apple AMX/I8MM == ANE FP16-prescaled reference
    across HQ8 (8-bit), HQ4_TILE (4-bit), HQ3_HAD (3-bit), and HQ2_HAD (2-bit) at M = 1, 4, 8.
+   With LINFER_ENABLE_CUDA the same tiles also run through cuda/driver.h and libcuda.so.1.
    Line + FNV-1a-64 locked in TRUSTED.md. */
 
 #include "linfer_cdsp_skel.c"
 #include "linfer_backend.h"
 #include "linfer_backend_amx.h"
 #include "linfer_backend_ane.h"
+#ifdef LINFER_ENABLE_CUDA
+#include "../cuda/driver.h"
+#define ORACLE_CUDA " == CUDA"
+#else
+#define ORACLE_CUDA ""
+#endif
 
 int32_t linfer_cdsp_moe_pingpong(void *a, void *b, void *c, void *d) { (void)a;(void)b;(void)c;(void)d; return 0; }
 int32_t linfer_cdsp_deltanet_chunk(void *a, void *b, void *c) { (void)a;(void)b;(void)c; return 0; }
@@ -64,6 +71,15 @@ int main(void) {
     const float    off_tbl[4]   = { -128.f, -8.f, -4.f, -1.5f };
     const uint32_t ms[3]        = { 1u, 4u, 8u };
     int checked = 0;
+#ifdef LINFER_ENABLE_CUDA
+    static LinferCuda cuda;
+    int cuda_rc = linfer_cuda_open(&cuda, 1u << 20);
+    if (cuda_rc) {
+        fprintf(stderr, "CUDA open failed rc=%d op=%s code=%d\n", cuda_rc,
+                cuda.error_op ? cuda.error_op : "none", cuda.error_code);
+        return 1;
+    }
+#endif
 
     for (int fi = 0; fi < 4; ++fi) {
         uint32_t fmt = cdsp_fmts[fi], bits = bits_tbl[fi];
@@ -89,6 +105,17 @@ int main(void) {
             float y_cpu[8 * 64] = {0}, y_amx[8 * 64] = {0}, y_cdsp[8 * 64] = {0};
             cpu_scalar_ref(bits, offset, M, tile, xq, xs, y_cpu);
             linfer_amx_gemm_supertile(bits, M, 64u, 64u, tile, xq, 64u, xs, bias, 1u, y_amx);
+
+#ifdef LINFER_ENABLE_CUDA
+            float y_cuda[8 * 64];
+            for (uint32_t i = 0u; i < 8u * 64u; ++i) y_cuda[i] = NAN;
+            assert(linfer_cuda_project(&cuda, (uint64_t)fi + 1u, 0u, tile, tbytes, xq, xs, bias,
+                                       y_cuda, bits, 64u, 1u, M) == 0);
+            for (uint32_t i = 0u; i < M * 64u; ++i) {
+                assert(fabsf(y_cuda[i] - y_cpu[i]) <= 2e-2f * (1.f + fabsf(y_cpu[i])));
+                assert(fabsf(y_cuda[i] - y_amx[i]) <= 1e-4f * (1.f + fabsf(y_amx[i])));
+            }
+#endif
 
             /* CDSP Method 4 persistent-VA path */
             uint32_t bank_bytes = 8192u;
@@ -143,6 +170,10 @@ int main(void) {
         }
         free(tile);
     }
-    printf("cross-backend diff_oracle PASS cases=%d (CPU == CDSP_Method4 == AMX/I8MM == ANE_prescale)\n", checked);
+#ifdef LINFER_ENABLE_CUDA
+    assert(cuda.stats.completed == (uint64_t)checked && cuda.stats.uploads == 4u);
+    assert(linfer_cuda_close(&cuda) == 0);
+#endif
+    printf("cross-backend diff_oracle PASS cases=%d (CPU == CDSP_Method4 == AMX/I8MM == ANE_prescale" ORACLE_CUDA ")\n", checked);
     return 0;
 }
