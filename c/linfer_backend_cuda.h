@@ -3,10 +3,16 @@
 
 #include "linfer_backend.h"
 
+#ifdef LINFER_ENABLE_CUDA
+/* Defined in linfer_host_shim.c next to the bank pager. */
+static int linfer_cuda_gemm(const LinferGemmDesc *d, int *rc);
+#endif
+
 static int linfer_cuda_plugin_available(void) {
 #ifdef LINFER_ENABLE_CUDA
-    const char *env = getenv("LINFER_CUDA_MIB");
-    return env && env[0] && strcmp(env, "0") != 0;
+    /* Set means requested. cuda_budget rejects an empty, zero or malformed value,
+       which must surface as an error instead of a CPU run. */
+    return getenv("LINFER_CUDA_MIB") != NULL;
 #else
     return 0;
 #endif
@@ -24,7 +30,11 @@ static const LinferBackendVtable g_linfer_backend_cuda = {
         .flags                 = LINFER_BFLAG_PERSISTENT_VA | LINFER_BFLAG_UNIFIED_MEM,
     },
     .available = linfer_cuda_plugin_available,
+#ifdef LINFER_ENABLE_CUDA
+    .gemm      = linfer_cuda_gemm,
+#else
     .gemm      = NULL,
+#endif
 };
 
 #endif

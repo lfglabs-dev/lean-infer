@@ -69,14 +69,14 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 3204 lines, fnv1a64=0x78686526ac235142
-`c/linfer_backend.h`, 107 lines, fnv1a64=0x1c1ddc7cd018a46b
-`c/linfer_backend_cpu.h`, 23 lines, fnv1a64=0xf29f190f1eaec37d
-`c/linfer_backend_cdsp.h`, 25 lines, fnv1a64=0x95904146ae26eb19
-`c/linfer_backend_cuda.h`, 30 lines, fnv1a64=0xea0703cc0d3b9360
+`c/linfer_host_shim.c`, 3209 lines, fnv1a64=0x12dd2c07def17df6
+`c/linfer_backend.h`, 127 lines, fnv1a64=0x86e433a136aef5d2
+`c/linfer_backend_cpu.h`, 26 lines, fnv1a64=0x4d736e553ec31af9
+`c/linfer_backend_cdsp.h`, 28 lines, fnv1a64=0x1017f50db44ebf11
+`c/linfer_backend_cuda.h`, 40 lines, fnv1a64=0xc78b50499686bc83
 `c/linfer_backend_amx.h`, 209 lines, fnv1a64=0x1b09d601569856a1
 `c/linfer_backend_ane.h`, 128 lines, fnv1a64=0x39bb25e13fdbbb06
-`c/linfer_backend_gpu.h`, 667 lines, fnv1a64=0xfeea17cea0a94073
+`c/linfer_backend_gpu.h`, 691 lines, fnv1a64=0x732a9545c8daaf36
 `LeanInfer/Host/OdirectFfi.lean`, 116 lines, fnv1a64=0xc7e67ceaafb410f8
 
 - **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
@@ -208,7 +208,7 @@ See [replay coverage and limits](docs/CDSP_REPLAY.md). The fixture stays outside
 parity in a standalone Linux executable.
 
 `tests/expert_dsp.c`, 254 lines, fnv1a64=0xca0c446fcc8d253a
-`tests/backend_vtable.c`, 33 lines, fnv1a64=0x81262bcbfb74dd3d
+`tests/backend_vtable.c`, 98 lines, fnv1a64=0xde02ee08b4507ffd
 `tests/apple_silicon.c`, 87 lines, fnv1a64=0x3fa8e1460d5fc386
 `tests/diff_oracle.c`, 179 lines, fnv1a64=0x88075f02ea96152a
 
@@ -311,7 +311,7 @@ After the final lease drains, close invalidates keys for that bank. The last
 bank close destroys the context. See [runtime scope](SPEC_CARDS/CUDA_PROJECTION.md).
 
 `cuda/moe.h`, 54 lines, fnv1a64=0x06880c10a56255f2
-`tests/cuda_moe.c`, 80 lines, fnv1a64=0x4755825ca413211b
+`tests/cuda_moe.c`, 116 lines, fnv1a64=0xa7dfd4f52a192537
 
 The optional grouped dispatcher holds both resident expert leases for the
 entire call, including SwiGLU, quantization and host readback. The CPU

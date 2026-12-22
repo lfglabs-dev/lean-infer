@@ -55,25 +55,27 @@ typedef struct {
     uint32_t rows;
     uint32_t cols;
     float offset;
-    const uint8_t *w_ptr;
+    void *bank;              /* leased LinferBank, held by the caller for the whole call */
+    const uint8_t *bank_ptr; /* bank base, NULL when paged */
     uint64_t bank_id;
+    uint64_t bank_bytes;
+    uint32_t bank_slot;
     uint64_t in_bank_off;
     uint64_t need_w;
     const float *x_in;
     float *y_out;
-    const int8_t *xq_all;
-    const float *xs_all;
-    const float *bias_all;
     uint64_t cdsp_h64;
     int is_rpcmem;
     int paged;
-    uint32_t aligned_bytes;
 } LinferGemmDesc;
 
+/* gemm returns 0 to decline: *rc is untouched and the next backend may overwrite
+   y_out. It returns 1 when it took the work: *rc is 0 or an error, and an error
+   ends dispatch. Declining is separate from *rc because CDSP codes are arbitrary. */
 typedef struct {
     LinferBackendCaps caps;
     int (*available)(void);
-    int (*gemm)(const LinferGemmDesc *d);
+    int (*gemm)(const LinferGemmDesc *d, int *rc);
 } LinferBackendVtable;
 
 static const LinferBackendVtable *g_linfer_backends[LINFER_BACKEND_COUNT];
@@ -102,6 +104,24 @@ static inline uint32_t linfer_backend_registered_count(void) {
 static inline int linfer_backend_supports_fmt(const LinferBackendVtable *vt, uint32_t fmt_tag) {
     if (!vt || fmt_tag > 6u) return 0;
     return (vt->caps.quant_mask & (1u << fmt_tag)) != 0u;
+}
+
+/* Dense GEMM priority. The CPU is last and takes every format. AMX and ANE
+   have no dense kernel here (gemm == NULL) and are skipped. */
+static const LinferBackendKind linfer_gemm_order[LINFER_BACKEND_COUNT] = {
+    LINFER_BACKEND_METAL_VULKAN, LINFER_BACKEND_CDSP, LINFER_BACKEND_CUDA,
+    LINFER_BACKEND_ANE, LINFER_BACKEND_AMX, LINFER_BACKEND_CPU
+};
+
+/* Run the first backend that takes `d` and return it with its result in *rc.
+   NULL means that no backend took the work. */
+static inline const LinferBackendVtable *linfer_backend_dispatch_gemm(const LinferGemmDesc *d, int *rc) {
+    for (unsigned i = 0; i < LINFER_BACKEND_COUNT; ++i) {
+        const LinferBackendVtable *vt = linfer_backend_get(linfer_gemm_order[i]);
+        if (vt && vt->gemm && linfer_backend_supports_fmt(vt, d->fmt_tag) && vt->available() && vt->gemm(d, rc))
+            return vt;
+    }
+    return NULL;
 }
 
 #endif
