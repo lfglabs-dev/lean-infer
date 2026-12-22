@@ -4,7 +4,7 @@
 #include "linfer_backend.h"
 
 /* Defined in linfer_host_shim.c next to the FastRPC session. */
-static int linfer_cdsp_gemm(const LinferGemmDesc *d);
+static int linfer_cdsp_gemm(const LinferGemmDesc *d, int *rc);
 
 static int linfer_cdsp_plugin_available(void) {
     return __atomic_load_n(&g_cdsp, __ATOMIC_ACQUIRE) != NULL;

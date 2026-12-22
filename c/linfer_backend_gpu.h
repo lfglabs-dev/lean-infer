@@ -640,9 +640,9 @@ static inline int linfer_vk_bank_gemm(uint32_t s, uint32_t f, uint32_t h, uint32
 
 /* Large resident dense projections only: below the element threshold the queue
    submit costs more than the CPU kernel. Any Vulkan failure declines. */
-static int linfer_gpu_gemm(const LinferGemmDesc *d) {
+static int linfer_gpu_gemm(const LinferGemmDesc *d, int *rc) {
     static uint64_t vk_min_e = 0ULL;
-    if (!linfer_vk_enabled() || d->paged || d->fmt_tag > 3u) return LINFER_GEMM_DECLINED;
+    if (!linfer_vk_enabled() || d->paged || d->fmt_tag > 3u) return 0;
     uint64_t min_e = __atomic_load_n(&vk_min_e, __ATOMIC_RELAXED);
     if (!min_e) {
         const char *ev = getenv("LINFER_VULKAN_MIN_ELEMS");
@@ -654,10 +654,12 @@ static int linfer_gpu_gemm(const LinferGemmDesc *d) {
         min_e = (v >= 1048576ULL) ? v : 1048576ULL;
         __atomic_store_n(&vk_min_e, min_e, __ATOMIC_RELAXED);
     }
-    if ((uint64_t)d->rows * d->cols < min_e) return LINFER_GEMM_DECLINED;
+    if ((uint64_t)d->rows * d->cols < min_e) return 0;
     linfer_vk_register_bank(d->bank_slot, d->bank_ptr, (size_t)d->bank_bytes);
-    return linfer_vk_bank_gemm(d->bank_slot, d->cdsp_fmt, d->had_block, d->m_tokens, d->rows, d->cols,
-                               d->in_bank_off, d->x_in, d->y_out) == 0 ? 0 : LINFER_GEMM_DECLINED;
+    if (linfer_vk_bank_gemm(d->bank_slot, d->cdsp_fmt, d->had_block, d->m_tokens, d->rows, d->cols,
+                            d->in_bank_off, d->x_in, d->y_out) != 0) return 0;
+    *rc = 0;
+    return 1;
 }
 
 static int linfer_gpu_plugin_available(void) {

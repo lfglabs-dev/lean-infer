@@ -4,7 +4,7 @@
 #include "linfer_backend.h"
 
 /* Defined in linfer_host_shim.c next to the ARM/x86 row kernels. */
-static int linfer_cpu_gemm(const LinferGemmDesc *d);
+static int linfer_cpu_gemm(const LinferGemmDesc *d, int *rc);
 
 static int linfer_cpu_available(void) { return 1; }
 

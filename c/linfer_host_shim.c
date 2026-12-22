@@ -1713,7 +1713,7 @@ static int quant_acts_make(const LinferGemmDesc *d, QuantActs *q) {
     return 0;
 }
 
-static int linfer_cpu_gemm(const LinferGemmDesc *d) {
+static int cpu_gemm_run(const LinferGemmDesc *d) {
     LinferBank *b = (LinferBank *)d->bank;
     uint8_t *tmp_w = NULL;
     const uint8_t *w_ptr;
@@ -1747,28 +1747,33 @@ static int linfer_cpu_gemm(const LinferGemmDesc *d) {
     return 0;
 }
 
-static int linfer_cdsp_gemm(const LinferGemmDesc *d) {
+static int linfer_cpu_gemm(const LinferGemmDesc *d, int *rc) {
+    *rc = cpu_gemm_run(d);
+    return 1;
+}
+
+static int linfer_cdsp_gemm(const LinferGemmDesc *d, int *rc) {
     if (!d->cdsp_h64 || !d->is_rpcmem || d->paged || d->fmt_tag > 3u || d->m_tokens < cdsp_m_threshold() ||
-        (uint64_t)d->rows * d->cols < 4194304ULL || cdsp_bind() != 0) return LINFER_GEMM_DECLINED;
+        (uint64_t)d->rows * d->cols < 4194304ULL) return 0;
     const char *opt = getenv("LINFER_CDSP_BATCH");
     int batched = (opt && !strcmp(opt, "1")) || d->m_tokens >= 3u;
     LinferBank *b = (LinferBank *)d->bank;
-    return rpc_projection(d->cdsp_h64, b->ptr, (uint32_t)((d->bank_bytes + 4095u) & ~4095ULL),
-                          (uint32_t)d->in_bank_off, d->cdsp_fmt, d->had_block,
-                          d->m_tokens, d->rows, d->cols, batched ? 8u : 1u, d->x_in, d->y_out);
+    *rc = rpc_projection(d->cdsp_h64, b->ptr, (uint32_t)((d->bank_bytes + 4095u) & ~4095ULL),
+                         (uint32_t)d->in_bank_off, d->cdsp_fmt, d->had_block,
+                         d->m_tokens, d->rows, d->cols, batched ? 8u : 1u, d->x_in, d->y_out);
+    return 1;
 }
 
 #ifdef LINFER_ENABLE_CUDA
-static int linfer_cuda_gemm(const LinferGemmDesc *d) {
+static int linfer_cuda_gemm(const LinferGemmDesc *d, int *rc) {
     const char *mib = getenv("LINFER_CUDA_MIB");
-    if (!mib || d->cdsp_h64 || d->fmt_tag > 3u) return LINFER_GEMM_DECLINED;
+    if (!mib || d->cdsp_h64 || d->fmt_tag > 3u) return 0;
     QuantActs q = {0};
-    int rc = quant_acts_make(d, &q);
-    if (rc) return rc;
-    rc = cuda_projection(mib, (LinferBank *)d->bank, d->bank_id, d->in_bank_off, d->need_w, q.xq, q.xs, q.bias,
-                         d->y_out, d->bits, d->rows, (d->cols + 63u) >> 6, d->m_tokens);
+    if ((*rc = quant_acts_make(d, &q))) return 1;
+    *rc = cuda_projection(mib, (LinferBank *)d->bank, d->bank_id, d->in_bank_off, d->need_w, q.xq, q.xs, q.bias,
+                          d->y_out, d->bits, d->rows, (d->cols + 63u) >> 6, d->m_tokens);
     quant_acts_free(&q);
-    return rc;
+    return 1;
 }
 #endif
 
@@ -1802,8 +1807,8 @@ LEAN_EXPORT lean_obj_res linfer_bank_gemm(uint64_t cdsp_h64, uint64_t src_bank_i
         .x_in = (const float *)lean_sarray_cptr(x_obj), .y_out = (float *)lean_sarray_cptr(y_ba),
         .cdsp_h64 = cdsp_h64, .is_rpcmem = b->is_rpcmem, .paged = b->paged,
     };
-    const LinferBackendVtable *used;
-    int rc = linfer_backend_dispatch_gemm(&d, &used);
+    int rc = ENOTSUP;
+    const LinferBackendVtable *used = linfer_backend_dispatch_gemm(&d, &rc);
     bank_release(b);
     if (!rc) return lean_io_result_mk_ok(y_ba);
     lean_dec_ref(y_ba);

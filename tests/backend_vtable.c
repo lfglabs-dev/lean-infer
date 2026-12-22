@@ -4,45 +4,62 @@
 #include <string.h>
 #include "../c/linfer_host_shim.c"
 
-static int calls[LINFER_BACKEND_COUNT], reply[LINFER_BACKEND_COUNT];
+static int calls[LINFER_BACKEND_COUNT], takes[LINFER_BACKEND_COUNT], result[LINFER_BACKEND_COUNT];
 static int yes(void) { return 1; }
 static int no(void) { return 0; }
-static int fake_gpu(const LinferGemmDesc *d) { (void)d; ++calls[LINFER_BACKEND_METAL_VULKAN]; return reply[LINFER_BACKEND_METAL_VULKAN]; }
-static int fake_cdsp(const LinferGemmDesc *d) { (void)d; ++calls[LINFER_BACKEND_CDSP]; return reply[LINFER_BACKEND_CDSP]; }
-static int fake_cpu(const LinferGemmDesc *d) { (void)d; ++calls[LINFER_BACKEND_CPU]; return reply[LINFER_BACKEND_CPU]; }
+#define FAKE(name, kind) static int name(const LinferGemmDesc *d, int *rc) { \
+    (void)d; ++calls[kind]; if (!takes[kind]) return 0; *rc = result[kind]; return 1; }
+FAKE(fake_cpu, LINFER_BACKEND_CPU)
+FAKE(fake_cdsp, LINFER_BACKEND_CDSP)
+FAKE(fake_cuda, LINFER_BACKEND_CUDA)
+FAKE(fake_amx, LINFER_BACKEND_AMX)
+FAKE(fake_ane, LINFER_BACKEND_ANE)
+FAKE(fake_gpu, LINFER_BACKEND_METAL_VULKAN)
 
 static void dispatch_contract(void) {
-    const LinferBackendVtable *saved[LINFER_BACKEND_COUNT], *used;
+    int (*fakes[])(const LinferGemmDesc *, int *) = { fake_cpu, fake_cdsp, fake_cuda, fake_amx, fake_ane, fake_gpu };
+    const LinferBackendKind want[] = { LINFER_BACKEND_METAL_VULKAN, LINFER_BACKEND_CDSP, LINFER_BACKEND_CUDA,
+                                       LINFER_BACKEND_ANE, LINFER_BACKEND_AMX, LINFER_BACKEND_CPU };
+    const LinferBackendVtable *saved[LINFER_BACKEND_COUNT];
+    LinferBackendVtable vt[LINFER_BACKEND_COUNT];
     memcpy(saved, g_linfer_backends, sizeof saved);
     memset(g_linfer_backends, 0, sizeof g_linfer_backends);
-    LinferGemmDesc d = { .fmt_tag = 1u };
-    assert(linfer_backend_dispatch_gemm(&d, &used) == LINFER_GEMM_DECLINED && !used);
-    LinferBackendVtable gpu = *saved[LINFER_BACKEND_METAL_VULKAN], cdsp = *saved[LINFER_BACKEND_CDSP],
-                        cpu = *saved[LINFER_BACKEND_CPU];
-    gpu.available = cdsp.available = cpu.available = yes;
-    gpu.gemm = fake_gpu; cdsp.gemm = fake_cdsp; cpu.gemm = fake_cpu;
-    assert(!linfer_backend_register(&gpu) && !linfer_backend_register(&cdsp) && !linfer_backend_register(&cpu));
-    /* A decline moves on, success stops. */
-    reply[LINFER_BACKEND_METAL_VULKAN] = LINFER_GEMM_DECLINED;
-    assert(linfer_backend_dispatch_gemm(&d, &used) == 0 && used == &cdsp);
-    assert(calls[LINFER_BACKEND_METAL_VULKAN] == 1 && calls[LINFER_BACKEND_CDSP] == 1 && !calls[LINFER_BACKEND_CPU]);
-    /* A hard failure stops and never reaches the CPU. */
-    reply[LINFER_BACKEND_CDSP] = EIO;
-    assert(linfer_backend_dispatch_gemm(&d, &used) == EIO && used == &cdsp && !calls[LINFER_BACKEND_CPU]);
+    LinferGemmDesc d = { .fmt_tag = 2u };
+    int rc = -7;
+    assert(!linfer_backend_dispatch_gemm(&d, &rc) && rc == -7);
+    for (int k = 0; k < LINFER_BACKEND_COUNT; ++k) {
+        vt[k] = *saved[k];
+        vt[k].available = yes;
+        vt[k].gemm = fakes[k];
+        assert(!linfer_backend_register(&vt[k]));
+    }
+    /* Each decline hands over to the next backend in this exact order. */
+    for (int i = 0; i < LINFER_BACKEND_COUNT; ++i) {
+        memset(calls, 0, sizeof calls);
+        memset(takes, 0, sizeof takes);
+        takes[want[i]] = 1;
+        assert(linfer_backend_dispatch_gemm(&d, &rc) == &vt[want[i]] && rc == 0);
+        for (int j = 0; j < LINFER_BACKEND_COUNT; ++j) assert(calls[want[j]] == (j <= i));
+    }
+    /* Any error value ends dispatch and never reaches the CPU. */
+    const int codes[] = { EIO, -1, 0x4c494e46, 1 };
+    for (unsigned i = 0; i < sizeof codes / sizeof *codes; ++i) {
+        memset(calls, 0, sizeof calls);
+        memset(takes, 0, sizeof takes);
+        takes[LINFER_BACKEND_CDSP] = takes[LINFER_BACKEND_CPU] = 1;
+        result[LINFER_BACKEND_CDSP] = codes[i];
+        assert(linfer_backend_dispatch_gemm(&d, &rc) == &vt[LINFER_BACKEND_CDSP] && rc == codes[i]);
+        assert(!calls[LINFER_BACKEND_CPU]);
+    }
     /* Unavailable backends and unsupported formats are never called. */
-    int seen = calls[LINFER_BACKEND_CDSP];
-    cdsp.available = no;
-    assert(linfer_backend_dispatch_gemm(&d, &used) == 0 && used == &cpu);
-    cdsp.available = yes;
+    memset(calls, 0, sizeof calls);
+    vt[LINFER_BACKEND_CDSP].available = no;
+    assert(linfer_backend_dispatch_gemm(&d, &rc) == &vt[LINFER_BACKEND_CPU]);
+    vt[LINFER_BACKEND_CDSP].available = yes;
     d.fmt_tag = 5u;
-    assert(linfer_backend_dispatch_gemm(&d, &used) == 0 && used == &cpu);
-    assert(calls[LINFER_BACKEND_CDSP] == seen);
+    assert(linfer_backend_dispatch_gemm(&d, &rc) == &vt[LINFER_BACKEND_CPU] && rc == 0);
+    assert(!calls[LINFER_BACKEND_CDSP]);
     memcpy(g_linfer_backends, saved, sizeof saved);
-    /* Every backend appears exactly once in the priority order. */
-    unsigned mask = 0;
-    for (unsigned i = 0; i < LINFER_BACKEND_COUNT; ++i) mask |= 1u << linfer_gemm_order[i];
-    assert(mask == (1u << LINFER_BACKEND_COUNT) - 1u);
-    assert(linfer_gemm_order[LINFER_BACKEND_COUNT - 1] == LINFER_BACKEND_CPU);
 }
 
 int main(void) {

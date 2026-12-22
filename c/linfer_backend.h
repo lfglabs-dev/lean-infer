@@ -69,15 +69,13 @@ typedef struct {
     int paged;
 } LinferGemmDesc;
 
-/* gemm result: 0 = y_out complete, LINFER_GEMM_DECLINED = not handled and y_out
-   may be overwritten by the next backend, anything else = hard failure. A hard
-   failure ends dispatch: it must never turn into a silent CPU fallback. */
-enum { LINFER_GEMM_DECLINED = 0x4c494e46 };
-
+/* gemm returns 0 to decline: *rc is untouched and the next backend may overwrite
+   y_out. It returns 1 when it took the work: *rc is 0 or an error, and an error
+   ends dispatch. Declining is separate from *rc because CDSP codes are arbitrary. */
 typedef struct {
     LinferBackendCaps caps;
     int (*available)(void);
-    int (*gemm)(const LinferGemmDesc *d);
+    int (*gemm)(const LinferGemmDesc *d, int *rc);
 } LinferBackendVtable;
 
 static const LinferBackendVtable *g_linfer_backends[LINFER_BACKEND_COUNT];
@@ -115,19 +113,15 @@ static const LinferBackendKind linfer_gemm_order[LINFER_BACKEND_COUNT] = {
     LINFER_BACKEND_ANE, LINFER_BACKEND_AMX, LINFER_BACKEND_CPU
 };
 
-/* Run the first backend that takes `d`. *used names the backend that returned
-   the result. LINFER_GEMM_DECLINED means that none did. */
-static inline int linfer_backend_dispatch_gemm(const LinferGemmDesc *d, const LinferBackendVtable **used) {
-    *used = NULL;
+/* Run the first backend that takes `d` and return it with its result in *rc.
+   NULL means that no backend took the work. */
+static inline const LinferBackendVtable *linfer_backend_dispatch_gemm(const LinferGemmDesc *d, int *rc) {
     for (unsigned i = 0; i < LINFER_BACKEND_COUNT; ++i) {
         const LinferBackendVtable *vt = linfer_backend_get(linfer_gemm_order[i]);
-        if (!vt || !vt->gemm || !linfer_backend_supports_fmt(vt, d->fmt_tag) || !vt->available()) continue;
-        int rc = vt->gemm(d);
-        if (rc == LINFER_GEMM_DECLINED) continue;
-        *used = vt;
-        return rc;
+        if (vt && vt->gemm && linfer_backend_supports_fmt(vt, d->fmt_tag) && vt->available() && vt->gemm(d, rc))
+            return vt;
     }
-    return LINFER_GEMM_DECLINED;
+    return NULL;
 }
 
 #endif
