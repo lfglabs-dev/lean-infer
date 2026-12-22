@@ -59,6 +59,7 @@ static int table(int edit) { /* one bank, one 64x64 4-bit tensor (2176 bytes) at
         case 6: put(t + 76, 128, 4); break;        /* payload shorter than its tiles */
         case 7: put(b + 16, UINT64_MAX - 3, 8); break; /* bank wraps */
         case 8: put(t + 76, 0, 4); break;          /* no rows */
+        case 10: put(t + 76, INT32_MAX, 4); break; /* tile count near overflow */
         case 9: put(b + 16, 4088, 8); break;       /* unaligned tiles */
         default: break;
     }
@@ -70,7 +71,7 @@ static int table(int edit) { /* one bank, one 64x64 4-bit tensor (2176 bytes) at
 }
 
 int main(void) {
-    CHECK(!table(0)); for (int i = 1; i <= 9; ++i) CHECK(table(i));
+    CHECK(!table(0)); for (int i = 1; i <= 10; ++i) CHECK(table(i));
 
     int32_t p[150], next[RSTEP], d; float q; for (int i = 0; i < 150; ++i) p[i] = 10 + i;
     fresh(); reply[0] = 500;

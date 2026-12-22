@@ -615,6 +615,7 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
   let mut openedBanks : Array (Nat × UInt64) := #[]
   let mut pagedBanks := #[]
   let mut openedEngram? : Option EngramShard := none
+  let mut residentOpened := false
   try
     -- Validate coverage on the retained descriptor before allocating any weight bank.
     openedEngram? ← match hook?, engramPath? with
@@ -657,6 +658,7 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
     if resident then
       let some path := engramPath? | throw (IO.userError "LINFER_CUDA_RESIDENT=1 requires --engram")
       residentOpen modelPath path (residentRope dims)
+      residentOpened := true
     let cachedBanks ← enableExpertCaches dims tmap pagedBanks residentMiB expertCacheMiB preloadLimitMiB
     if expertCacheMiB > 0 && cachedBanks.isEmpty then
       IO.eprintln "[expert-cache] disabled (no eligible pair or insufficient budget)"
@@ -675,7 +677,7 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
       resident := resident
     }
   catch e =>
-    if resident then
+    if residentOpened then
       try residentClose 0 catch _ => pure ()
     if let some sh := openedEngram? then
       try sh.close catch _ => pure ()

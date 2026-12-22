@@ -3112,15 +3112,13 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_open(b_lean_obj_arg model, b_le
         return linfer_err("resident session already open or bad rotary table", EINVAL);
     }
     int rc = linfer_resident_open(&g_resident, lean_string_cstr(model), lean_string_cstr(engram), (const float *)lean_sarray_cptr(rope));
-    LinferResident *failed = rc ? g_resident : NULL;
-    lean_obj_res out = resident_done(rc, lean_box(0));
-    if (failed) {
-        pthread_mutex_lock(&g_resident_mu);
-        g_resident = NULL;
-        pthread_mutex_unlock(&g_resident_mu);
-        linfer_resident_close(failed);
-    }
-    return out;
+    if (!rc) return resident_done(0, lean_box(0));
+    char msg[256]; /* a failed session never becomes visible to other calls */
+    snprintf(msg, sizeof msg, "cuda resident: %s (errno %d)", g_resident ? g_resident->err : "out of memory", rc);
+    linfer_resident_close(g_resident);
+    g_resident = NULL;
+    pthread_mutex_unlock(&g_resident_mu);
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
 }
 LEAN_EXPORT lean_obj_res linfer_resident_session_close(uint32_t tag) {
     (void)tag;

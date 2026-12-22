@@ -645,15 +645,15 @@ template <int NT> __global__ void k_hscan(const uint8_t *w, int groups, const QA
     }
     for (int m = 0; m < NT; ++m) { sa[seg][r][m] = s[m]; se[seg][r][m] = e[m]; }
     __syncthreads();
-    if (seg) return;
-    for (int m = 0; m < NT; ++m) { // the slack covers float rounding in this sum and in the exact one
+    // All threads stay to the end: a barrier counts every thread of the block.
+    if (!seg) for (int m = 0; m < NT; ++m) { // the slack covers float rounding in this sum and in the exact one
         float a = sa[0][r][m] + sa[1][r][m] + sa[2][r][m] + sa[3][r][m], c = (se[0][r][m] + se[1][r][m] + se[2][r][m] + se[3][r][m]) * 1.0001f + 2e-3f;
         if (m < M) ub[(size_t)m * nb * 64 + b * 64 + r] = a + c;
         sa[0][r][m] = a; ix[r][m] = r;
     }
-    // reduce over the 64 rows; only segment 0 is still running
-    for (int l = 32; l; l >>= 1) { __syncthreads(); if (r < l) for (int m = 0; m < NT; ++m) if (sa[0][r + l][m] > sa[0][r][m]) { sa[0][r][m] = sa[0][r + l][m]; ix[r][m] = ix[r + l][m]; } }
-    if (!r) for (int m = 0; m < NT && m < M; ++m) { ba[m * nb + b] = sa[0][0][m]; br[m * nb + b] = b * 64 + ix[0][m]; }
+    // reduce over the 64 rows
+    for (int l = 32; l; l >>= 1) { __syncthreads(); if (!seg && r < l) for (int m = 0; m < NT; ++m) if (sa[0][r + l][m] > sa[0][r][m]) { sa[0][r][m] = sa[0][r + l][m]; ix[r][m] = ix[r + l][m]; } }
+    if (!threadIdx.x) for (int m = 0; m < NT && m < M; ++m) { ba[m * nb + b] = sa[0][0][m]; br[m * nb + b] = b * 64 + ix[0][m]; }
 }
 // Threshold of a token: the exact logit of its best coarse row, less a slack for the different summation order.
 __global__ void k_hthr(const float *ba, const int *br, int nb, Mat h, const QA *q, float *thr, int *cnt) { // block = token, 256 threads
@@ -684,10 +684,9 @@ template <int NT> __global__ void k_hexact(Mat h, const QA *q, int M, const int 
     if (on) row_sum<8, NT>(h.w, h.groups, h.off, row, seg, 4, q, mi, s);
     for (int m = 0; m < NT; ++m) sh[seg][r][m] = s[m];
     __syncthreads();
-    if (seg) return;
-    for (int m = 0; m < NT; ++m) { float v = 0.f; for (int k = 0; k < 4; ++k) v += sh[k][r][m]; sh[0][r][m] = on ? v : -1e30f; ix[r][m] = row; }
-    for (int l = 32; l; l >>= 1) { __syncthreads(); if (r < l) for (int m = 0; m < NT; ++m) { float x = sh[0][r + l][m], y = sh[0][r][m]; if (x > y || (x == y && ix[r + l][m] < ix[r][m])) { sh[0][r][m] = x; ix[r][m] = ix[r + l][m]; } } }
-    if (!r) for (int m = 0; m < NT && m < M; ++m) { bv[m * nb + b] = sh[0][0][m]; bi[m * nb + b] = ix[0][m]; }
+    if (!seg) for (int m = 0; m < NT; ++m) { float v = 0.f; for (int k = 0; k < 4; ++k) v += sh[k][r][m]; sh[0][r][m] = on ? v : -1e30f; ix[r][m] = row; }
+    for (int l = 32; l; l >>= 1) { __syncthreads(); if (!seg && r < l) for (int m = 0; m < NT; ++m) { float x = sh[0][r + l][m], y = sh[0][r][m]; if (x > y || (x == y && ix[r + l][m] < ix[r][m])) { sh[0][r][m] = x; ix[r][m] = ix[r + l][m]; } } }
+    if (!threadIdx.x) for (int m = 0; m < NT && m < M; ++m) { bv[m * nb + b] = sh[0][0][m]; bi[m * nb + b] = ix[0][m]; }
 }
 __global__ void k_hpick(const float *bv, const int *bi, int nb, int *out) { // ties go to the lowest row, as in k_argmax
     __shared__ float v[256]; __shared__ int ix[256]; int t = threadIdx.x, o = blockIdx.x * nb, k = 1 << 30; float b = -1e30f;

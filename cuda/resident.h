@@ -115,7 +115,7 @@ static inline void r_moe_weights(LinferResident *r, RLayer *y, const char *b) {
 }
 static inline void r_attn_weights(LinferResident *r, RLayer *y, const char *b) {
     y->sa = 1; y->q = r_mat(r, b, ".sa.q", 4, RHW, RH); y->k = r_mat(r, b, ".sa.k", 4, 512, RH); y->v = r_mat(r, b, ".sa.v", 4, 512, RH); y->o = r_mat(r, b, ".sa.o", 4, RH, 4096);
-    y->qn = r_vec(r, b, ".sa.qn", 128); y->kn = r_vec(r, b, ".sa.kn", 128); y->K = r_new(r, RMAXPOS * 512 * 4); y->V = r_new(r, RMAXPOS * 512 * 4);
+    y->qn = r_vec(r, b, ".sa.qn", 256); y->kn = r_vec(r, b, ".sa.kn", 256); y->K = r_new(r, RMAXPOS * 512 * 4); y->V = r_new(r, RMAXPOS * 512 * 4);
 }
 
 // Copy a whole file to the device through pinned memory and drop it from the page cache.
@@ -136,6 +136,7 @@ static inline Dev r_load(LinferResident *r, const char *path, uint64_t *size, ui
 static inline uint32_t r_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static inline uint64_t r_u64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 static inline uint64_t r_mix64(uint64_t v) { v += 0x9E3779B97F4A7C15ull; v = (v ^ v >> 30) * 0xBF58476D1CE4E5B9ull; v = (v ^ v >> 27) * 0x94D049BB133111EBull; return v ^ v >> 31; }
+static inline uint64_t r_tile_count(const RTensor *t) { return ((uint64_t)t->rows + 63) / 64 * (((uint64_t)t->cols + 63) / 64); }
 static inline void r_table(LinferResident *r, const char *path) { // tensor records; every span must lie inside its bank and the file
     enum { HEAD = 1 << 20 }; uint8_t *h = NULL; uint64_t size = 0; r->G = r_load(r, path, &size, &h, HEAD);
     if (r->err[0]) { free(h); return; }
@@ -148,7 +149,7 @@ static inline void r_table(LinferResident *r, const char *path) { // tensor reco
         for (; k < nb; ++k) if (r_u32(h + 64 + 32 * k) == bank) { bo = r_u64(h + 64 + 32 * k + 16); break; }
         if (k == nb || bo > size || off > size - bo || len > size - bo - off || t->rows <= 0 || t->cols <= 0) { RF(r, "tensor %s: bad span", t->name); break; }
         t->d = r->G + bo + off; int bits = t->fmt == 1 ? 3 : t->fmt == 2 ? 4 : t->fmt == 3 ? 8 : 0;
-        if (bits && ((t->d & 15) || (uint64_t)((t->rows + 63) / 64) * ((t->cols + 63) / 64) * (512 * bits + 128) > len)) { RF(r, "tensor %s: short or unaligned", t->name); break; }
+        if (bits && ((t->d & 15) || r_tile_count(t) * (512 * bits + 128) > len)) { RF(r, "tensor %s: short or unaligned", t->name); break; }
         r->nt = i + 1;
     }
     free(h);
@@ -194,29 +195,27 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
     if (!r->err[0]) RC(cuMemHostAlloc((void **)&r->slot, 64 << 20, 0)); // staging for the load, then the step slots
     if (r->err[0]) return r_leave(r);
     uint64_t es = 0; r_table(r, model); r->E = r_load(r, engram, &es, NULL, 0);
-    for (int i = 0; i < r->nt; ++i) { RTensor *t = r->t + i; int bits = t->fmt == 1 ? 3 : t->fmt == 2 ? 4 : t->fmt == 3 ? 8 : 0;
-        if (!bits || !strcmp(t->name, "tok_embd")) continue;
-        r_tiles(r, bits == 3 ? RK_repack3 : bits == 4 ? RK_repack4 : RK_repack8, t->d, 512 * bits + 128, 0, 0, (uint64_t)((t->rows + 63) / 64) * ((t->cols + 63) / 64)); }
     // Engram hash: odd multipliers and the first 16 primes above 9,999,999.
     uint64_t half = 0x7FFFFFFFFFFFFFFFull / RVOCAB / 2, p = 9999999, tot = 0;
     for (int i = 0; i < 3; ++i) r->mult[i] = 2 * (r_mix64(1234 + 0x9E3779B97F4A7C15ull * (i + 1)) % half) + 1;
     for (int h = 0; h < 16; ++h) { for (;;) { ++p; int ok = p % 2; for (uint64_t d = 3; ok && d * d <= p; d += 2) ok = p % d != 0; if (ok) break; } r->vs[h] = p; r->vo[h] = tot; tot += p; }
+    if (!r->err[0] && es / 4096 < (tot + 59) / 60) RF(r, "Engram shard: %llu bytes, need %llu", (unsigned long long)es, (unsigned long long)((tot + 59) / 60 * 4096)); // 60 rows per page
     RTensor *te = r_find(r, "tok_embd", ""); if (!r->err[0] && (!te || te->fmt != 2 || te->rows != RVOCAB || te->cols != RH)) RF(r, "tensor tok_embd: unexpected format"); r->emb = te ? te->d : 0;
     r->head = r_mat(r, "lm_head", "", 8, RVOCAB, RH); r->head4 = r->head; r->head4.bits = 4; r->head4.off = -8.f + 7.5f / 16; r->head4.rows = RDRAFT;
     uint64_t ht = RDRAFT / 64 * (RH / 64), hf = RVOCAB / 64 * (RH / 64);
-    r->head4.w = r_new(r, ht * 2176); r->headc = r_new(r, hf * RHCT); if (!r->err[0]) { r_tiles(r, RK_head4, r->head.w, 4224, r->head4.w, 2176, ht); r_tiles(r, RK_headc, r->head.w, 4224, r->headc, RHCT, hf); }
+    r->head4.w = r_new(r, ht * 2176); r->headc = r_new(r, hf * RHCT);
     r->fin = r_hyper(r, "hc_mix", "", 0);
     for (int l = 0; l < RLAYERS && !r->err[0]; ++l) {
         RLayer *y = r->l + l; char b[32]; snprintf(b, sizeof b, "b.%d", l);
         y->a = r_hyper(r, b, ".ahc", 1); y->m = r_hyper(r, b, ".mhc", 1); r_moe_weights(r, y, b);
         if (r_find(r, b, ".sa.q")) { r_attn_weights(r, y, b); continue; }
         y->qkv = r_mat(r, b, ".dn.qkv", 4, RHW, RH); y->z = r_mat(r, b, ".dn.z", 4, 4096, RH); y->da = r_mat(r, b, ".dn.a", 8, 32, RH); y->db = r_mat(r, b, ".dn.b", 8, 32, RH); y->out = r_mat(r, b, ".dn.out", 4, RH, 4096);
-        y->cw = r_vec(r, b, ".dn.conv", 1); y->alog = r_vec(r, b, ".dn.alog", 32); y->dtb = r_vec(r, b, ".dn.dtb", 32); y->dn = r_vec(r, b, ".dn.norm", 128);
+        y->cw = r_vec(r, b, ".dn.conv", 4 * RHW); y->alog = r_vec(r, b, ".dn.alog", 32); y->dtb = r_vec(r, b, ".dn.dtb", 32); y->dn = r_vec(r, b, ".dn.norm", 128);
         y->cv = r_new(r, (RMAXPOS + 3ull) * RHW * 4); y->rec = r_new(r, 32 * 128 * 128 * 4); y->pend = r_new(r, (RPEND + RSTEP) * 32 * RPU * 4);
     }
     r_attn_weights(r, &r->mt, "mtp.l"); r->mt.a = r_hyper(r, "mtp.l", ".ahc", 1); r->mt.m = r_hyper(r, "mtp.l", ".mhc", 1); r_moe_weights(r, &r->mt, "mtp.l"); r->mix = r_hyper(r, "mtp.mix", "", 0);
-    r->fce = r_mat(r, "mtp.fc_emb", "", 4, RH, RH); r->fch = r_mat(r, "mtp.fc_hid", "", 4, RH, RH); r->nemb = r_vec(r, "mtp.n_emb", "", RH); r->nhid = r_vec(r, "mtp.n_hid", "", 1);
-    r->pk = r_mat(r, "b.1.ple.k_proj", "", 4, RHW, RH); r->pv = r_mat(r, "b.1.ple.v_proj", "", 4, RH, RH); r->pnk = r_vec(r, "b.1.ple.n_key", "", 1); r->pnq = r_vec(r, "b.1.ple.n_qry", "", 1); r->pnc = r_vec(r, "b.1.ple.n_cnv", "", 1); r->pcw = r_vec(r, "b.1.ple.conv", "", 1);
+    r->fce = r_mat(r, "mtp.fc_emb", "", 4, RH, RH); r->fch = r_mat(r, "mtp.fc_hid", "", 4, RH, RH); r->nemb = r_vec(r, "mtp.n_emb", "", RH); r->nhid = r_vec(r, "mtp.n_hid", "", RHW);
+    r->pk = r_mat(r, "b.1.ple.k_proj", "", 4, RHW, RH); r->pv = r_mat(r, "b.1.ple.v_proj", "", 4, RH, RH); r->pnk = r_vec(r, "b.1.ple.n_key", "", RHW); r->pnq = r_vec(r, "b.1.ple.n_qry", "", RHW); r->pnc = r_vec(r, "b.1.ple.n_cnv", "", RHW); r->pcw = r_vec(r, "b.1.ple.conv", "", 4 * RHW);
     r->plecv = r_new(r, (RMAXPOS + 9ull) * RHW * 4); r->rope = r_new(r, (RMAXPOS + 64) * 32 * 8); r->part = r_new(r, RPART * 4); r->st = r_new(r, sizeof(RStep));
     const size_t m = RCHUNK;
 #define N(x, n) r->x = r_new(r, m * (n) * 4)
@@ -226,6 +225,11 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
 #define N(x, n) r->x = r_new(r, m * (n) * RQA)
     N(qn4, 128); N(qs, 4); N(qp, 32); N(qr, 32); N(qh, 128); N(qe, RTK * 8); N(qsh, 8); N(qo, 64);
 #undef N
+    // Every tensor and size has been checked. Interleave the tiles, then derive the two reduced output matrices.
+    for (int i = 0; i < r->nt && !r->err[0]; ++i) { RTensor *t = r->t + i; int bits = t->fmt == 1 ? 3 : t->fmt == 2 ? 4 : t->fmt == 3 ? 8 : 0;
+        if (!bits || !strcmp(t->name, "tok_embd")) continue;
+        r_tiles(r, bits == 3 ? RK_repack3 : bits == 4 ? RK_repack4 : RK_repack8, t->d, 512 * bits + 128, 0, 0, r_tile_count(t)); }
+    if (!r->err[0]) { r_tiles(r, RK_head4, r->head.w, 4224, r->head4.w, 2176, ht); r_tiles(r, RK_headc, r->head.w, 4224, r->headc, RHCT, hf); }
     if (!r->err[0]) RC(cuStreamSynchronize(r->s));
     if (!r->err[0]) RC(cuMemcpyHtoD_v2(r->rope, rope, (RMAXPOS + 64) * 32 * 8));
     r->out = (int32_t *)(r->slot + RSLOTS); if (r_leave(r)) return EIO;

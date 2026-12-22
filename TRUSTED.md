@@ -70,7 +70,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 3172 lines, fnv1a64=0x8d21dd8c4b2b3495
+`c/linfer_host_shim.c`, 3170 lines, fnv1a64=0x0f2d7f32b352415c
 `c/linfer_backend.h`, 149 lines, fnv1a64=0x29eb174e7e2fc9fe
 `c/linfer_backend_cpu.h`, 28 lines, fnv1a64=0xabdc863058bf8cf9
 `c/linfer_backend_cdsp.h`, 30 lines, fnv1a64=0xf96c68f0c1e0ac3f
@@ -80,13 +80,15 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 `c/linfer_backend_gpu.h`, 691 lines, fnv1a64=0x732a9545c8daaf36
 `LeanInfer/Host/OdirectFfi.lean`, 139 lines, fnv1a64=0x7f0983cf5b90404d
 
-- **Does:** Twenty-five Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
+- **Does:** Thirty-one Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
   `linfer_odirect_size`, `linfer_odirect_pread`, `linfer_odirect_pwrite`, `linfer_odirect_close`,
   `linfer_cdsp_open`, `linfer_cdsp_probe`, `linfer_cdsp_gemv`, `linfer_cdsp_close`,
   `linfer_bank_open`, `linfer_bank_close`, `linfer_bank_read_f32`, `linfer_bank_embed_row`,
   `linfer_bank_gemm`, `linfer_deltanet_step`, `linfer_qsa_attend`, `linfer_logits_eval`,
   `linfer_telemetry_set`, `linfer_telemetry_get`, `linfer_hyper_op`, `linfer_causal_conv1d`,
-  `linfer_moe_routed`, `linfer_bank_cache_set`, `linfer_bank_cache_get`)
+  `linfer_moe_routed`, `linfer_bank_cache_set`, `linfer_bank_cache_get`, `linfer_resident_session_open`, `linfer_resident_session_close`,
+  `linfer_resident_session_prefill`, `linfer_resident_session_draft`,
+  `linfer_resident_session_verify`, `linfer_resident_session_accept`)
   bound by `LeanInfer/Host/OdirectFfi.lean`, the only module allowed to declare `@[extern]`.
   `linfer lint` checks that the bound symbols equal the shim's `LEAN_EXPORT` symbols, that every
   `extern` token there is an `@[extern "sym"]` attribute, and that each export takes as many C
@@ -296,7 +298,7 @@ addressing. PTX compilation alone leaves GPU execution and parity unverified.
 ## Optional Linux CUDA driver adapter
 
 `cuda/driver.h`, 238 lines, fnv1a64=0xfe4d461023b860cd
-`cuda/embed.py`, 48 lines, fnv1a64=0xf63020e981500f5e
+`cuda/embed.py`, 48 lines, fnv1a64=0x661542a6f9b1c483
 `tests/cuda_driver.c`, 207 lines, fnv1a64=0x55342fb95f3f9520
 
 The driver adapter is excluded unless `LINFER_ENABLE_CUDA` is defined. The
@@ -325,9 +327,9 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 
 ## Optional GPU-resident Qwen4 engine
 
-`cuda/resident.cu`, 730 lines, fnv1a64=0x97a9a90d3d75e776
-`cuda/resident.h`, 420 lines, fnv1a64=0xdc455bc310e6f4e6
-`tests/cuda_resident.c`, 117 lines, fnv1a64=0xa9704e00ca04bdbd
+`cuda/resident.cu`, 729 lines, fnv1a64=0x0be02a6c98414d5f
+`cuda/resident.h`, 424 lines, fnv1a64=0x8ec8a7eb901c1d28
+`tests/cuda_resident.c`, 118 lines, fnv1a64=0x948f45f681c168ad
 
 Excluded unless `LINFER_ENABLE_CUDA` is defined, and idle unless
 `LINFER_CUDA_RESIDENT=1`. Trust the kernels, Clang NVPTX, the driver JIT and the
