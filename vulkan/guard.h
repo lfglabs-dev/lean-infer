@@ -17,11 +17,13 @@ typedef struct { // sampled every 0.2 s
 } VGuard;
 
 static inline double v_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec * 1e-6; }
+// Not atol: with a new C library it becomes a symbol that Lean's bundled one lacks.
+static inline long v_digits(const char *p) { long v = 0; while (*p == ' ' || *p == '\t') ++p; for (; *p >= '0' && *p <= '9'; ++p) v = 10 * v + (*p - '0'); return v; }
 // Number after `key` at the start of a line of proc/file; -1 if absent.
 static inline long v_counter(const VGuard *g, const char *file, const char *key) {
     char p[256], l[256]; long v = -1; size_t n = strlen(key); snprintf(p, sizeof p, "%s/%s", g->proc, file);
     FILE *f = fopen(p, "r"); if (!f) return -1;
-    while (v < 0 && fgets(l, sizeof l, f)) if (!strncmp(l, key, n) && (l[n] == ':' || l[n] == ' ')) v = atol(l + n + 1);
+    while (v < 0 && fgets(l, sizeof l, f)) if (!strncmp(l, key, n) && (l[n] == ':' || l[n] == ' ')) v = v_digits(l + n + 1);
     fclose(f); return v;
 }
 static inline double v_stall(const VGuard *g, const char *kind) { // total memory stall in ms, `some` or `full`; -1 if absent
@@ -50,7 +52,8 @@ static inline const char *v_guard_sample(VGuard *g, int loading) {
 // The feed is a file that another process rewrites every few seconds; its first number is the Android thermal status.
 static inline const char *v_thermal(const char *feed) {
     struct stat s; int st = -1; FILE *f = fopen(feed, "r"); if (!f) return "the thermal status file is missing";
-    if (fscanf(f, "%d", &st) != 1) st = -1;
+    int c = fgetc(f); if (c >= '0' && c <= '9') st = c - '0';
+    c = fgetc(f); if (c >= '0' && c <= '9') st = -1; // one digit: the statuses are 0 to 6
     int bad = fstat(fileno(f), &s) != 0; fclose(f);
     if (bad || st < 0) return "the thermal status file is not readable";
     if (difftime(time(NULL), s.st_mtime) > VG_FEED_S) return "the thermal status is older than 20 s";

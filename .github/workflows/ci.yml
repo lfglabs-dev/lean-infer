@@ -44,3 +44,4 @@ jobs:
           bash tests/apple_silicon.sh
           LINFER_ORACLE_CUDA=mock bash tests/diff_oracle.sh
           PYTHONPATH=tests:scripts python3 -m unittest tests/bench_cpu_test.py
+          lake build -R -KlinferVulkan=1 linfer-serve
