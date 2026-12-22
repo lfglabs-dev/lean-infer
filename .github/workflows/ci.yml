@@ -21,6 +21,8 @@ jobs:
         run: |
           lake build LeanInfer LeanInferProofs LeanInferAudit LeanInferCpu LeanInferHost LeanInferPacker LeanInferHexagon LeanInferMetal LeanInferAne LeanInferCuda linfer linfer-hexagon-emit linfer-cpu-test linfer-host-test linfer-serve linfer-pack
       - name: Run linfer lint, spec-pins SHA-256 closure, and leanchecker
+        env:
+          LINFER_ORACLE_CUDA: mock
         run: |
           bash scripts/verify-trust-cage.sh
       - name: Run Lean CPU, Host, and C/ASan tests
@@ -32,5 +34,5 @@ jobs:
           bash tests/cdsp_replay.sh
           bash tests/backend_vtable.sh
           bash tests/apple_silicon.sh
-          bash tests/diff_oracle.sh
+          LINFER_ORACLE_CUDA=mock bash tests/diff_oracle.sh
           PYTHONPATH=tests:scripts python3 -m unittest tests/bench_cpu_test.py
