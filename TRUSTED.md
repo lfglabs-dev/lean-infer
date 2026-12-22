@@ -69,7 +69,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 3038 lines, fnv1a64=0x5682291cb1521415
+`c/linfer_host_shim.c`, 3038 lines, fnv1a64=0xdf94a8d8674c0057
 `c/linfer_backend.h`, 149 lines, fnv1a64=0x29eb174e7e2fc9fe
 `c/linfer_backend_cpu.h`, 28 lines, fnv1a64=0xabdc863058bf8cf9
 `c/linfer_backend_cdsp.h`, 30 lines, fnv1a64=0xf96c68f0c1e0ac3f
@@ -130,8 +130,8 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   `vpadalq_s16`) int8 dot products (7-bit `u_lo + 2*u_hi` split for `HQ8` preventing `int16_t` saturation).
   On ARM64 Linux and Android the hardware capability bit ASIMDDP enables one SDOT kernel for HQ2, HQ3,
   HQ4 and HQ8. It unpacks bit planes or nibbles in the cheapest order and permutes each activation tile once to
-  match, 4 rows at a time. HQ8 levels are shifted by -128 and corrected with `128 * sum(x)`. Results are
-  bit-identical to the NEON fallback. Other ARM64 platforms require compile-time dot-product support.
+  match, 4 rows at a time. HQ8 levels are shifted by -128 and corrected with `128 * sum(x)`. For finite
+  scales the results are bit-identical to the NEON fallback, which fuses the same operations. Other ARM64 platforms require compile-time dot-product support.
   `linfer_deltanet_step` (supporting bit 16 on `headDim` for `m_tok <= 8` causal prefix-state emission), `linfer_qsa_attend`, `linfer_logits_eval`, `linfer_hyper_op`,
   `linfer_causal_conv1d`, and `linfer_moe_routed` check exact `ByteArray` tags and `uint64_t` byte sizes,
   never mutate `@& ByteArray` inputs in place (preserving immutable `blk.40` MTP cache rollback), and
@@ -182,7 +182,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 `tests/logits_eval.sh` exercises the scoring worker on Linux with synthetic rows,
 including nonfinite inputs, extreme finite offsets and invalid targets.
 
-`tests/arm_dot.c`, 85 lines, fnv1a64=0x1136cec2078d5418
+`tests/arm_dot.c`, 87 lines, fnv1a64=0xe42b29eb839d547c
 
 `tests/arm_dot.sh` compares the runtime NEON fallback with SDOT on the same core. The test binary never links into the runtime.
 

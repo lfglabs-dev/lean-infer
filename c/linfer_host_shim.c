@@ -1385,7 +1385,7 @@ static void host_gemm_range(const HostGemmCtx *c, uint32_t r0, uint32_t r1) {
                     for (uint32_t m = 0; m < mb; m++) {
                         size_t idx = (size_t)(m0 + m) * ct + cg;
                         int32_t dot = dot64_u7_i8_neon(u64, c->xq_all + idx * 64u);
-                        acc[m] += sc * ((float)dot * c->xs_all[idx] + c->bias_all[idx]);
+                        acc[m] = fmaf(sc, fmaf((float)dot, c->xs_all[idx], c->bias_all[idx]), acc[m]);
                     }
                 } else {
                     uint8_t lo[64], hi[64];
@@ -1399,7 +1399,7 @@ static void host_gemm_range(const HostGemmCtx *c, uint32_t r0, uint32_t r1) {
                         size_t idx = (size_t)(m0 + m) * ct + cg;
                         const int8_t *xq = c->xq_all + idx * 64u;
                         int32_t dot = dot64_u7_i8_neon(lo, xq) + 2 * dot64_u7_i8_neon(hi, xq);
-                        acc[m] += sc * ((float)dot * c->xs_all[idx] + c->bias_all[idx]);
+                        acc[m] = fmaf(sc, fmaf((float)dot, c->xs_all[idx], c->bias_all[idx]), acc[m]);
                     }
                 }
 #else

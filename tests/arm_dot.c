@@ -32,7 +32,9 @@ static void compare(uint32_t bits, uint32_t m, uint32_t rows, uint32_t ct, int r
         memset(p, 0xff, gb);
         memset(p + gb, 0, gb);
         for (size_t i = pb; i < tile; i += 2) {
-            p[i] = sample_byte(); p[i + 1] = 0x20 + (sample_byte() & 15);
+            /* Finite scales of both signs, one in four of them zero or subnormal. */
+            uint8_t e = sample_byte();
+            p[i] = sample_byte(); p[i + 1] = (e & 0x80) | (e & 0x60 ? 0x20 + (e & 15) : e & 3);
         }
     }
     for (size_t i = 0; i < n; i++) {
