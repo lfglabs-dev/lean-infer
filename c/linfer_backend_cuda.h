@@ -6,6 +6,7 @@
 #ifdef LINFER_ENABLE_CUDA
 /* Defined in linfer_host_shim.c next to the bank pager. */
 static int linfer_cuda_gemm(const LinferGemmDesc *d, int *rc);
+static int linfer_cuda_moe(const LinferMoeDesc *d, int *rc);
 #endif
 
 static int linfer_cuda_plugin_available(void) {
@@ -32,6 +33,7 @@ static const LinferBackendVtable g_linfer_backend_cuda = {
     .available = linfer_cuda_plugin_available,
 #ifdef LINFER_ENABLE_CUDA
     .gemm      = linfer_cuda_gemm,
+    .moe       = linfer_cuda_moe,
 #else
     .gemm      = NULL,
 #endif

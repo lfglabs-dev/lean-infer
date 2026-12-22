@@ -5,6 +5,7 @@
 
 /* Defined in linfer_host_shim.c next to the FastRPC session. */
 static int linfer_cdsp_gemm(const LinferGemmDesc *d, int *rc);
+static int linfer_cdsp_moe(const LinferMoeDesc *d, int *rc);
 
 static int linfer_cdsp_plugin_available(void) {
     return __atomic_load_n(&g_cdsp, __ATOMIC_ACQUIRE) != NULL;
@@ -23,6 +24,7 @@ static const LinferBackendVtable g_linfer_backend_cdsp = {
     },
     .available = linfer_cdsp_plugin_available,
     .gemm      = linfer_cdsp_gemm,
+    .moe       = linfer_cdsp_moe,
 };
 
 #endif

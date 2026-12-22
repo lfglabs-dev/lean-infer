@@ -69,11 +69,11 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 3209 lines, fnv1a64=0x12dd2c07def17df6
-`c/linfer_backend.h`, 127 lines, fnv1a64=0x86e433a136aef5d2
-`c/linfer_backend_cpu.h`, 26 lines, fnv1a64=0x4d736e553ec31af9
-`c/linfer_backend_cdsp.h`, 28 lines, fnv1a64=0x1017f50db44ebf11
-`c/linfer_backend_cuda.h`, 40 lines, fnv1a64=0xc78b50499686bc83
+`c/linfer_host_shim.c`, 3243 lines, fnv1a64=0x445a397e779f456e
+`c/linfer_backend.h`, 149 lines, fnv1a64=0x29eb174e7e2fc9fe
+`c/linfer_backend_cpu.h`, 28 lines, fnv1a64=0xabdc863058bf8cf9
+`c/linfer_backend_cdsp.h`, 30 lines, fnv1a64=0xf96c68f0c1e0ac3f
+`c/linfer_backend_cuda.h`, 42 lines, fnv1a64=0xb71490e86f900adb
 `c/linfer_backend_amx.h`, 209 lines, fnv1a64=0x1b09d601569856a1
 `c/linfer_backend_ane.h`, 128 lines, fnv1a64=0x39bb25e13fdbbb06
 `c/linfer_backend_gpu.h`, 691 lines, fnv1a64=0x732a9545c8daaf36
@@ -208,7 +208,7 @@ See [replay coverage and limits](docs/CDSP_REPLAY.md). The fixture stays outside
 parity in a standalone Linux executable.
 
 `tests/expert_dsp.c`, 254 lines, fnv1a64=0xca0c446fcc8d253a
-`tests/backend_vtable.c`, 98 lines, fnv1a64=0xde02ee08b4507ffd
+`tests/backend_vtable.c`, 144 lines, fnv1a64=0x759f01fc6fddb56e
 `tests/apple_silicon.c`, 87 lines, fnv1a64=0x3fa8e1460d5fc386
 `tests/diff_oracle.c`, 179 lines, fnv1a64=0x88075f02ea96152a
 
@@ -311,7 +311,7 @@ After the final lease drains, close invalidates keys for that bank. The last
 bank close destroys the context. See [runtime scope](SPEC_CARDS/CUDA_PROJECTION.md).
 
 `cuda/moe.h`, 54 lines, fnv1a64=0x06880c10a56255f2
-`tests/cuda_moe.c`, 116 lines, fnv1a64=0xa7dfd4f52a192537
+`tests/cuda_moe.c`, 142 lines, fnv1a64=0xa94de4abb57a62e3
 
 The optional grouped dispatcher holds both resident expert leases for the
 entire call, including SwiGLU, quantization and host readback. The CPU
