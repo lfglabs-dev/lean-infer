@@ -12,7 +12,7 @@ def hwxLibraryBudgetBytes : Nat := 2 * 1024 * 1024
 
 /-- Linux `/dev/accel/accel*` ANE chip family and ABI version aligned with `aurora-silicon/vane`. -/
 inductive AneChipFamily where
-  | h14AbiV2   -- M2 / M2 Air Linux prototype (mil-hwxc)
+  | h14AbiV2   -- M2 / M2 Air (version probe only; its v2 load/exec calls are not declared in C)
   | h16AbiV3   -- M4 / M4 Pro / M4 Max (aurora-silicon/vane ABI v3)
   | h17AbiV3   -- M5 / H17 (aurora-silicon/vane ABI v3)
   deriving Repr, DecidableEq, Inhabited, BEq

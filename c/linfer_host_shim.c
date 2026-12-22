@@ -8,15 +8,16 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef __linux__
-#include <sched.h>
 #include <sys/syscall.h>
 #if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter)
 #include <linux/io_uring.h>
@@ -156,6 +157,7 @@ static uint32_t g_par_init, g_par_workers, g_par_cpu_workers, g_par_ready;
 /* A job word holds a sequence number and the thread count. A worker whose tid is below the count
    takes part, and the caller waits for it, so g_par_fn and g_par_ctx stay fixed while it runs. */
 static uint64_t g_par_job, g_par_io_job;
+_Static_assert(LINFER_MAX_THREADS <= 255, "thread count must fit the low byte of a job word");
 static uint32_t g_par_rem, g_par_sleepers, g_par_caller_sleeps;
 static linfer_par_fn g_par_fn;
 static const void *g_par_ctx;
@@ -175,6 +177,10 @@ static int64_t par_now_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+static uint64_t par_next_job(const uint64_t *slot, uint32_t nth) {
+    return ((__atomic_load_n(slot, __ATOMIC_RELAXED) >> 8) + 1u) << 8 | nth;
 }
 
 static void par_finish(void) {
@@ -264,10 +270,10 @@ static void par_run_ext(uint32_t want_nth, int allow_io, linfer_par_fn fn, const
     g_par_ctx = ctx;
     __atomic_store_n(&g_par_rem, nth - 1u, __ATOMIC_RELAXED);
     /* Published under the mutex, so a worker about to sleep cannot miss it. */
-    __atomic_store_n(&g_par_job, ((g_par_job >> 8) + 1u) << 8 | nth, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_par_job, par_next_job(&g_par_job, nth), __ATOMIC_RELEASE);
     if (g_par_sleepers) pthread_cond_broadcast(&g_par_work_cv);
     if (wake_io) {
-        __atomic_store_n(&g_par_io_job, ((g_par_io_job >> 8) + 1u) << 8 | nth, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_par_io_job, par_next_job(&g_par_io_job, nth), __ATOMIC_RELEASE);
         pthread_cond_broadcast(&g_par_io_cv);
     }
     pthread_mutex_unlock(&g_par_mu);

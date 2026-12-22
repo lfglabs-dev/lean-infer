@@ -7,7 +7,10 @@
 #include <string.h>
 
 /* Opt-in Apple ANE Linux /dev/accel/accel* C ioctl plugin (-DLINFER_ENABLE_ANE, zero Go subprocess).
-   Aligned with aurora-silicon/vane uapi/drm/ane_accel.h (H16/H17 ABI v3 + H14 ABI v2 prototype).
+   Status: device probe only. No kernel is loaded or run (gemm == NULL), so dispatch skips this plugin.
+   The load and exec structs follow the ABI v3 (H16/H17) calls in aurora-silicon/vane
+   uapi/drm/ane_accel.h. H14 (M2) uses ABI v2, whose separate BO_INIT, PROG_LOAD, PROC_CREATE and
+   EXEC calls are not declared here; the probe only recognises its version number.
    Line + FNV-1a-64 locked in TRUSTED.md. */
 
 enum {
