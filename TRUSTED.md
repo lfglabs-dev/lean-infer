@@ -69,7 +69,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 3038 lines, fnv1a64=0xdf94a8d8674c0057
+`c/linfer_host_shim.c`, 3085 lines, fnv1a64=0x258fc29c8d0ab986
 `c/linfer_backend.h`, 149 lines, fnv1a64=0x29eb174e7e2fc9fe
 `c/linfer_backend_cpu.h`, 28 lines, fnv1a64=0xabdc863058bf8cf9
 `c/linfer_backend_cdsp.h`, 30 lines, fnv1a64=0xf96c68f0c1e0ac3f
@@ -123,8 +123,9 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   fits up to eight tokens and 65,536 floats per shared window. Other cases execute
   `HQ2_HAD`/`HQ3_HAD`/`HQ4`/`HQ8`/`BF16`/`F32` `M`-token batched GEMMs on a persistent `<= 16`-thread
   POSIX worker pool (`par_run`, startup-barrier synchronized, honoring Linux `sched_getaffinity`
-  CPU masks before falling back to `_SC_NPROCESSORS_ONLN`, with a separate condition variable keeping
-  overflow I/O workers idle until paged `O_DIRECT` MoE dispatch requests `par_run_ext`, and atomic
+  CPU masks before falling back to `_SC_NPROCESSORS_ONLN`, with CPU workers and the caller polling an
+  atomic job word for 50 us before they sleep, a separate condition variable keeping overflow I/O
+  workers idle until paged `O_DIRECT` MoE dispatch requests `par_run_ext`, and atomic
   row/token work-stealing in `linfer_bank_gemm` and `moe_routed_par`) with hoisted `g_byte_expand[256]` 64-weight
   group unpacking and runtime-checked x86_64 AVX2 (`vpmaddubsw`/`vpmaddwd`) or ARM64 NEON (`vmull_s8`/
   `vpadalq_s16`) int8 dot products (7-bit `u_lo + 2*u_hi` split for `HQ8` preventing `int16_t` saturation).
@@ -181,6 +182,10 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `tests/logits_eval.sh` exercises the scoring worker on Linux with synthetic rows,
 including nonfinite inputs, extreme finite offsets and invalid targets.
+
+`tests/par_pool.c`, 28 lines, fnv1a64=0x5e8637243217dfc7
+
+`tests/par_pool.sh` checks that every thread index runs exactly once per call, with three callers, with and without ThreadSanitizer.
 
 `tests/arm_dot.c`, 87 lines, fnv1a64=0xe42b29eb839d547c
 

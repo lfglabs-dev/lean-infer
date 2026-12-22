@@ -34,6 +34,7 @@ jobs:
           bash tests/expert_dsp.sh
           bash tests/cdsp_replay.sh
           bash tests/backend_vtable.sh
+          bash tests/par_pool.sh
           python3 -B cuda/embed.py .lake/build/cuda
           bash tests/cuda_moe.sh
           bash tests/apple_silicon.sh

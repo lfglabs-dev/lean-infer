@@ -153,31 +153,69 @@ static pthread_cond_t g_par_io_cv = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t g_par_done_cv = PTHREAD_COND_INITIALIZER;
 static pthread_t g_par_tids[LINFER_MAX_THREADS];
 static uint32_t g_par_init, g_par_workers, g_par_cpu_workers, g_par_ready;
-static uint32_t g_par_gen, g_par_io_gen, g_par_rem, g_par_active_nth;
+/* A job word holds a sequence number and the thread count. A worker whose tid is below the count
+   takes part, and the caller waits for it, so g_par_fn and g_par_ctx stay fixed while it runs. */
+static uint64_t g_par_job, g_par_io_job;
+static uint32_t g_par_rem, g_par_sleepers, g_par_caller_sleeps;
 static linfer_par_fn g_par_fn;
 static const void *g_par_ctx;
+
+/* Sleeping and waking a thread costs more than a small matrix product, and the runtime issues
+   hundreds of those per token. CPU workers and the caller poll this long before they sleep. */
+#define LINFER_PAR_SPIN_NS 50000
+static inline void par_relax(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("isb");
+#elif defined(__x86_64__)
+    __builtin_ia32_pause();
+#endif
+}
+
+static int64_t par_now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+static void par_finish(void) {
+    if (__atomic_sub_fetch(&g_par_rem, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    pthread_mutex_lock(&g_par_mu);
+    if (g_par_caller_sleeps) pthread_cond_signal(&g_par_done_cv);
+    pthread_mutex_unlock(&g_par_mu);
+}
 
 static void *par_worker_loop(void *arg) {
     uint32_t tid = (uint32_t)(uintptr_t)arg;
     pthread_mutex_lock(&g_par_mu);
     int is_io = tid > g_par_cpu_workers;
-    uint32_t seen = 0u;
+    uint64_t *slot = is_io ? &g_par_io_job : &g_par_job, seen = 0u;
     if (++g_par_ready == g_par_workers) pthread_cond_signal(&g_par_done_cv);
+    pthread_mutex_unlock(&g_par_mu);
     for (;;) {
-        if (is_io) {
-            while (g_par_io_gen == seen) pthread_cond_wait(&g_par_io_cv, &g_par_mu);
-            seen = g_par_io_gen;
-        } else {
-            while (g_par_gen == seen) pthread_cond_wait(&g_par_work_cv, &g_par_mu);
-            seen = g_par_gen;
+        uint64_t job = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+        if (job == seen && !is_io) {
+            int64_t end = par_now_ns() + LINFER_PAR_SPIN_NS;
+            do {
+                for (int k = 0; k < 16 && job == seen; ++k) {
+                    par_relax();
+                    job = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+                }
+                if (job == seen) sched_yield(); /* another pool thread may need this core */
+            } while (job == seen && par_now_ns() < end);
         }
-        uint32_t nth = g_par_active_nth;
-        linfer_par_fn fn = g_par_fn;
-        const void *ctx = g_par_ctx;
-        pthread_mutex_unlock(&g_par_mu);
-        if (tid < nth && fn) fn(ctx, tid, nth);
-        pthread_mutex_lock(&g_par_mu);
-        if (--g_par_rem == 0u) pthread_cond_signal(&g_par_done_cv);
+        if (job == seen) {
+            pthread_mutex_lock(&g_par_mu);
+            if (!is_io) g_par_sleepers++;
+            while ((job = __atomic_load_n(slot, __ATOMIC_ACQUIRE)) == seen)
+                pthread_cond_wait(is_io ? &g_par_io_cv : &g_par_work_cv, &g_par_mu);
+            if (!is_io) g_par_sleepers--;
+            pthread_mutex_unlock(&g_par_mu);
+        }
+        seen = job;
+        uint32_t nth = (uint32_t)(job & 255u);
+        if (tid >= nth) continue;
+        g_par_fn(g_par_ctx, tid, nth);
+        par_finish();
     }
     return NULL;
 }
@@ -224,21 +262,30 @@ static void par_run_ext(uint32_t want_nth, int allow_io, linfer_par_fn fn, const
     int wake_io = nth > g_par_cpu_workers + 1u;
     g_par_fn = fn;
     g_par_ctx = ctx;
-    g_par_active_nth = nth;
-    g_par_rem = wake_io ? g_par_workers : g_par_cpu_workers;
-    if (g_par_cpu_workers > 0u) {
-        g_par_gen++;
-        pthread_cond_broadcast(&g_par_work_cv);
-    }
+    __atomic_store_n(&g_par_rem, nth - 1u, __ATOMIC_RELAXED);
+    /* Published under the mutex, so a worker about to sleep cannot miss it. */
+    __atomic_store_n(&g_par_job, ((g_par_job >> 8) + 1u) << 8 | nth, __ATOMIC_RELEASE);
+    if (g_par_sleepers) pthread_cond_broadcast(&g_par_work_cv);
     if (wake_io) {
-        g_par_io_gen++;
+        __atomic_store_n(&g_par_io_job, ((g_par_io_job >> 8) + 1u) << 8 | nth, __ATOMIC_RELEASE);
         pthread_cond_broadcast(&g_par_io_cv);
     }
     pthread_mutex_unlock(&g_par_mu);
     fn(ctx, 0u, nth);
-    pthread_mutex_lock(&g_par_mu);
-    while (g_par_rem > 0u) pthread_cond_wait(&g_par_done_cv, &g_par_mu);
-    pthread_mutex_unlock(&g_par_mu);
+    if (__atomic_load_n(&g_par_rem, __ATOMIC_ACQUIRE) != 0u) {
+        int64_t end = par_now_ns() + LINFER_PAR_SPIN_NS;
+        do {
+            for (int k = 0; k < 16 && __atomic_load_n(&g_par_rem, __ATOMIC_ACQUIRE) != 0u; ++k) par_relax();
+            if (__atomic_load_n(&g_par_rem, __ATOMIC_ACQUIRE) != 0u) sched_yield();
+        } while (__atomic_load_n(&g_par_rem, __ATOMIC_ACQUIRE) != 0u && par_now_ns() < end);
+        if (__atomic_load_n(&g_par_rem, __ATOMIC_ACQUIRE) != 0u) {
+            pthread_mutex_lock(&g_par_mu);
+            g_par_caller_sleeps = 1u;
+            while (__atomic_load_n(&g_par_rem, __ATOMIC_ACQUIRE) != 0u) pthread_cond_wait(&g_par_done_cv, &g_par_mu);
+            g_par_caller_sleeps = 0u;
+            pthread_mutex_unlock(&g_par_mu);
+        }
+    }
     pthread_mutex_unlock(&g_par_call_mu);
 }
 
