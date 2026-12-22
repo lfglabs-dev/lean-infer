@@ -11,9 +11,9 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-enum { VRING_READS = 1024 };
+enum { VRING_READS = 1024, VDRAIN_MS = 5000 };
 typedef struct {
-    int fd, inflight, queued; char err[96]; // first error; no further read is started
+    int fd, inflight, queued, dead, stuck; char err[96]; // first error; no further read is started. dead: the kernel refuses calls; stuck: and it kept reads that never finished
     void *map; size_t map_size, sqe_size; struct io_uring_sqe *sqe; struct io_uring_cqe *cqe;
     uint32_t *sq_tail, *sq_mask, *sq_array, *cq_head, *cq_tail, *cq_mask;
     int nslot, *slot_of, *key_of, *next, *prev, *busy; uint64_t *pin, epoch; long hits, misses; uint64_t bytes; // cache; busy: reads outstanding
@@ -58,7 +58,7 @@ static inline void v_enter(VPager *p, int wait) { // start the queued reads; `wa
         int n = (int)syscall(__NR_io_uring_enter, p->fd, p->queued, wait ? 1 : 0, wait ? IORING_ENTER_GETEVENTS : 0, NULL, 0);
         if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) { // nothing of the rest will start
             if (!p->err[0]) snprintf(p->err, sizeof p->err, "io_uring: %s", strerror(errno));
-            p->inflight -= p->queued; p->queued = 0; break;
+            p->inflight -= p->queued; p->queued = 0; p->dead = 1; break;
         }
         if (n >= 0) { p->queued -= n; if (!p->queued) wait = 0; }
         v_reap(p);
@@ -71,8 +71,12 @@ static inline void v_read(VPager *p, int fd, uint64_t off, void *dst, uint32_t l
     e->opcode = IORING_OP_READ; e->fd = fd; e->off = off; e->addr = (uint64_t)(uintptr_t)dst; e->len = len; e->user_data = len | (uint64_t)(slot + 1) << 32;
     p->sq_array[i] = i; __atomic_store_n(p->sq_tail, t + 1, __ATOMIC_RELEASE); ++p->inflight; ++p->queued; if (slot >= 0) ++p->busy[slot];
 }
-static inline void v_drain(VPager *p) { // also after an error: no read may be left writing into memory that is about to go
-    v_enter(p, 0); v_reap(p); while (p->inflight > 0) v_enter(p, 1);
+// Wait for every read, also after an error. If the kernel refuses calls, finished reads still show up in the ring, for a limited time.
+// Reads left after that keep `inflight` above 0: they may still write, so their memory and the ring must stay.
+static inline void v_drain(VPager *p) {
+    if (!p->cq_head) return; // never opened, or only in part
+    v_enter(p, 0); v_reap(p); while (p->inflight > 0 && !p->dead) v_enter(p, 1);
+    for (int t = 0; p->inflight > 0 && !p->stuck; ++t) { if (t == VDRAIN_MS) p->stuck = 1; else usleep(1000); v_reap(p); }
 }
 static inline void v_front(VPager *p, int s) {
     p->prev[p->next[s]] = p->prev[s]; p->next[p->prev[s]] = p->next[s]; int h = p->nslot;

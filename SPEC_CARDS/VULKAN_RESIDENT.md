@@ -20,8 +20,13 @@ the host shim, and the `LINFER_RESIDENT` switch. The session logic in Lean is sh
 
 There is no fallback to the CPU. A failed driver call, a failed read or a memory stop ends
 the session: the first cause is kept, reported by every later call, and the GPU memory is
-given back. A refused request (too long, bad token, call out of order, hot device)
-submits nothing and leaves the session usable.
+given back. Two failures keep the memory until the process exits, because something may still
+write to it: a GPU that is lost or does not answer within 60 s, and reads that the kernel never finishes.
+
+A refused request (too long, bad token, call out of order, hot device) submits nothing and
+leaves the session usable. One case differs: a prompt is checked again before each chunk of 32
+tokens. If the device got hot, the earlier chunks have run, the session is reset to empty and the
+prompt must be sent again.
 
 ## Data flow
 
@@ -64,8 +69,8 @@ needs a large contiguous page table, and searching for one stalls every process.
 - One model shape: Qwen4-35B-A3B with the 20B Engram and one MTP layer. Every tensor's name,
   format, shape, alignment and file span is checked before the driver is loaded.
 - 2,048 positions, one session per process, one request at a time, greedy decoding only.
-- Vulkan 1.3 with integer dot products, 22 storage buffers per stage, and a compute queue
-  in queue family 0. Linux with `io_uring`, direct reads and memory pressure counters.
+- Vulkan 1.3 with integer dot products, 22 storage buffers per stage, workgroups of 512 x 1 and
+  8 x 32, and a compute queue in queue family 0. All of it is checked. Linux with `io_uring`, direct reads and memory pressure counters.
 - Engram page checksums are not verified on this path. The CPU path verifies them.
 
 ## Evidence boundary
@@ -76,7 +81,7 @@ engine**: rounding differs. Within this engine, the text must not depend on the 
 on the cache size or on rejected drafts.
 
 `tests/vulkan_resident.sh` runs the host side under ASan and UBSan against a scripted driver:
-malformed containers, wrong shapes, direct reads, eviction, routing with NaN logits, step
-positions, refused requests, driver errors, a lost device and every guard rule. It checks
+malformed containers, wrong shapes, direct reads, reads that never finish, eviction, routing with NaN
+logits, step positions, refused requests, driver errors, a lost device and every guard rule. It checks
 the weight and destination span of each matrix product. It executes no shader.
 Shader evidence needs a Vulkan device and is recorded with each change.

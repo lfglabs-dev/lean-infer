@@ -3107,7 +3107,7 @@ typedef struct {
     int (*draft)(void *, int32_t, int32_t *, float *);
     int (*verify)(void *, const int32_t *, int, int32_t *, float *);
     int (*accept)(void *, int);
-    const char *(*why)(void *);
+    void (*why)(void *, char *, size_t); /* copies the reason of the last failure */
     void (*clear)(void *);
 } ResidentOps;
 #define RESIDENT_OPS(tag, T, fn) \
@@ -3116,11 +3116,12 @@ typedef struct {
     static int tag##_draft(void *s, int32_t t, int32_t *o, float *p) { return fn##_draft((T *)s, t, o, p); } \
     static int tag##_verify(void *s, const int32_t *t, int n, int32_t *o, float *l) { return fn##_verify((T *)s, t, n, o, l); } \
     static int tag##_accept(void *s, int n) { return fn##_accept((T *)s, n); } \
-    static const char *tag##_why(void *s) { T *r = (T *)s; return r->err[0] ? r->err : r->bad; } \
+    static void tag##_why(void *s, char *out, size_t n) { fn##_why((T *)s, out, n); } \
     static void tag##_clear(void *s) { ((T *)s)->bad = NULL; } \
     static const ResidentOps tag##_ops = { #tag " resident", tag##_close, tag##_prefill, tag##_draft, tag##_verify, tag##_accept, tag##_why, tag##_clear };
 #ifdef LINFER_ENABLE_CUDA
 _Static_assert((int)RSTEP == (int)RESIDENT_STEP && (int)RVOCAB == (int)RESIDENT_VOCAB && (RMAXPOS + 64) * 32 * 8 == (int)RESIDENT_ROPE, "session limits");
+static void linfer_resident_why(LinferResident *r, char *out, size_t n) { snprintf(out, n, "%s", r->err[0] ? r->err : r->bad ? r->bad : "invalid argument"); }
 RESIDENT_OPS(cuda, LinferResident, linfer_resident)
 #endif
 #ifdef LINFER_ENABLE_VULKAN
@@ -3132,9 +3133,9 @@ static const ResidentOps *g_resident_ops; /* set while a session is open */
 static void *g_resident;
 
 static lean_obj_res resident_done(int rc, lean_object *value) { /* called with the lock held; consumes value */
-    char msg[256];
-    const char *why = g_resident ? g_resident_ops->why(g_resident) : "no open session";
-    if (rc) snprintf(msg, sizeof msg, "%s: %s (errno %d)", g_resident ? g_resident_ops->name : "resident", why ? why : "invalid argument", rc);
+    char msg[256], why[176] = "no open session";
+    if (rc && g_resident) g_resident_ops->why(g_resident, why, sizeof why);
+    if (rc) snprintf(msg, sizeof msg, "%s: %s (errno %d)", g_resident ? g_resident_ops->name : "resident", why, rc);
     pthread_mutex_unlock(&g_resident_mu);
     if (!rc) return lean_io_result_mk_ok(value);
     lean_dec(value);
@@ -3184,8 +3185,9 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_open(b_lean_obj_arg model, b_le
         g_resident_ops = ops; g_resident = s;
         return resident_done(0, lean_box(0));
     }
-    char msg[256]; /* a failed session never becomes visible to other calls */
-    snprintf(msg, sizeof msg, "%s: %s (errno %d)", ops ? ops->name : "resident", s ? ops->why(s) : ops ? "out of memory" : why, rc);
+    char msg[256], own[176]; /* a failed session never becomes visible to other calls */
+    if (s) ops->why(s, own, sizeof own);
+    snprintf(msg, sizeof msg, "%s: %s (errno %d)", ops ? ops->name : "resident", s ? own : ops ? "out of memory" : why, rc);
     if (s) ops->close(s);
     pthread_mutex_unlock(&g_resident_mu);
     return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));

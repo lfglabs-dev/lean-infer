@@ -25,7 +25,7 @@ enum { VH = 2048, VHC = 4, VHW = 8192, VNE = 256, VTK = 8, VEI = 512, VLAYERS = 
 enum VKernel { VP_QUANT, VP_HNORM, VP_SILUQ, VP_HMIX, VP_SWIGLU, VP_INJECT, VP_DELTA, VP_KV, VP_ATTN, VP_EXPERT, VP_MOEOUT, VP_LOADH, VP_PLEGATE, VP_PLEOUT, VP_BCAST, VP_ARGMAX, VP_COPY, VP_GEMM, VP_KERNELS = VP_GEMM + 30 };
 _Static_assert(sizeof linfer_resident_spv / sizeof *linfer_resident_spv == VP_KERNELS, "vulkan/embed.py order");
 
-#define VDEVICE(X) X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceFeatures2) X(vkEnumerateDeviceExtensionProperties) \
+#define VDEVICE(X) X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceFeatures2) X(vkEnumerateDeviceExtensionProperties) \
     X(vkCreateDevice) X(vkDestroyDevice) X(vkDeviceWaitIdle) X(vkGetDeviceQueue) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory) X(vkMapMemory) \
     X(vkQueueBindSparse) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateComputePipelines) \
     X(vkDestroyPipeline) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkFreeCommandBuffers) \
@@ -47,7 +47,7 @@ typedef struct LinferVulkan {
     VDEVICE(X)
 #undef X
     char err[160]; const char *bad; // first driver, file or guard error, ends the session; why the last request was refused
-    int lost, sparse;               // the GPU did not answer; buffers made of 2 MiB memories
+    int lost, sparse;               // the GPU did not answer or reads never finished, so memory is kept; buffers made of 2 MiB memories
     struct { int kind; uint64_t h; } *own; int nown, cown; struct { void *p; size_t n; } maps[VPIECES + VBANKS + VLAYERS + 8]; int nmaps;
     VkDescriptorSetLayout dsl[2]; VkPipelineLayout pl; VkPipeline k[VP_KERNELS]; VkDescriptorPool pool; VkDescriptorSet ws[VPIECES]; VkCommandPool cp; VkFence fence; VkEvent ev;
     int ahead, held; VkEvent go[VLAYERS]; // queue-ahead (opt-in): layer l + 1 is submitted early and waits for go[l]; held: such layers may be waiting
@@ -70,9 +70,9 @@ static inline void v_own(LinferVulkan *r, int kind, uint64_t h) {
 }
 static inline void v_check_stop(LinferVulkan *r) { const char *s = __atomic_load_n(&r->stop, __ATOMIC_ACQUIRE); if (s) v_fail(r, "%s; the GPU memory was given back", s); }
 
-// Give everything back. Reads into GPU memory finish first. A GPU that does not answer keeps its memory until the process ends.
+// Give everything back. Reads into GPU memory finish first. A GPU that does not answer, or a read that never finishes, keeps the memory until the process ends.
 static inline void v_release(LinferVulkan *r) {
-    if (r->io.map) v_drain(&r->io);
+    v_drain(&r->io); if (r->io.inflight > 0) r->lost = 1;
     if (r->dv && r->held) for (int l = 0; l < VLAYERS; ++l) r->vkSetEvent(r->dv, r->go[l]); // a waiting layer must run out, or the queue never empties
     r->held = 0;
     if (r->dv && !r->lost && r->vkDeviceWaitIdle(r->dv)) r->lost = 1;
@@ -88,18 +88,18 @@ static inline void v_release(LinferVulkan *r) {
         while (r->nmaps) { --r->nmaps; munmap(r->maps[r->nmaps].p, r->maps[r->nmaps].n); }
     }
     if (r->in && !r->lost) { r->vkDestroyInstance(r->in, NULL); r->in = NULL; }
-    v_pager_close(&r->io); free(r->pages); free(r->t); r->pages = NULL; r->t = NULL; r->nt = 0;
+    if (r->io.inflight <= 0) { v_pager_close(&r->io); free(r->pages); r->pages = NULL; }
+    free(r->t); r->t = NULL; r->nt = 0;
     if (r->mfd >= 0) close(r->mfd);
     if (r->efd >= 0) close(r->efd);
     r->mfd = r->efd = -1; r->len = r->verified = 0;
 }
-static inline void *v_watch(void *p) { // the guard: marks the session; frees it at once when no call is running
+static inline void *v_watch(void *p) { // the guard: marks the session and frees it, at once or after the running call, which sees `stop` before its next submission
     LinferVulkan *r = p;
     while (!__atomic_load_n(&r->quit, __ATOMIC_ACQUIRE)) {
         usleep(200000); const char *why = v_guard_sample(&r->guard, __atomic_load_n(&r->loading, __ATOMIC_ACQUIRE)); if (!why) continue;
         __atomic_store_n(&r->stop, why, __ATOMIC_RELEASE);
-        if (!pthread_mutex_trylock(&r->mu)) { v_check_stop(r); v_release(r); pthread_mutex_unlock(&r->mu); } // else the running call sees `stop` before its next submission
-        break;
+        pthread_mutex_lock(&r->mu); v_check_stop(r); v_release(r); pthread_mutex_unlock(&r->mu); break;
     }
     return NULL;
 }
@@ -110,6 +110,9 @@ static inline int linfer_vulkan_close(LinferVulkan *r) {
     pthread_mutex_destroy(&r->mu); free(r->own); free(r); return lost ? EIO : 0;
 }
 static inline int v_leave(LinferVulkan *r) { int e = r->err[0] ? EIO : 0; if (e) v_release(r); pthread_mutex_unlock(&r->mu); return e; }
+static inline void linfer_vulkan_why(LinferVulkan *r, char *out, size_t n) { // copies: the guard may write `err` at any time
+    pthread_mutex_lock(&r->mu); snprintf(out, n, "%s", r->err[0] ? r->err : r->bad ? r->bad : "invalid argument"); pthread_mutex_unlock(&r->mu);
+}
 static inline int v_lock(LinferVulkan *r) { pthread_mutex_lock(&r->mu); v_check_stop(r); return r->err[0] != 0; }
 
 // --- device -----------------------------------------------------------------------------------------
@@ -123,7 +126,9 @@ static inline int v_device(LinferVulkan *r, PFN_vkGetInstanceProcAddr gi) {
     uint32_t n = 1; e = r->vkEnumeratePhysicalDevices(r->in, &n, &r->pd); if ((e && e != VK_INCOMPLETE) || !n) return v_fail(r, "no Vulkan device");
     VkPhysicalDeviceProperties pr; r->vkGetPhysicalDeviceProperties(r->pd, &pr); r->vkGetPhysicalDeviceMemoryProperties(r->pd, &r->mp);
     if (pr.apiVersion < VK_API_VERSION_1_3) return v_fail(r, "%.60s: Vulkan 1.3 is required", pr.deviceName);
-    if (pr.limits.maxPerStageDescriptorStorageBuffers < 22 || pr.limits.maxComputeWorkGroupInvocations < 512 || pr.limits.maxComputeSharedMemorySize < 16384 || pr.limits.maxStorageBufferRange < 1u << 27) return v_fail(r, "%.60s: compute limits are too low", pr.deviceName);
+    if (pr.limits.maxPerStageDescriptorStorageBuffers < 22 || pr.limits.maxComputeWorkGroupInvocations < 512 || pr.limits.maxComputeSharedMemorySize < 16384 || pr.limits.maxStorageBufferRange < 1u << 27
+        || pr.limits.maxComputeWorkGroupSize[0] < 512 || pr.limits.maxComputeWorkGroupSize[1] < 32) return v_fail(r, "%.60s: compute limits are too low", pr.deviceName);
+    n = 1; VkQueueFamilyProperties qf = { 0 }; r->vkGetPhysicalDeviceQueueFamilyProperties(r->pd, &n, &qf); if (!n || !(qf.queueFlags & VK_QUEUE_COMPUTE_BIT)) return v_fail(r, "%.60s: queue family 0 has no compute queue", pr.deviceName);
     if (r->ahead) { // outside the Vulkan rules (VUID-vkSetEvent-event-09543), so only for the driver whose implementation is known: it polls memory
         VkPhysicalDeviceDriverProperties d = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES }; VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d };
         r->vkGetPhysicalDeviceProperties2(r->pd, &p2); if (d.driverID != VK_DRIVER_ID_MESA_TURNIP) return v_fail(r, "queue-ahead works only on Mesa's Adreno driver"); }
@@ -133,9 +138,13 @@ static inline int v_device(LinferVulkan *r, PFN_vkGetInstanceProcAddr gi) {
     VkPhysicalDeviceMapMemoryPlacedFeaturesEXT fm = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT, 0, 0, 0, 0 };
     VkPhysicalDeviceVulkan13Features f3 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = have == 3 ? &fm : NULL }; VkPhysicalDeviceFeatures2 ff = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f3 };
     r->vkGetPhysicalDeviceFeatures2(r->pd, &ff); if (!f3.shaderIntegerDotProduct || !ff.features.shaderStorageBufferArrayDynamicIndexing) return v_fail(r, "%.60s: no integer dot product or dynamic buffer indexing", pr.deviceName);
-    r->sparse = have == 3 && fm.memoryMapPlaced && ff.features.sparseBinding; if (r->sparse && !(r->vkMapMemory2KHR = (PFN_vkMapMemory2KHR)gi(r->in, "vkMapMemory2KHR"))) return v_fail(r, "the Vulkan driver lacks vkMapMemory2KHR");
+    r->sparse = have == 3 && fm.memoryMapPlaced && ff.features.sparseBinding && (qf.queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
+    if (r->sparse) { // memories are placed at addresses from mmap, which are aligned to a page
+        VkPhysicalDeviceMapMemoryPlacedPropertiesEXT d = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT }; VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d };
+        r->vkGetPhysicalDeviceProperties2(r->pd, &p2); r->sparse = d.minPlacedMemoryMapAlignment <= (VkDeviceSize)sysconf(_SC_PAGESIZE); }
+    if (r->sparse && !(r->vkMapMemory2KHR = (PFN_vkMapMemory2KHR)gi(r->in, "vkMapMemory2KHR"))) return v_fail(r, "the Vulkan driver lacks vkMapMemory2KHR");
     memset(&ff.features, 0, sizeof ff.features); ff.features.shaderStorageBufferArrayDynamicIndexing = 1; ff.features.sparseBinding = r->sparse; void *next = f3.pNext; memset(&f3, 0, sizeof f3); f3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES; f3.pNext = r->sparse ? next : NULL; f3.shaderIntegerDotProduct = 1;
-    fm.memoryMapRangePlaced = fm.memoryUnmapReserve = 0; const char *ext[] = { "VK_KHR_map_memory2", "VK_EXT_map_memory_placed" }; float one = 1; // queue family 0: every driver this targets has one general family
+    fm.memoryMapRangePlaced = fm.memoryUnmapReserve = 0; const char *ext[] = { "VK_KHR_map_memory2", "VK_EXT_map_memory_placed" }; float one = 1;
     VkDeviceQueueCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &one };
     VkDevice dv = NULL; VKC(vkCreateDevice(r->pd, V_INFO(DeviceCreateInfo, DEVICE_CREATE_INFO, .pNext = &ff, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .enabledExtensionCount = r->sparse ? 2 : 0, .ppEnabledExtensionNames = ext), NULL, &dv)); if (r->err[0]) return EIO;
     r->dv = dv; r->vkGetDeviceQueue(dv, 0, 0, &r->qu);
@@ -173,7 +182,7 @@ static inline VBuf v_buffer(LinferVulkan *r, uint64_t n, int cached) {
         v_own(r, VO_MEMORY, (uint64_t)m); VKC(vkBindBufferMemory(r->dv, z.b, m, 0)); VKC(vkMapMemory(r->dv, m, 0, VK_WHOLE_SIZE, 0, &p)); z.p = p; return r->err[0] ? bad : z;
     }
     uint32_t np = (uint32_t)((mr.size + PC - 1) / PC); VkSparseMemoryBind *sb = calloc(np, sizeof *sb); void *at = mmap(NULL, (size_t)np * PC, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (!sb || at == MAP_FAILED || r->nmaps == (int)(sizeof r->maps / sizeof *r->maps)) { v_fail(r, "out of address space"); free(sb); return bad; }
+    if (!sb || at == MAP_FAILED || r->nmaps == (int)(sizeof r->maps / sizeof *r->maps)) { v_fail(r, "out of address space"); free(sb); if (at != MAP_FAILED) munmap(at, (size_t)np * PC); return bad; }
     r->maps[r->nmaps].p = z.p = at; r->maps[r->nmaps++].n = (size_t)np * PC;
     for (uint32_t i = 0; i < np && !r->err[0]; ++i) {
         uint64_t k = mr.size - (uint64_t)i * PC; if (k > PC) k = PC; if (r->guarded && i % 32 == 0) { v_settle(&r->guard); v_check_stop(r); }
@@ -400,10 +409,10 @@ static inline void v_done(LinferVulkan *r) {
     VKC(vkResetFences(r->dv, 1, &r->fence)); if (r->tmp.n) { r->vkFreeCommandBuffers(r->dv, r->cp, (uint32_t)r->tmp.n, r->tmp.c); r->tmp.n = 0; }
 }
 static inline void v_io(LinferVulkan *r) { if (r->io.err[0]) v_fail(r, "flash: %s", r->io.err); }
-// The 8 largest of 256 values, largest first, the earlier index first among equals. NaN never displaces a number, so the ranks are always 8 different indices.
+// The 8 largest of 256 values, largest first, the earlier index first among equals. NaN ranks last, as in cuda/resident.cu; the bounds keep every difference of two values a number.
 static inline void v_top8(const float *x, int *ix, float *w) {
     float v[VTK]; int n = 0;
-    for (int e = 0; e < VNE; ++e) { if (n == VTK && !(x[e] > v[VTK - 1])) continue; int k = n < VTK ? n++ : VTK - 1; while (k && x[e] > v[k - 1]) { v[k] = v[k - 1]; ix[k] = ix[k - 1]; --k; } v[k] = x[e]; ix[k] = e; }
+    for (int e = 0; e < VNE; ++e) { const float a = x[e] >= -3e38f ? fminf(x[e], 3e38f) : -3e38f; if (n == VTK && !(a > v[VTK - 1])) continue; int k = n < VTK ? n++ : VTK - 1; while (k && a > v[k - 1]) { v[k] = v[k - 1]; ix[k] = ix[k - 1]; --k; } v[k] = a; ix[k] = e; }
     float s = 0; for (int k = 0; k < VTK; ++k) s += w[k] = expf(v[k] - v[0]);
     for (int k = 0; k < VTK; ++k) w[k] /= s;
 }
@@ -481,7 +490,7 @@ static inline void v_mtp(LinferVulkan *r, const int32_t *tok, int row, int M, in
 
 // --- requests -------------------------------------------------------------------------------------------
 _Static_assert(VMAXPOS == 2048, "message below");
-// A refused request sets `bad` and returns EINVAL; it submits nothing and the session stays usable. Errors in `err` stick.
+// A refused request sets `bad` and returns EINVAL; the session stays usable. It submits nothing, except a prompt that is refused between chunks. Errors in `err` stick.
 static inline int v_refuse(LinferVulkan *r) { int e = v_leave(r); return e ? e : EINVAL; }
 static inline int v_accepts(LinferVulkan *r, const int32_t *t, int n, int len) {
     if (n < 1 || n > VMAXPOS - len) r->bad = "context limit of 2048 tokens";
