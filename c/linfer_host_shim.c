@@ -1693,6 +1693,85 @@ static void quant_act_tiles(const float *x_in, uint32_t m_tok, uint32_t cols, ui
     }
 }
 
+typedef struct {
+    int8_t *xq;
+    float *xs, *bias;
+} QuantActs;
+
+static void quant_acts_free(QuantActs *q) { free(q->xq); free(q->xs); free(q->bias); }
+
+static int quant_acts_make(const LinferGemmDesc *d, QuantActs *q) {
+    uint32_t pad_cols = (d->cols + 63u) & ~63u;
+    size_t tiles = (size_t)d->m_tokens * (pad_cols >> 6);
+    q->xq = (int8_t *)malloc(tiles * 64u);
+    q->xs = (float *)malloc(tiles * sizeof(float));
+    q->bias = (float *)malloc(tiles * sizeof(float));
+    float *work = (float *)calloc(pad_cols, sizeof(float));
+    if (!q->xq || !q->xs || !q->bias || !work) { quant_acts_free(q); free(work); return ENOMEM; }
+    quant_act_tiles(d->x_in, d->m_tokens, d->cols, d->had_block == 64u, d->offset, q->xq, q->xs, q->bias, work);
+    free(work);
+    return 0;
+}
+
+static int linfer_cpu_gemm(const LinferGemmDesc *d) {
+    LinferBank *b = (LinferBank *)d->bank;
+    uint8_t *tmp_w = NULL;
+    const uint8_t *w_ptr;
+    if (d->paged) {
+        tmp_w = (uint8_t *)malloc((size_t)d->need_w);
+        if (!tmp_w) return ENOMEM;
+        int rc = odirect_read_span(b->fd, b->file_off + d->in_bank_off, b->file_size, tmp_w, d->need_w);
+        if (rc) { free(tmp_w); return rc; }
+        w_ptr = tmp_w;
+    } else w_ptr = d->bank_ptr + d->in_bank_off;
+    QuantActs q = {0};
+    if (d->fmt_tag <= 3u) {
+        int rc = quant_acts_make(d, &q);
+        if (rc) { free(tmp_w); return rc; }
+    }
+    uint32_t gb = 8u * d->bits, pb = 64u * gb, rows = d->rows, m_tokens = d->m_tokens;
+    HostGemmCtx ctx = { d->fmt_tag, d->cdsp_fmt, d->bits, gb, pb, pb + 128u, m_tokens, rows, d->cols,
+                        (d->cols + 63u) >> 6, w_ptr, d->x_in, q.xs, q.bias, q.xq, d->y_out };
+    if ((uint64_t)rows * d->cols * m_tokens < 262144ULL) {
+        host_gemm_range(&ctx, 0u, rows);
+    } else if (rows < 64u && m_tokens >= 4u) {
+        GemmStealCtx sctx = { ctx, 1u, 4u, 0u };
+        par_run((m_tokens + 3u) / 4u, host_gemm_steal_par, &sctx);
+    } else {
+        uint32_t step = (rows >= 8192u) ? 64u : (rows >= 512u) ? 16u : 4u;
+        GemmStealCtx sctx = { ctx, 0u, step, 0u };
+        par_run((rows + step - 1u) / step, host_gemm_steal_par, &sctx);
+    }
+    quant_acts_free(&q);
+    free(tmp_w);
+    return 0;
+}
+
+static int linfer_cdsp_gemm(const LinferGemmDesc *d) {
+    if (!d->cdsp_h64 || !d->is_rpcmem || d->paged || d->fmt_tag > 3u || d->m_tokens < cdsp_m_threshold() ||
+        (uint64_t)d->rows * d->cols < 4194304ULL || cdsp_bind() != 0) return LINFER_GEMM_DECLINED;
+    const char *opt = getenv("LINFER_CDSP_BATCH");
+    int batched = (opt && !strcmp(opt, "1")) || d->m_tokens >= 3u;
+    LinferBank *b = (LinferBank *)d->bank;
+    return rpc_projection(d->cdsp_h64, b->ptr, (uint32_t)((d->bank_bytes + 4095u) & ~4095ULL),
+                          (uint32_t)d->in_bank_off, d->cdsp_fmt, d->had_block,
+                          d->m_tokens, d->rows, d->cols, batched ? 8u : 1u, d->x_in, d->y_out);
+}
+
+#ifdef LINFER_ENABLE_CUDA
+static int linfer_cuda_gemm(const LinferGemmDesc *d) {
+    const char *mib = getenv("LINFER_CUDA_MIB");
+    if (!mib || d->cdsp_h64 || d->fmt_tag > 3u) return LINFER_GEMM_DECLINED;
+    QuantActs q = {0};
+    int rc = quant_acts_make(d, &q);
+    if (rc) return rc;
+    rc = cuda_projection(mib, (LinferBank *)d->bank, d->bank_id, d->in_bank_off, d->need_w, q.xq, q.xs, q.bias,
+                         d->y_out, d->bits, d->rows, (d->cols + 63u) >> 6, d->m_tokens);
+    quant_acts_free(&q);
+    return rc;
+}
+#endif
+
 LEAN_EXPORT lean_obj_res linfer_bank_gemm(uint64_t cdsp_h64, uint64_t src_bank_id, uint64_t in_bank_off, uint32_t fmt_tag, uint32_t m_tokens, uint32_t rows, uint32_t cols, uint32_t had_block, b_lean_obj_arg x_obj) {
     if (!lean_is_sarray(x_obj)) return linfer_err("x_f32 is not a ByteArray", EINVAL);
     if (!m_tokens || m_tokens > 4096u || !rows || rows > 300000u || !cols || cols > 65536u)
@@ -1704,113 +1783,34 @@ LEAN_EXPORT lean_obj_res linfer_bank_gemm(uint64_t cdsp_h64, uint64_t src_bank_i
     uint32_t cdsp_fmt = (fmt_tag <= 3u) ? (3u - fmt_tag) : 0u;
     uint32_t bits = (cdsp_fmt == 0u) ? 8u : (cdsp_fmt == 1u) ? 4u : (cdsp_fmt == 2u) ? 3u : 2u;
     float offset = (cdsp_fmt == 0u) ? -128.f : (cdsp_fmt == 1u) ? -8.f : (cdsp_fmt == 2u) ? -4.f : -1.5f;
-    uint32_t gb = 8u * bits, pb = 64u * gb, tst = pb + 128u;
-    uint32_t pad_rows = (rows + 63u) & ~63u, pad_cols = (cols + 63u) & ~63u, ct = pad_cols >> 6;
-    uint64_t need_w = (fmt_tag <= 3u) ? ((uint64_t)(pad_rows >> 6) * ct * tst)
+    uint32_t pad_rows = (rows + 63u) & ~63u, ct = (cols + 63u) >> 6;
+    uint64_t need_w = (fmt_tag <= 3u) ? ((uint64_t)(pad_rows >> 6) * ct * (512u * bits + 128u))
                                       : ((uint64_t)rows * cols * ((fmt_tag == 5u) ? 2u : 4u));
     LinferBank *b = bank_acquire(src_bank_id);
     if (!b) return linfer_err("invalid src_bank_id", EINVAL);
     if (in_bank_off > b->byte_len || need_w > b->byte_len - in_bank_off) {
         bank_release(b); return linfer_err("gemm weight slice out of bounds", EINVAL);
     }
-    uint8_t *tmp_w = NULL; const uint8_t *w_ptr = NULL;
-#ifdef LINFER_ENABLE_CUDA
-    const char *cuda_mib = !cdsp_h64 && fmt_tag <= 3u ? getenv("LINFER_CUDA_MIB") : NULL;
-    if (!cuda_mib)
-#endif
-    {
-        if (b->paged) {
-            tmp_w = (uint8_t *)malloc((size_t)need_w);
-            if (!tmp_w) { bank_release(b); return linfer_err("malloc weight failed", ENOMEM); }
-            int rrc = odirect_read_span(b->fd, b->file_off + in_bank_off, b->file_size, tmp_w, need_w);
-            if (rrc != 0) { free(tmp_w); bank_release(b); return linfer_err("paged weight pread failed", rrc); }
-            w_ptr = tmp_w;
-        } else w_ptr = b->ptr + in_bank_off;
-    }
-
     lean_object *y_ba = lean_alloc_sarray(1, (size_t)y_need, (size_t)y_need);
-    float *y_out = (float *)lean_sarray_cptr(y_ba);
-    const float *x_in = (const float *)lean_sarray_cptr(x_obj);
-
-    if (linfer_vk_enabled() && !b->paged && fmt_tag <= 3u) {
-        static uint64_t vk_min_e = 0ULL;
-        if (!vk_min_e) {
-            const char *ev = getenv("LINFER_VULKAN_MIN_ELEMS");
-            uint64_t v = 67108864ULL;
-            if (ev && ev[0] >= '0' && ev[0] <= '9') {
-                v = 0ULL;
-                for (const char *p = ev; *p >= '0' && *p <= '9'; ++p) v = v * 10ULL + (uint64_t)(*p - '0');
-            }
-            vk_min_e = (v >= 1048576ULL) ? v : 1048576ULL;
-        }
-        if ((uint64_t)rows * cols >= vk_min_e) {
-            uint32_t slot = (uint32_t)(b - g_banks);
-            linfer_vk_register_bank(slot, b->ptr, (size_t)b->byte_len);
-            if (linfer_vk_bank_gemm(slot, cdsp_fmt,
-                                    (had_block == 64u && fmt_tag <= 2u) ? 64u : 0u,
-                                    m_tokens, rows, cols, in_bank_off, x_in, y_out) == 0) {
-                free(tmp_w); bank_release(b);
-                return lean_io_result_mk_ok(y_ba);
-            }
-        }
-    }
-
-    if (cdsp_h64 != 0 && b->is_rpcmem && fmt_tag <= 3u &&
-        m_tokens >= cdsp_m_threshold() &&
-        (uint64_t)rows * cols >= 4194304ULL && cdsp_bind() == 0) {
-        const char *opt = getenv("LINFER_CDSP_BATCH");
-        int batched = (opt && !strcmp(opt, "1")) || m_tokens >= 3u;
-        int rc = rpc_projection(cdsp_h64, b->ptr, (uint32_t)((b->byte_len + 4095u) & ~4095ULL),
-                                (uint32_t)in_bank_off, cdsp_fmt,
-                                had_block == 64u && fmt_tag <= 2u ? 64u : 0u,
-                                m_tokens, rows, cols, batched ? 8u : 1u, x_in, y_out);
-        free(tmp_w); bank_release(b);
-        if (rc) { lean_dec_ref(y_ba); return cdsp_rc(rc); }
-        return lean_io_result_mk_ok(y_ba);
-    }
-
-    int8_t *xq_all = NULL; float *xs_all = NULL, *bias_all = NULL, *x_work = NULL;
-    if (fmt_tag <= 3u) {
-        size_t tot_tiles = (size_t)m_tokens * ct;
-        xq_all = (int8_t *)malloc(tot_tiles * 64u);
-        xs_all = (float *)malloc(tot_tiles * sizeof(float));
-        bias_all = (float *)malloc(tot_tiles * sizeof(float));
-        x_work = (float *)calloc(pad_cols, sizeof(float));
-        if (!xq_all || !xs_all || !bias_all || !x_work) {
-            free(xq_all); free(xs_all); free(bias_all); free(x_work);
-            free(tmp_w); bank_release(b); lean_dec_ref(y_ba);
-            return linfer_err("host gemm quant alloc failed", ENOMEM);
-        }
-        quant_act_tiles(x_in, m_tokens, cols, (had_block == 64u && fmt_tag <= 2u) ? 1u : 0u,
-                        offset, xq_all, xs_all, bias_all, x_work);
-        free(x_work);
-    }
-
-#ifdef LINFER_ENABLE_CUDA
-    if (cuda_mib) {
-        int rc = cuda_projection(cuda_mib, b, src_bank_id, in_bank_off, need_w, xq_all,
-                                 xs_all, bias_all, y_out, bits, rows, ct, m_tokens);
-        free(xq_all); free(xs_all); free(bias_all);
-        bank_release(b);
-        if (rc) { lean_dec_ref(y_ba); return linfer_err("CUDA projection", rc); }
-        return lean_io_result_mk_ok(y_ba);
-    }
-#endif
-    HostGemmCtx ctx = { fmt_tag, cdsp_fmt, bits, gb, pb, tst, m_tokens, rows, cols, ct,
-                        w_ptr, x_in, xs_all, bias_all, xq_all, y_out };
-    if ((uint64_t)rows * cols * m_tokens < 262144ULL) {
-        host_gemm_range(&ctx, 0u, rows);
-    } else if (rows < 64u && m_tokens >= 4u) {
-        GemmStealCtx sctx = { ctx, 1u, 4u, 0u };
-        par_run((m_tokens + 3u) / 4u, host_gemm_steal_par, &sctx);
-    } else {
-        uint32_t step = (rows >= 8192u) ? 64u : (rows >= 512u) ? 16u : 4u;
-        GemmStealCtx sctx = { ctx, 0u, step, 0u };
-        par_run((rows + step - 1u) / step, host_gemm_steal_par, &sctx);
-    }
-    free(xq_all); free(xs_all); free(bias_all); free(tmp_w);
+    LinferGemmDesc d = {
+        .fmt_tag = fmt_tag, .cdsp_fmt = cdsp_fmt, .bits = bits,
+        .had_block = (had_block == 64u && fmt_tag <= 2u) ? 64u : 0u,
+        .m_tokens = m_tokens, .rows = rows, .cols = cols, .offset = offset,
+        .bank = b, .bank_ptr = b->paged ? NULL : b->ptr, .bank_id = src_bank_id,
+        .bank_bytes = b->byte_len, .bank_slot = (uint32_t)(b - g_banks),
+        .in_bank_off = in_bank_off, .need_w = need_w,
+        .x_in = (const float *)lean_sarray_cptr(x_obj), .y_out = (float *)lean_sarray_cptr(y_ba),
+        .cdsp_h64 = cdsp_h64, .is_rpcmem = b->is_rpcmem, .paged = b->paged,
+    };
+    const LinferBackendVtable *used;
+    int rc = linfer_backend_dispatch_gemm(&d, &used);
     bank_release(b);
-    return lean_io_result_mk_ok(y_ba);
+    if (!rc) return lean_io_result_mk_ok(y_ba);
+    lean_dec_ref(y_ba);
+    if (used && used->caps.kind == LINFER_BACKEND_CDSP) return cdsp_rc(rc);
+    char what[96];
+    snprintf(what, sizeof what, "%s gemm", used ? used->caps.name : "no backend for");
+    return linfer_err(what, rc);
 }
 
 /* === Parallel Gated DeltaNet, Block-4 QSA Online Softmax, and Logits Argmax/NLL === */
