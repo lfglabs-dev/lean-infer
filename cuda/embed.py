@@ -10,9 +10,9 @@ import tempfile
 MODULES = [
     ("projection.cu", "43540ac6d377c07c6b24139a8e4ab4ef94e32791745927ce5c47fbc766357faf", "linfer_cuda_ptx",
      ["--cuda-gpu-arch=sm_75", "-ffp-contract=off"], [b"linfer_projection", b"linfer_grouped_projection"]),
-    ("resident.cu", "7e1e478e8ad5f73a151447f0263ff780f14cc88a835f5e4f89c22747748b0d80", "linfer_resident_ptx",
+    ("resident.cu", "f11b06f79c261d2ec6870ef0d421abff1aea7909d8bbca86727eb8daa0fc2de9", "linfer_resident_ptx",
      ["--cuda-gpu-arch=sm_90", "-Xclang", "-target-feature", "-Xclang", "+ptx80", "-ffp-contract=off", "-std=c++17"],
-     [b"_Z6k_gemmILi4ELi1EEv4Jobs", b"_Z7k_hpickPKfPKiiPi"]),
+     [b"_Z6k_gemmILi4ELi1EEv4Jobs", b"_Z7k_hpickPKfPKiiPi", b"_Z5k_hupILi4EEvPKfS1_3MatiPfP2QAS5_"]),
 ]
 
 

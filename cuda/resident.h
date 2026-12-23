@@ -3,7 +3,7 @@
 // GPU-resident Qwen4-35B-A3B + Engram + MTP on one CUDA device, through the driver API.
 // Contract: SPEC_CARDS/CUDA_RESIDENT.md. Kernels: cuda/resident.cu, built and embedded by cuda/embed.py.
 // All weights, caches and recurrent states live on the device; a step is one replayed graph.
-// One session per thread at a time. Any error is sticky: the session must be closed.
+// One session per process, one call at a time. A refused request leaves the session usable; a failed driver call ends it.
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -27,15 +27,16 @@ _Static_assert(sizeof(RMat) == 24 && sizeof(RJob) == 64 && sizeof(RJobs) == 288 
 
 #define RKERNELS(X) \
     X(quant, "_Z7k_quantPKfiiP2QAS2_") X(hnorm, "_Z7k_hnormPKfS0_iiPfP2QAiPK4Step") X(hdown, "_Z7k_hdownPKfS0_3MatS1_PfS2_") \
-    X(silu, "_Z12k_silu_quantPKfP2QA") X(hmix, "_Z6k_hmixPKfS0_PfP2QAS3_") \
-    X(hup, "_Z5k_hupPKfS0_3MatiPfP2QAS4_") X(inject, "_Z8k_injectPfPKfS1_i") X(deltanet, "_Z10k_deltanetPKfS0_S0_S0_S0_S0_S0_S0_PfS1_PK4StepiS1_i") \
+    X(silu, "_Z12k_silu_quantPKfP2QAi") X(hmix, "_Z6k_hmixPKfS0_PfP2QAS3_") \
+    X(hup4, "_Z5k_hupILi4EEvPKfS1_3MatiPfP2QAS5_") X(hup8, "_Z5k_hupILi8EEvPKfS1_3MatiPfP2QAS5_") X(inject, "_Z8k_injectPfPKfS1_i") X(deltanet, "_Z10k_deltanetPKfS0_S0_S0_S0_S0_S0_S0_PfS1_PK4StepiS1_i") \
     X(kv, "_Z4k_kvPKfS0_S0_PfS1_PK4StepPK6float2") X(attn, "_Z6k_attnPKfS0_S0_S0_PfPK4StepiPK6float2") X(route, "_Z7k_routePKfPiPf") \
     X(swiglu, "_Z8k_swigluPKfS0_iP2QA") X(moe_out, "_Z9k_moe_outPfPKfS1_S1_S1_S1_i") X(embed, "_Z7k_embedPKhPKiiPfi") \
     X(engram, "_Z8k_engramPKhPKxP2QA") X(ple_gate, "_Z10k_ple_gatePKfS0_S0_Pf") X(ple_out, "_Z9k_ple_outPfPKfS1_S1_iPK4Step") \
     X(argmax, "_Z8k_argmaxPKfiPiPf") X(bcast, "_Z11k_bcast_addPfPKfi") X(head4, "_Z7k_head4PKhPh") X(headc, "_Z7k_headcPKhPh") \
     X(hthr, "_Z6k_hthrPKfPKii3MatPK2QAPfPi") X(hlist, "_Z7k_hlistPKfS0_iiPiS1_") X(hpick, "_Z7k_hpickPKfPKiiPi") \
-    X(gu, "_Z8k_expertILi3ELi4EEvPKhmiifPKiPK2QAiPf") X(ex, "_Z8k_expertILi3ELi2EEvPKhmiifPKiPK2QAiPf") \
-    X(repack3, "_Z8k_repackILi3EEvPh") X(repack4, "_Z8k_repackILi4EEvPh") X(repack8, "_Z8k_repackILi8EEvPh")
+    X(gu2, "_Z8k_expertILi2ELi4EEvPKhmiifPKiPK2QAiPf") X(ex2, "_Z8k_expertILi2ELi2EEvPKhmiifPKiPK2QAiPf") \
+    X(gu3, "_Z8k_expertILi3ELi4EEvPKhmiifPKiPK2QAiPf") X(ex3, "_Z8k_expertILi3ELi2EEvPKhmiifPKiPK2QAiPf") \
+    X(repack2, "_Z8k_repackILi2EEvPh") X(repack3, "_Z8k_repackILi3EEvPh") X(repack4, "_Z8k_repackILi4EEvPh") X(repack8, "_Z8k_repackILi8EEvPh")
 enum {
 #define X(id, name) RK_##id,
     RKERNELS(X)
@@ -53,7 +54,7 @@ enum {
     X(cuStreamCreate, (void **, unsigned)) X(cuStreamSynchronize, (void *)) X(cuStreamBeginCapture_v2, (void *, int)) X(cuStreamEndCapture, (void *, void **)) \
     X(cuGraphInstantiateWithFlags, (void **, void *, unsigned)) X(cuGraphDestroy, (void *)) X(cuGraphLaunch, (void *, void *))
 
-typedef struct { char name[64]; int fmt, rows, cols; Dev d; uint64_t bytes; } RTensor;
+typedef struct { char name[64]; int bits, had, rows, cols; Dev d; uint64_t bytes; } RTensor;
 typedef struct { Dev norm; RMat down, up, inj; int has; } RHyper;
 typedef struct { RHyper a, m; int sa; RMat qkv, z, da, db, out, q, k, v, o, gate, shg, shu, shd, shw, gu, ex; Dev cw, alog, dtb, dn, qn, kn, cv, rec, pend, K, V; } RLayer;
 typedef struct { int32_t tok[RCHUNK]; int64_t rows[RCHUNK * 16]; RStep st; } RSlot; // pinned staging
@@ -94,25 +95,27 @@ static inline RTensor *r_find(LinferResident *r, const char *a, const char *b) {
 }
 static inline Dev r_vec(LinferResident *r, const char *a, const char *b, int n) {
     RTensor *t = r_find(r, a, b); if (r->err[0]) return 0;
-    if (!t || t->fmt != 6 || t->bytes < 4ull * n) { RF(r, "tensor %s%s: need %d float32", a, b, n); return 0; }
+    if (!t || t->bits != 32 || t->bytes < 4ull * n) { RF(r, "tensor %s%s: need %d float32", a, b, n); return 0; }
     return t->d;
 }
-static inline RMat r_mat(LinferResident *r, const char *a, const char *b, int bits, int rows, int cols) {
-    static const float off[9] = { [3] = -4.f, [4] = -8.f, [8] = -128.f }; RTensor *t = r_find(r, a, b); RMat z = { 0, rows, cols / 64, bits, off[bits] };
+static inline RMat r_mat(LinferResident *r, const char *a, const char *b, int bits, int rows, int cols) { // below 8 bits, rows are stored in the Hadamard-64 basis
+    static const float off[9] = { [2] = -1.5f, [3] = -4.f, [4] = -8.f, [8] = -128.f }; RTensor *t = r_find(r, a, b); RMat z = { 0, rows, cols / 64, bits, off[bits] };
     if (r->err[0]) return z;
-    if (!t || t->fmt != (bits == 3 ? 1 : bits == 4 ? 2 : 3) || t->rows != rows || t->cols != cols) { RF(r, "tensor %s%s: need %dx%d at %d bits", a, b, rows, cols, bits); return z; }
+    if (!t || t->bits != bits || t->had != (bits < 8 ? 64 : 0) || t->rows != rows || t->cols != cols) { RF(r, "tensor %s%s: need %dx%d at %d bits, %srotated", a, b, rows, cols, bits, bits < 8 ? "" : "un"); return z; }
     z.w = t->d; return z;
 }
+static inline int r_bits(LinferResident *r, const char *a, const char *b, int alt, int bits) { RTensor *t = r_find(r, a, b); return t && t->bits == alt ? alt : bits; } // alt if stored so, else the usual width
 static inline RHyper r_hyper(LinferResident *r, const char *p, const char *s, int inj) {
     char b[64]; snprintf(b, sizeof b, "%s%s", p, s);
-    RHyper h = { r_vec(r, b, ".norm", RHW), r_mat(r, b, ".down", 8, 256, RHW), r_mat(r, b, ".up", 8, RHW, 256), { 0, 0, 0, 0, 0 }, inj };
+    RHyper h = { r_vec(r, b, ".norm", RHW), r_mat(r, b, ".down", 8, 256, RHW), r_mat(r, b, ".up", r_bits(r, b, ".up", 4, 8), RHW, 256), { 0, 0, 0, 0, 0 }, inj };
     if (inj) h.inj = r_mat(r, b, ".inj", 8, RHC, RHW);
     return h;
 }
 static inline void r_moe_weights(LinferResident *r, RLayer *y, const char *b) {
     y->gate = r_mat(r, b, ".moe.gate", 8, RNE, RH); y->shw = r_mat(r, b, ".moe.sh_w", 8, 1, RH);
     y->shg = r_mat(r, b, ".moe.sh_g", 4, REI, RH); y->shu = r_mat(r, b, ".moe.sh_u", 4, REI, RH); y->shd = r_mat(r, b, ".moe.sh_d", 4, RH, REI);
-    y->gu = r_mat(r, b, ".moe.exp_gu", 3, RNE * 2 * REI, RH); y->ex = r_mat(r, b, ".moe.exp_dn", 3, RNE * RH, REI);
+    const int e = r_bits(r, b, ".moe.exp_gu", 2, 3); // one width per layer
+    y->gu = r_mat(r, b, ".moe.exp_gu", e, RNE * 2 * REI, RH); y->ex = r_mat(r, b, ".moe.exp_dn", e, RNE * RH, REI);
 }
 static inline void r_attn_weights(LinferResident *r, RLayer *y, const char *b) {
     y->sa = 1; y->q = r_mat(r, b, ".sa.q", 4, RHW, RH); y->k = r_mat(r, b, ".sa.k", 4, 512, RH); y->v = r_mat(r, b, ".sa.v", 4, 512, RH); y->o = r_mat(r, b, ".sa.o", 4, RH, 4096);
@@ -146,11 +149,11 @@ static inline void r_table(LinferResident *r, const char *path) { // tensor reco
     r->t = calloc(nt, sizeof *r->t); if (!r->t) RF(r, "out of memory");
     for (uint32_t i = 0; i < nt && !r->err[0]; ++i) {
         const uint8_t *p = h + 64 + 32 * nb + 128 * i; RTensor *t = r->t + i; uint64_t off = r_u64(p + 88), len = r_u64(p + 96), bo = 0; uint32_t bank = r_u32(p + 84), k = 0; uint16_t f;
-        memcpy(t->name, p, 64); t->name[63] = 0; memcpy(&f, p + 68, 2); t->fmt = f; t->rows = r_u32(p + 76); t->cols = r_u32(p + 80); t->bytes = len;
+        memcpy(t->name, p, 64); t->name[63] = 0; memcpy(&f, p + 68, 2); t->bits = f == 0 ? 2 : f == 1 ? 3 : f == 2 ? 4 : f == 3 ? 8 : f == 6 ? 32 : 0; t->had = r_u32(p + 72); t->rows = r_u32(p + 76); t->cols = r_u32(p + 80); t->bytes = len;
         for (; k < nb; ++k) if (r_u32(h + 64 + 32 * k) == bank) { bo = r_u64(h + 64 + 32 * k + 16); break; }
         if (k == nb || bo > size || off > size - bo || len > size - bo - off || t->rows <= 0 || t->cols <= 0) { RF(r, "tensor %s: bad span", t->name); break; }
-        t->d = r->G + bo + off; int bits = t->fmt == 1 ? 3 : t->fmt == 2 ? 4 : t->fmt == 3 ? 8 : 0;
-        if ((t->d & 15) || (bits && r_tile_count(t) * (512 * bits + 128) > len)) { RF(r, "tensor %s: short or unaligned", t->name); break; }
+        t->d = r->G + bo + off;
+        if ((t->d & 15) || (t->bits && t->bits <= 8 && r_tile_count(t) * (512 * t->bits + 128) > len)) { RF(r, "tensor %s: short or unaligned", t->name); break; }
         r->nt = i + 1;
     }
     free(h);
@@ -201,7 +204,7 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
     for (int i = 0; i < 3; ++i) r->mult[i] = 2 * (r_mix64(1234 + 0x9E3779B97F4A7C15ull * (i + 1)) % half) + 1;
     for (int h = 0; h < 16; ++h) { for (;;) { ++p; int ok = p % 2; for (uint64_t d = 3; ok && d * d <= p; d += 2) ok = p % d != 0; if (ok) break; } r->vs[h] = p; r->vo[h] = tot; tot += p; }
     if (!r->err[0] && es / 4096 < (tot + 59) / 60) RF(r, "Engram shard: %llu bytes, need %llu", (unsigned long long)es, (unsigned long long)((tot + 59) / 60 * 4096)); // 60 rows per page
-    RTensor *te = r_find(r, "tok_embd", ""); if (!r->err[0] && (!te || te->fmt != 2 || te->rows != RVOCAB || te->cols != RH)) RF(r, "tensor tok_embd: unexpected format"); r->emb = te ? te->d : 0;
+    RTensor *te = r_find(r, "tok_embd", ""); if (!r->err[0] && (!te || te->bits != 4 || te->had || te->rows != RVOCAB || te->cols != RH)) RF(r, "tensor tok_embd: unexpected format"); r->emb = te ? te->d : 0;
     r->head = r_mat(r, "lm_head", "", 8, RVOCAB, RH); r->head4 = r->head; r->head4.bits = 4; r->head4.off = -8.f + 7.5f / 16; r->head4.rows = RDRAFT;
     uint64_t ht = RDRAFT / 64 * (RH / 64), hf = RVOCAB / 64 * (RH / 64);
     r->head4.w = r_new(r, ht * 2176); r->headc = r_new(r, hf * RHCT);
@@ -227,9 +230,9 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
     N(qn4, 128); N(qs, 4); N(qp, 32); N(qr, 32); N(qh, 128); N(qe, RTK * 8); N(qsh, 8); N(qo, 64);
 #undef N
     // Every tensor and size has been checked. Interleave the tiles, then derive the two reduced output matrices.
-    for (int i = 0; i < r->nt && !r->err[0]; ++i) { RTensor *t = r->t + i; int bits = t->fmt == 1 ? 3 : t->fmt == 2 ? 4 : t->fmt == 3 ? 8 : 0;
-        if (!bits || !strcmp(t->name, "tok_embd")) continue;
-        r_tiles(r, bits == 3 ? RK_repack3 : bits == 4 ? RK_repack4 : RK_repack8, t->d, 512 * bits + 128, 0, 0, r_tile_count(t)); }
+    for (int i = 0; i < r->nt && !r->err[0]; ++i) { RTensor *t = r->t + i; const int bits = t->bits;
+        if (!bits || bits > 8 || !strcmp(t->name, "tok_embd")) continue;
+        r_tiles(r, bits == 2 ? RK_repack2 : bits == 3 ? RK_repack3 : bits == 4 ? RK_repack4 : RK_repack8, t->d, 512 * bits + 128, 0, 0, r_tile_count(t)); }
     if (!r->err[0]) { r_tiles(r, RK_head4, r->head.w, 4224, r->head4.w, 2176, ht); r_tiles(r, RK_headc, r->head.w, 4224, r->headc, RHCT, hf); }
     if (!r->err[0]) RC(cuStreamSynchronize(r->s));
     if (!r->err[0]) RC(cuMemcpyHtoD_v2(r->rope, rope, (RMAXPOS + 64) * 32 * 8));
@@ -250,11 +253,11 @@ static inline void r_gemm(LinferResident *r, int M, int seg, int n, const RJob *
 static inline void r_hyper_step(LinferResident *r, const RHyper *h, int M, Dev hy, Dev inj, Dev plain, Dev rot) {
     if (M <= RSTEP) {
         GO(hdown, h->has ? 40 : 32, M, 256, A(hy), A(h->norm), (void *)&h->down, (void *)(h->has ? &h->inj : &h->down), A(r->nr), A(r->part));
-        GO(hup, 32, M, 256, A(r->part), A(r->nr), (void *)&h->up, I(h->has), A(inj), A(plain), A(rot ? rot : r->qr)); return;
+        r_launch(r, r->k[h->up.bits == 4 ? RK_hup4 : RK_hup8], 32, M, 256, (void *[]){ A(r->part), A(r->nr), (void *)&h->up, I(h->has), A(inj), A(plain), A(rot ? rot : r->qr) }); return;
     }
     GO(hnorm, M * RHC, 1, 256, A(hy), A(h->norm), I(M * RHC), I(RHC), A(r->nr), A(r->qn4), I(0), A(0));
     if (h->has) GEMM(M, 8, JOB(h->down, r->qn4, 128, r->dn, 256), JOB(h->inj, r->qn4, 128, inj, RHC)); else GEMM(M, 8, JOB(h->down, r->qn4, 128, r->dn, 256));
-    GO(silu, M, 1, 32, A(r->dn), A(r->qs));
+    GO(silu, M, 1, 32, A(r->dn), A(r->qs), I(h->up.bits == 4));
     GEMM(M, 1, JOB(h->up, r->qs, 4, r->up, RHW));
     GO(hmix, M, 1, 256, A(r->nr), A(r->up), A(0), A(plain), A(rot));
 }
@@ -268,13 +271,13 @@ static inline void r_attend(LinferResident *r, const RLayer *y, int M, int off) 
     GEMM(M, 8, JOB(y->o, r->qo, 64, r->br, RH));
 }
 static inline void r_moe(LinferResident *r, const RLayer *y, int M, Dev hy, Dev inj) {
-    const float off = -4.f; const uint64_t gup = 2 * REI / 64 * 32 * 1664, exp = RH / 64 * 8 * 1664;
+    const int two = y->gu.bits == 2; const uint64_t tile = 512 * y->gu.bits + 128, gup = 2 * REI / 64 * 32 * tile, exp = RH / 64 * 8 * tile;
     GEMM(M, 4, JOB(y->shg, r->qr, 32, r->shg, REI), JOB(y->shu, r->qr, 32, r->shu, REI), JOB(y->gate, r->qp, 32, r->rl, RNE), JOB(y->shw, r->qp, 32, r->shw, 1));
     GO(route, M, 1, 256, A(r->rl), A(r->sel), A(r->wt));
     GO(swiglu, M, 1, 64, A(r->shg), A(r->shu), I(REI), A(r->qsh));
-    GO(gu, 2 * REI / 64, M * RTK, 256, A(y->gu.w), SZ(gup), I(2 * REI), I(32), FL(off), A(r->sel), A(r->qr), I(0), A(r->exg));
+    r_launch(r, r->k[two ? RK_gu2 : RK_gu3], 2 * REI / 64, M * RTK, 256, (void *[]){ A(y->gu.w), SZ(gup), I(2 * REI), I(32), FL(y->gu.off), A(r->sel), A(r->qr), I(0), A(r->exg) });
     GO(swiglu, M * RTK, 1, 64, A(r->exg), A(r->exg + REI * 4), I(2 * REI), A(r->qe));
-    GO(ex, RH / 64, M * RTK, 128, A(y->ex.w), SZ(exp), I(RH), I(8), FL(off), A(r->sel), A(r->qe), I(1), A(r->exo));
+    r_launch(r, r->k[two ? RK_ex2 : RK_ex3], RH / 64, M * RTK, 128, (void *[]){ A(y->ex.w), SZ(exp), I(RH), I(8), FL(y->ex.off), A(r->sel), A(r->qe), I(1), A(r->exo) });
     GEMM(M, 2, JOB(y->shd, r->qsh, 8, r->sho, RH));
     GO(moe_out, M * RH / 256, 1, 256, A(hy), A(inj), A(r->sho), A(r->shw), A(r->exo), A(r->wt), I(M));
 }

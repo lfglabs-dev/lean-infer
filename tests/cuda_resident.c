@@ -49,7 +49,7 @@ static void put(uint8_t *p, uint64_t v, int n) { memcpy(p, &v, n); }
 static int table(int edit) { /* one bank, one 64x64 4-bit tensor (2176 bytes) at file offset 4096 */
     static uint8_t f[4096 + 2176]; memset(f, 0, sizeof f);
     uint8_t *b = f + 64, *t = f + 96; put(f + 16, 1, 4); put(f + 20, 1, 4); put(b, 7, 4); put(b + 16, 4096, 8);
-    memcpy(t, "x", 2); put(t + 68, 2, 2); put(t + 76, 64, 4); put(t + 80, 64, 4); put(t + 84, 7, 4); put(t + 88, 0, 8); put(t + 96, 2176, 8);
+    memcpy(t, "x", 2); put(t + 68, 2, 2); put(t + 72, 64, 4); put(t + 76, 64, 4); put(t + 80, 64, 4); put(t + 84, 7, 4); put(t + 88, 0, 8); put(t + 96, 2176, 8);
     switch (edit) {
         case 1: put(f + 16, 5000, 4); break;       /* too many banks */
         case 2: put(f + 20, 4097, 4); break;       /* too many tensors */
@@ -62,17 +62,23 @@ static int table(int edit) { /* one bank, one 64x64 4-bit tensor (2176 bytes) at
         case 10: put(t + 76, INT32_MAX, 4); break; /* tile count near overflow */
         case 9: put(b + 16, 4088, 8); break;       /* unaligned tiles */
         case 11: put(t + 68, 6, 2); put(b + 16, 4092, 8); break; /* unaligned float32 */
+        case 12: put(t + 72, 0, 4); break;         /* loads, but no matrix: rotation missing */
+        case 13: put(t + 68, 0, 2); break;         /* 2-bit tile, as experts may be stored */
+        case 14: put(t + 68, 7, 2); break;         /* loads, but no matrix: unknown format */
         default: break;
     }
     char path[] = "build-resident-XXXXXX"; int fd = mkstemp(path); CHECK(fd >= 0 && write(fd, f, sizeof f) == (ssize_t)sizeof f); close(fd);
     fresh(); r_table(r, path); unlink(path); int bad = r->err[0] != 0;
-    if (!bad) CHECK(r->nt == 1 && r_find(r, "x", "") && !r_find(r, "y", "") && r_mat(r, "x", "", 4, 64, 64).w == r->G + 4096);
-    if (!bad) { r_mat(r, "x", "", 8, 64, 64); CHECK(r->err[0]); }
+    if (!bad) {
+        const int bits = r_bits(r, "x", "", 2, 4); CHECK(r->nt == 1 && r_find(r, "x", "") && !r_find(r, "y", "") && bits == (edit == 13 ? 2 : 4) && r_bits(r, "y", "", 2, 4) == 4);
+        RMat m = r_mat(r, "x", "", bits, 64, 64); bad = r->err[0] != 0;
+        if (!bad) { CHECK(m.w == r->G + 4096 && m.bits == bits && m.off == (bits == 2 ? -1.5f : -8.f)); r_mat(r, "x", "", 8, 64, 64); CHECK(r->err[0]); }
+    }
     free((void *)(uintptr_t)r->G); return bad;
 }
 
 int main(void) {
-    CHECK(!table(0)); for (int i = 1; i <= 11; ++i) CHECK(table(i));
+    CHECK(!table(0) && !table(13)); for (int i = 1; i <= 14; ++i) CHECK(i == 13 || table(i));
 
     int32_t p[150], next[RSTEP], d; float q; for (int i = 0; i < 150; ++i) p[i] = 10 + i;
     fresh(); reply[0] = 500;
