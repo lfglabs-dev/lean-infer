@@ -51,6 +51,11 @@ static void align(int k, int row, int m, int low) { /* a row along token m: its 
     for (int g = 0; g < G; ++g) { scale[k][g][row] = (uint16_t)(half() & 0x7fff); for (int c = 0; c < 64; ++c) { const int up = code[m][g][c] >= 0; tile[k][g][row][c] = (uint8_t)((up ? 12 : 3) << 4 | (7 + up + (low ? up ? 7 : -7 : 0))); } }
 }
 
+static void background(void) { /* every tile row becomes a copy of crafted row 0 */
+    uint8_t *all = malloc((size_t)NT * G * TILE); CHECK(all); encode(0, all); for (int t = 1; t < NT; ++t) memcpy(all + (size_t)t * G * TILE, all, G * TILE);
+    DO(cuMemcpyHtoD_v2(r->head.w, all, (size_t)NT * G * TILE)); free(all); derive(0, NT);
+}
+
 int main(void) {
     r = calloc(1, sizeof *r); CHECK(r); int dev; CHECK(r->lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL));
 #define X(name, args) CHECK(*(void **)&r->name = dlsym(r->lib, #name));
@@ -61,8 +66,7 @@ int main(void) {
     r->lg = r_new(r, 4ull * RSTEP * RVOCAB); r->ub = r_new(r, 4ull * RSTEP * RVOCAB); r->ba = r_new(r, 4 * RSTEP * NT); r->bv = r_new(r, 4 * RSTEP * NT); r->bi = r_new(r, 4 * RSTEP * NT); r->list = r_new(r, 4 * RVOCAB);
     r->amax = r_new(r, 4 * RSTEP); r->thr = r_new(r, 4 * RSTEP); r->cnt = r_new(r, 4); CHECK(!r->err[0]);
     random_case(1); for (int g = 0; g < G; ++g) for (int i = 0; i < 64; ++i) scale[0][g][i] = (uint16_t)(scale[0][g][i] - (5 << 10)); /* the background has small scales */
-    uint8_t *all = malloc((size_t)NT * G * TILE); CHECK(all); encode(0, all); for (int t = 1; t < NT; ++t) memcpy(all + (size_t)t * G * TILE, all, G * TILE);
-    DO(cuMemcpyHtoD_v2(r->head.w, all, (size_t)NT * G * TILE)); free(all); derive(0, NT);
+    background();
     static const int width[] = { 1, 2, 3, 4, 8 }; const uint16_t nan = 0x7e00, inf = 0x7c00;
     for (int i = 0; i < 40; ++i) { random_case(i % 4 == 3 ? 1e-4f : 1); compare("random", width[i % 5]); if (!i) layout(); }
     for (int i = 0; i < 20; ++i) { /* a NaN row in lane 0 of a tile whose other lanes hold the winner */
@@ -78,6 +82,10 @@ int main(void) {
     for (int i = 0; i < 10; ++i) { random_case(1); const int M = 1 + i % 8; xs[i % M][i] = i & 1 ? NAN : INFINITY; compare("NaN or infinite activation", M); }
     for (int i = 0; i < 10; ++i) { random_case(1); for (int m = 0; m < 3; ++m) { align(4, 40 - m, m, i & 1); for (int g = 0; g < G; ++g) for (int k = 0; k < ROWS; k += 1 + i % 3) { memcpy(tile[k][g][50 + m], tile[4][g][40 - m], 64); scale[k][g][50 + m] = scale[4][g][40 - m]; } } compare("ties", 3); }
     for (int i = 0; i < 2; ++i) { random_case(1); for (int m = 0; m < 2; ++m) memset(code[m], 0, sizeof code[m]); compare("all scores zero", 2); }
+    for (int i = 0; i < 20; ++i) { /* scores of -inf, in one row or in every crafted one, and finite scores beyond 1e30 of both signs */
+        random_case(i & 1 ? 1e33f : 1); const int M = width[i / 4 % 5]; for (int k = 0; k < ROWS; ++k) for (int j = 0; j < 64; j += i & 2 ? 1 : 17) scale[k][7][j] = i & 1 ? half() : 0xfc00;
+        compare("infinite or huge scores", M); }
+    memset(scale, 0, sizeof scale); background(); /* from here on only the crafted rows score */
     for (int i = 0; i < 60; ++i) { /* large terms that cancel: half of the groups against the token, tight low nibbles, near copies of the winner */
         random_case(powf(10, (float)(i % 10))); const int M = width[i % 5];
         for (int m = 0; m < M; ++m) for (int k = 0; k < ROWS; ++k) { align(k, 8 + m, m, i & 1);
@@ -86,6 +94,6 @@ int main(void) {
                 tile[k][g][8 + m][rnd() % 64] ^= (uint8_t)(1 + rnd() % 3); } }
         for (int k = 0; k < ROWS; ++k) for (int g = 0; g < G; ++g) for (int j = 0; j < 64; ++j) if (j < 8 || j >= 8 + M) scale[k][g][j] = 0;
         compare("cancelling terms", M); }
-    CHECK(!linfer_resident_close(r)); r = NULL; if (wrong) { printf("cuda output head: %d of 182 cases differ\n", wrong); return 1; }
-    printf("cuda output head: ok, 182 cases, %ld rows scored exactly\n", scored); return 0;
+    CHECK(!linfer_resident_close(r)); r = NULL; if (wrong) { printf("cuda output head: %d of 202 cases differ\n", wrong); return 1; }
+    printf("cuda output head: ok, 202 cases, %ld rows scored exactly\n", scored); return 0;
 }

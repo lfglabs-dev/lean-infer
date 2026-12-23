@@ -330,7 +330,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `cuda/resident.cu`, 759 lines, fnv1a64=0x0a49ed97295d33ca
 `cuda/resident.h`, 441 lines, fnv1a64=0x528704739b69621c
 `tests/cuda_resident.c`, 128 lines, fnv1a64=0x011460809f0e8f73
-`tests/cuda_head.c`, 91 lines, fnv1a64=0xa0b28138d150dbdb
+`tests/cuda_head.c`, 99 lines, fnv1a64=0x02daa88a4edf33a6
 
 Excluded unless `LINFER_ENABLE_CUDA` is defined, and idle unless
 `LINFER_CUDA_RESIDENT=1`. Trust the kernels, Clang NVPTX, the driver JIT and the

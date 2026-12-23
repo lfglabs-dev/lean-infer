@@ -62,6 +62,6 @@ other kernels with a different order of sums, so the chunk size can change a las
 driver: malformed containers, positions, rejected drafts, staging reuse, refused requests
 and sticky driver errors.
 It executes no kernel. `tests/cuda_head.sh` needs a GPU: it compares the two-stage output head
-with the argmax of the full product on 182 random and crafted cases (NaN and infinite scales
-and activations, ties, large terms that cancel). CI does not run it. Other kernel evidence is
+with the argmax of the full product on 202 random and crafted cases (NaN and infinite scales
+and activations, huge scores, ties, large terms that cancel). CI does not run it. Other kernel evidence is
 recorded with each change.
