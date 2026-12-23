@@ -181,15 +181,8 @@ static inline int linfer_resident_reset(LinferResident *r) {
     RC(cuMemsetD8_v2(r->plecv, 0, 9 * RHW * 4)); return r_leave(r);
 }
 
-// `rope`: RMAXPOS + 64 rows of 32 (cos, sin) pairs, computed by the caller. On error *out still holds the message.
-static inline int linfer_resident_open(LinferResident **out, const char *model, const char *engram, const float *rope) {
-    LinferResident *r = *out = calloc(1, sizeof *r); int dev; if (!r) return ENOMEM;
-    if (!(r->lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL))) return RF(r, "libcuda.so.1 not found");
-#define X(name, args) if (!(*(void **)&r->name = dlsym(r->lib, #name))) return RF(r, "driver lacks %s", #name);
-    RDRIVER(X)
-#undef X
-    RC(cuInit(0)); if (!r->err[0]) RC(cuDeviceGet(&dev, 0)); if (!r->err[0]) RC(cuCtxCreate_v2(&r->ctx, 0, dev)); if (r->err[0]) return EIO;
-    RC(cuModuleLoadData(&r->mod, linfer_resident_ptx)); if (r->err[0]) return r_leave(r);
+static inline void r_kernels(LinferResident *r) {
+    RC(cuModuleLoadData(&r->mod, linfer_resident_ptx));
 #define X(id, name) if (!r->err[0]) RC(cuModuleGetFunction(&r->k[RK_##id], r->mod, name));
     RKERNELS(X)
 #undef X
@@ -198,6 +191,16 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
         snprintf(n, sizeof n, "_Z7k_hscanILi%dEEvPKhiPK2QAiPfS5_Pii", 1 << i); if (!r->err[0]) RC(cuModuleGetFunction(&r->scan[i], r->mod, n));
         snprintf(n, sizeof n, "_Z8k_hexactILi%dEEv3MatPK2QAiPKiS5_iPfPi", 1 << i); if (!r->err[0]) RC(cuModuleGetFunction(&r->exact[i], r->mod, n));
     }
+}
+// `rope`: RMAXPOS + 64 rows of 32 (cos, sin) pairs, computed by the caller. On error *out still holds the message.
+static inline int linfer_resident_open(LinferResident **out, const char *model, const char *engram, const float *rope) {
+    LinferResident *r = *out = calloc(1, sizeof *r); int dev; if (!r) return ENOMEM;
+    if (!(r->lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL))) return RF(r, "libcuda.so.1 not found");
+#define X(name, args) if (!(*(void **)&r->name = dlsym(r->lib, #name))) return RF(r, "driver lacks %s", #name);
+    RDRIVER(X)
+#undef X
+    RC(cuInit(0)); if (!r->err[0]) RC(cuDeviceGet(&dev, 0)); if (!r->err[0]) RC(cuCtxCreate_v2(&r->ctx, 0, dev)); if (r->err[0]) return EIO;
+    r_kernels(r);
     if (!r->err[0]) RC(cuStreamCreate(&r->s, 0));
     if (!r->err[0]) RC(cuMemHostAlloc((void **)&r->slot, 64 << 20, 0)); // staging for the load, then the step slots
     if (r->err[0]) return r_leave(r);

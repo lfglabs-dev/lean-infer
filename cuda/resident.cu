@@ -109,7 +109,7 @@ template <int bits, int T> DEV void group_acc(const Grp &w, const QA *q, const i
 template <int bits, int T> DEV void group_dot(const uint8_t *b, int r, const QA *q, const int *mi, int *acc) { Grp w; group_load<bits>(w, b, r); group_acc<bits, T>(w, q, mi, acc); }
 
 template <int bits, int T> DEV void row_sum(const uint8_t *w, int groups, float off, int row, int seg, int nseg,
-                                     const QA *q, const int *mi, float *s) {
+                                     const QA *q, const int *mi, float *s, float *mag = nullptr) { // mag: sum of the absolute terms
     const int tst = 512 * bits + 128, rt = row >> 6, r = row & 63;
     // The next group is requested before the current one is used, so a row waits for memory about once.
     Grp cur[LA + 1]; uint16_t cs[LA + 1]; const uint8_t *b0 = w + (size_t)rt * groups * tst;
@@ -122,7 +122,7 @@ template <int bits, int T> DEV void row_sum(const uint8_t *w, int groups, float 
         group_acc<bits, T>(cur[0], q + g, mi, acc);
         float sc = f16(cs[0]);
         UNROLL for (int i = 0; i < LA; ++i) { cur[i] = cur[i + 1]; cs[i] = cs[i + 1]; }
-        UNROLL for (int m = 0; m < T; ++m) { const QA *x = q + g + mi[m]; s[m] = fmaf(sc * x->xs, fmaf(off, (float)x->sum, (float)acc[m]), s[m]); }
+        UNROLL for (int m = 0; m < T; ++m) { const QA *x = q + g + mi[m]; const float k = sc * x->xs, v = fmaf(off, (float)x->sum, (float)acc[m]); s[m] = fmaf(k, v, s[m]); if (mag) mag[m] += fabsf(k * v); }
     }
 }
 
@@ -630,20 +630,26 @@ __global__ void k_head4(const uint8_t *w8, uint8_t *w4) {
 enum { HCT = 2240 };
 __global__ void k_headc(const uint8_t *w8, uint8_t *wc) {
     int r = threadIdx.x; const uint8_t *s = w8 + (size_t)blockIdx.x * 4224; uint8_t *d = wc + (size_t)blockIdx.x * HCT;
-    unsigned a[16], o[8]; float e = 0.f;
+    unsigned a[16], o[8]; int e = 0, u = 0;
     for (int i = 0; i < 16; ++i) a[i] = *(const unsigned *)(chunk(s, r, i >> 2, 64, 16) + 4 * (i & 3));
     auto nib = [&](int x) { int h = x >> 5, k = x & 7, b = (x & 31) >> 3; return (a[k + 8 * h] >> (8 * b + 4)) & 15u; };
     for (int i = 0; i < 8; ++i) { o[i] = 0; for (int b = 0; b < 4; ++b) o[i] |= (nib(8 * i + 2 * b) | nib(8 * i + 2 * b + 1) << 4) << (8 * b); }
-    for (int i = 0; i < 16; ++i) for (int b = 0; b < 4; ++b) { float l = (float)((a[i] >> (8 * b)) & 15u) - 7.5f; e += l * l; }
+    for (int i = 0; i < 16; ++i) for (int b = 0; b < 4; ++b) { const int l = 2 * (int)((a[i] >> (8 * b)) & 15u) - 15; e += l * l; }
     for (int i = 0; i < 8; ++i) *(unsigned *)((uint8_t *)chunk(d, r, i >> 2, 32, 16) + 4 * (i & 3)) = o[i];
     ((uint16_t *)(d + 2048))[r] = ((const uint16_t *)(s + 4096))[r];
-    d[2176 + r] = (uint8_t)min(255, (int)ceilf(sqrtf(e) * 1.0001f * (255.f / 60.f)));
+    while (u * u * 14400 < e * 65025) ++u; // smallest u with (60u / 255)^2 >= e / 4; e <= 64 * 225 needs 255
+    d[2176 + r] = (uint8_t)u;
 }
 // Pass 1: coarse logit a and error bound e per row; writes a + e, and per block the best a with its row.
+// A row whose coarse score is not finite cannot be excluded, and NaN never wins, as in k_argmax.
+// Rounding: at most 34 roundings touch any of the 32 terms of a score, so its error is below 34u sum|term|, u = 2^-24. The bound needs that
+// for the coarse and for the exact sum, the threshold for the exact one. SLACK is 167u. The part that grows with the bound is inside 1.0001.
+#define SLACK 1e-5f
+DEV bool usable(float x) { return fabsf(x) <= 1e30f; } // false for NaN
 template <int NT> __global__ void k_hscan(const uint8_t *w, int groups, const QA *q, int M, float *ub, float *ba, int *br, int nb) {
     __shared__ float sa[4][64][NT], se[4][64][NT]; __shared__ int ix[64][NT];
-    int b = blockIdx.x, r = threadIdx.x & 63, seg = threadIdx.x >> 6, mi[NT]; float s[NT], e[NT];
-    UNROLL for (int m = 0; m < NT; ++m) { s[m] = e[m] = 0.f; mi[m] = min(m, M - 1) * 32; }
+    int b = blockIdx.x, r = threadIdx.x & 63, seg = threadIdx.x >> 6, mi[NT]; float s[NT], e[NT], mag[NT];
+    UNROLL for (int m = 0; m < NT; ++m) { s[m] = e[m] = mag[m] = 0.f; mi[m] = min(m, M - 1) * 32; }
     Grp c, nx; uint16_t cs = 0, ns = 0; uint8_t cr = 0, nr = 0;
     auto get = [&](int g) { const uint8_t *t = w + ((size_t)b * groups + g) * HCT; group_load<4>(nx, t, r); ns = ((const uint16_t *)(t + 2048))[r]; nr = t[2176 + r]; };
     get(seg);
@@ -652,21 +658,21 @@ template <int NT> __global__ void k_hscan(const uint8_t *w, int groups, const QA
         int hi[NT]; UNROLL for (int m = 0; m < NT; ++m) hi[m] = 0;
         group_acc<4, NT>(c, q + g, mi, hi);
         float sc = f16(cs), rn = fabsf(sc) * (float)cr * (60.f / 255.f);
-        UNROLL for (int m = 0; m < NT; ++m) { const QA *x = q + g + mi[m]; s[m] += sc * x->xs * ((float)(16 * hi[m]) - 120.5f * (float)x->sum); e[m] += rn * x->nrm; }
+        UNROLL for (int m = 0; m < NT; ++m) { const QA *x = q + g + mi[m]; const float v = sc * x->xs * ((float)(16 * hi[m]) - 120.5f * (float)x->sum); s[m] += v; mag[m] += fabsf(v); e[m] += rn * x->nrm; }
     }
-    UNROLL for (int m = 0; m < NT; ++m) { sa[seg][r][m] = s[m]; se[seg][r][m] = e[m]; }
+    UNROLL for (int m = 0; m < NT; ++m) { sa[seg][r][m] = s[m]; se[seg][r][m] = e[m] * 1.0001f + mag[m] * SLACK; }
     __syncthreads();
     // All threads stay to the end: a barrier counts every thread of the block.
-    if (!seg) UNROLL for (int m = 0; m < NT; ++m) { // the slack covers float rounding in this sum and in the exact one
-        float a = sa[0][r][m] + sa[1][r][m] + sa[2][r][m] + sa[3][r][m], c = (se[0][r][m] + se[1][r][m] + se[2][r][m] + se[3][r][m]) * 1.0001f + 2e-3f;
-        if (m < M) ub[(size_t)m * nb * 64 + b * 64 + r] = a + c;
-        sa[0][r][m] = a; ix[r][m] = r;
+    if (!seg) UNROLL for (int m = 0; m < NT; ++m) {
+        float a = sa[0][r][m] + sa[1][r][m] + sa[2][r][m] + sa[3][r][m], u = a + (se[0][r][m] + se[1][r][m] + se[2][r][m] + se[3][r][m]);
+        if (m < M) ub[(size_t)m * nb * 64 + b * 64 + r] = usable(a) && usable(u) ? u : 1e38f;
+        sa[0][r][m] = usable(a) ? a : -1e30f; ix[r][m] = r;
     }
     // reduce over the 64 rows
     for (int l = 32; l; l >>= 1) { __syncthreads(); if (!seg && r < l) UNROLL for (int m = 0; m < NT; ++m) if (sa[0][r + l][m] > sa[0][r][m]) { sa[0][r][m] = sa[0][r + l][m]; ix[r][m] = ix[r + l][m]; } }
     if (!threadIdx.x) for (int m = 0; m < NT && m < M; ++m) { ba[m * nb + b] = sa[0][0][m]; br[m * nb + b] = b * 64 + ix[0][m]; }
 }
-// Threshold of a token: the exact logit of its best coarse row, less a slack for the different summation order.
+// Threshold of a token: the exact logit of its best coarse row, less its rounding slack. Any row gives a valid threshold; without a finite one no row is excluded.
 __global__ void k_hthr(const float *ba, const int *br, int nb, Mat h, const QA *q, float *thr, int *cnt) { // block = token, 256 threads
     __shared__ float v[256]; __shared__ int ix[256]; int t = threadIdx.x, m = blockIdx.x, k = 0; float b = -1e30f;
     for (int i = t; i < nb; i += 256) if (ba[m * nb + i] > b) { b = ba[m * nb + i]; k = br[m * nb + i]; }
@@ -674,11 +680,11 @@ __global__ void k_hthr(const float *ba, const int *br, int nb, Mat h, const QA *
     for (int l = 128; l; l >>= 1) { __syncthreads(); if (t < l && v[t + l] > v[t]) { v[t] = v[t + l]; ix[t] = ix[t + l]; } }
     __syncthreads();
     int row = ix[0]; __syncthreads();
-    float s[1] = { 0.f }; const int mi = 0;
-    if (t < h.groups) row_sum<8, 1>(h.w, h.groups, h.off, row, t, h.groups, q + m * 32, &mi, s);
-    v[t] = s[0];
-    for (int l = 128; l; l >>= 1) { __syncthreads(); if (t < l) v[t] += v[t + l]; }
-    if (!t) { thr[m] = v[0] - 2e-3f; if (!m) *cnt = 0; }
+    float s[1] = { 0.f }, mag[1] = { 0.f }; const int mi = 0; __shared__ float g[256];
+    if (t < h.groups) row_sum<8, 1>(h.w, h.groups, h.off, row, t, h.groups, q + m * 32, &mi, s, mag);
+    v[t] = s[0]; g[t] = mag[0];
+    for (int l = 128; l; l >>= 1) { __syncthreads(); if (t < l) { v[t] += v[t + l]; g[t] += g[t + l]; } }
+    if (!t) { const float y = v[0] - g[0] * SLACK; thr[m] = usable(v[0]) && usable(y) ? y : -1e30f; if (!m) *cnt = 0; }
 }
 // Pass 2a: list the rows that some token cannot exclude (order does not matter).
 __global__ void k_hlist(const float *ub, const float *thr, int M, int rows, int *list, int *cnt) {
@@ -695,7 +701,7 @@ template <int NT> __global__ void k_hexact(Mat h, const QA *q, int M, const int 
     if (on) row_sum<8, NT>(h.w, h.groups, h.off, row, seg, 4, q, mi, s);
     UNROLL for (int m = 0; m < NT; ++m) sh[seg][r][m] = s[m];
     __syncthreads();
-    if (!seg) UNROLL for (int m = 0; m < NT; ++m) { float v = 0.f; UNROLL for (int k = 0; k < 4; ++k) v += sh[k][r][m]; sh[0][r][m] = on ? v : -1e30f; ix[r][m] = row; }
+    if (!seg) UNROLL for (int m = 0; m < NT; ++m) { float v = 0.f; UNROLL for (int k = 0; k < 4; ++k) v += sh[k][r][m]; sh[0][r][m] = on && v > -1e30f ? v : -1e30f; ix[r][m] = row; }
     for (int l = 32; l; l >>= 1) { __syncthreads(); if (!seg && r < l) UNROLL for (int m = 0; m < NT; ++m) { float x = sh[0][r + l][m], y = sh[0][r][m]; if (x > y || (x == y && ix[r + l][m] < ix[r][m])) { sh[0][r][m] = x; ix[r][m] = ix[r + l][m]; } } }
     if (!threadIdx.x) for (int m = 0; m < NT && m < M; ++m) { bv[m * nb + b] = sh[0][0][m]; bi[m * nb + b] = ix[0][m]; }
 }
