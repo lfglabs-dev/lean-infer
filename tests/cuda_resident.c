@@ -83,9 +83,9 @@ int main(void) {
     int32_t p[150], next[RSTEP], d; float q; for (int i = 0; i < 150; ++i) p[i] = 10 + i;
     fresh(); reply[0] = 500;
     CHECK(!linfer_resident_prefill(r, p, 150, 1, next) && next[0] == 500 && r->len == 150 && r->npend == 0);
-    /* chunks of 64, 64 and 22, each followed by the drafter's warm-up with the tokens shifted by one */
-    CHECK(nstep == 6 && steps[0].pos == 0 && steps[2].pos == 64 && steps[4].pos == 128 && steps[1].pos == 0 && steps[5].pos == 128);
-    CHECK(sent_n[1] == 64 && sent[1][0] == 11 && sent[1][63] == 74 && sent_n[5] == 21 && sent[5][20] == 159 && r->mtpos == 149);
+    /* chunks of 128 and 22, each followed by the drafter's warm-up with the tokens shifted by one */
+    CHECK(nstep == 4 && steps[0].pos == 0 && steps[2].pos == 128 && steps[1].pos == 0 && steps[3].pos == 128);
+    CHECK(sent_n[1] == 128 && sent[1][0] == 11 && sent[1][127] == 138 && sent_n[3] == 21 && sent[3][20] == 159 && r->mtpos == 149);
     /* first draft: the prompt's last state with the anchor, at the anchor's predecessor */
     reply[0] = 501; q = .75f; memcpy(reply + 1, &q, 4); q = 0;
     CHECK(!linfer_resident_draft(r, 500, &d, &q) && d == 501 && q == .75f && steps[nstep - 1].pos == 149 && sent[nsent - 1][0] == 500 && captures == 0);

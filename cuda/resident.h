@@ -16,8 +16,9 @@
 #include <unistd.h>
 #include <linfer_resident_ptx.h>
 
-enum { RH = 2048, RHC = 4, RHW = 8192, RNE = 256, RTK = 8, REI = 512, RLAYERS = 40, RVOCAB = 248320, RCHUNK = 64, RSTEP = 8,
-       RMAXPOS = 2048, RPEND = 16, RPU = 260, RPART = 8 * 8 * 260, RHCT = 2240, RDRAFT = 65536, RSLOTS = 32, RPAD = 248044, RQA = 144 };
+enum { RH = 2048, RHC = 4, RHW = 8192, RNE = 256, RTK = 8, REI = 512, RLAYERS = 40, RVOCAB = 248320, RCHUNK = 128, RSTEP = 8,
+       RMAXPOS = 2048, RPEND = 16, RPU = 260, RPART = 8 * 8 * 260, RHCT = 2240, RDRAFT = 65536, RSLOTS = 32, RPAD = 248044, RQA = 144,
+       RGN = 16, RGW = RGN + 2, RGI = RNE + RCHUNK * RTK / RGN }; // work items of a prompt chunk: kern GN, GW, GI
 typedef uint64_t Dev; // device address
 typedef struct { Dev w; int32_t rows, groups, bits; float off; } RMat;            // kern: Mat
 typedef struct { RMat m; Dev q; int32_t qstride; Dev y; int32_t ystride; Dev ring; } RJob; // kern: Job
@@ -36,6 +37,8 @@ _Static_assert(sizeof(RMat) == 24 && sizeof(RJob) == 64 && sizeof(RJobs) == 288 
     X(hthr, "_Z6k_hthrPKfPKii3MatPK2QAPfPi") X(hlist, "_Z7k_hlistPKfS0_iiPiS1_") X(hpick, "_Z7k_hpickPKfPKiiPi") \
     X(gu2, "_Z8k_expertILi2ELi4EEvPKhmiifPKiPK2QAiPf") X(ex2, "_Z8k_expertILi2ELi2EEvPKhmiifPKiPK2QAiPf") \
     X(gu3, "_Z8k_expertILi3ELi4EEvPKhmiifPKiPK2QAiPf") X(ex3, "_Z8k_expertILi3ELi2EEvPKhmiifPKiPK2QAiPf") \
+    X(items, "_Z7k_itemsPKiiPi") X(guw2, "_Z9k_expertwILi2ELi4EEvPKhmiifPKiPK2QAiPf") X(exw2, "_Z9k_expertwILi2ELi2EEvPKhmiifPKiPK2QAiPf") \
+    X(guw3, "_Z9k_expertwILi3ELi4EEvPKhmiifPKiPK2QAiPf") X(exw3, "_Z9k_expertwILi3ELi2EEvPKhmiifPKiPK2QAiPf") \
     X(repack2, "_Z8k_repackILi2EEvPh") X(repack3, "_Z8k_repackILi3EEvPh") X(repack4, "_Z8k_repackILi4EEvPh") X(repack8, "_Z8k_repackILi8EEvPh")
 enum {
 #define X(id, name) RK_##id,
@@ -60,7 +63,7 @@ typedef struct { RHyper a, m; int sa; RMat qkv, z, da, db, out, q, k, v, o, gate
 typedef struct { int32_t tok[RCHUNK]; int64_t rows[RCHUNK * 16]; RStep st; } RSlot; // pinned staging
 
 typedef struct LinferResident {
-    void *lib, *ctx, *mod, *s, *k[RK_COUNT], *gemm[4][4], *scan[4], *exact[4];
+    void *lib, *ctx, *mod, *s, *k[RK_COUNT], *gemm[4][6], *scan[4], *exact[4];
 #define X(name, args) int (*name) args;
     RDRIVER(X)
 #undef X
@@ -69,7 +72,7 @@ typedef struct LinferResident {
     RTensor *t; int nt; RLayer l[RLAYERS], mt; RHyper fin, mix; RMat head, head4, pk, pv, fce, fch;
     Dev G, E, emb, headc, pnk, pnq, pnc, pcw, nemb, nhid, st, rope, part;
     Dev hy, nr, dn, up, inj, bufA, bufZ, b32a, b32b, br, att, exg, exo, shg, shu, sho, shw, rl, lg, wt, gv, kp, vp, qnm, knm, plecv, mhy, emb1, embp;
-    Dev qn4, qs, qp, qr, qe, qsh, qo, qh, sel, tok, amax, rows, ub, ba, bv, bi, thr, cnt, list;
+    Dev qn4, qs, qp, qr, qe, qsh, qo, qh, sel, tok, amax, rows, ub, ba, bv, bi, thr, cnt, list, items;
     RSlot *slot; int32_t *out; unsigned nslot;
     uint64_t mult[3], vs[16], vo[16], launches;
     int32_t hist[RMAXPOS]; int len;       // tokens whose state is committed
@@ -190,8 +193,8 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
 #define X(id, name) if (!r->err[0]) RC(cuModuleGetFunction(&r->k[RK_##id], r->mod, name));
     RKERNELS(X)
 #undef X
-    for (int i = 0; i < 4 && !r->err[0]; ++i) { // kernels compiled for 1, 2, 4 or 8 tokens
-        char n[64]; for (int j = 0; j < 4 && !r->err[0]; ++j) { snprintf(n, sizeof n, "_Z6k_gemmILi%dELi%dEEv4Jobs", 1 << i, 1 << j); RC(cuModuleGetFunction(&r->gemm[i][j], r->mod, n)); }
+    for (int i = 0; i < 4 && !r->err[0]; ++i) { // kernels compiled for 1, 2, 4 or 8 tokens, products also for 16 and 32, except that 512 threads leave too few registers
+        char n[64]; for (int j = 0; j < (i < 3 ? 6 : 4) && !r->err[0]; ++j) { snprintf(n, sizeof n, "_Z6k_gemmILi%dELi%dEEv4Jobs", 1 << i, 1 << j); RC(cuModuleGetFunction(&r->gemm[i][j], r->mod, n)); }
         snprintf(n, sizeof n, "_Z7k_hscanILi%dEEvPKhiPK2QAiPfS5_Pii", 1 << i); if (!r->err[0]) RC(cuModuleGetFunction(&r->scan[i], r->mod, n));
         snprintf(n, sizeof n, "_Z8k_hexactILi%dEEv3MatPK2QAiPKiS5_iPfPi", 1 << i); if (!r->err[0]) RC(cuModuleGetFunction(&r->exact[i], r->mod, n));
     }
@@ -224,7 +227,7 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
     const size_t m = RCHUNK;
 #define N(x, n) r->x = r_new(r, m * (n) * 4)
     N(hy, RHW); N(nr, RHW); N(up, RHW); N(bufA, RHW); N(gv, RHW); N(kp, RHW); N(qnm, RHW); N(knm, RHW); N(mhy, RHW); N(emb1, RH); N(embp, RH); N(dn, 256); N(inj, 4); N(bufZ, 4096); N(att, 4096); N(b32a, 512); N(b32b, 512); N(br, RH); N(vp, RH);
-    N(exg, RTK * 1024); N(exo, RTK * RH); N(shg, REI); N(shu, REI); N(sho, RH); N(shw, 1); N(rl, RNE); N(wt, RTK); N(lg, RVOCAB / 8); N(sel, RTK); N(tok, 1); N(amax, 1); N(rows, 32); N(ub, RVOCAB / 8); N(ba, RVOCAB / 512); N(bv, RVOCAB / 512); N(bi, RVOCAB / 512); N(thr, 1); N(cnt, 1); N(list, RVOCAB / 64);
+    N(exg, RTK * 1024); N(exo, RTK * RH); N(shg, REI); N(shu, REI); N(sho, RH); N(shw, 1); N(rl, RNE); N(wt, RTK); N(lg, RVOCAB / 8); N(sel, RTK); N(tok, 1); N(amax, 1); N(rows, 32); N(ub, RVOCAB / 8); N(ba, RVOCAB / 512); N(bv, RVOCAB / 512); N(bi, RVOCAB / 512); N(thr, 1); N(cnt, 1); N(list, RVOCAB / 64); r->items = r_new(r, RGI * RGW * 4);
 #undef N
 #define N(x, n) r->x = r_new(r, m * (n) * RQA)
     N(qn4, 128); N(qs, 4); N(qp, 32); N(qr, 32); N(qh, 128); N(qe, RTK * 8); N(qsh, 8); N(qo, 64);
@@ -241,14 +244,15 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
 }
 
 // --- one step ---------------------------------------------------------------------------------------
-static inline int r_width(int M) { return M <= 1 ? 0 : M <= 2 ? 1 : M <= 4 ? 2 : 3; } // log2 of the compiled token count
+static inline int r_width(int M) { return M <= 1 ? 0 : M <= 2 ? 1 : M <= 4 ? 2 : M <= 8 ? 3 : M <= 16 ? 4 : 5; } // log2 of the compiled token count
 static inline void r_launch(LinferResident *r, void *f, int gx, int gy, int th, void **a) { ++r->launches; if (!r->err[0]) RC(cuLaunchKernel(f, gx, gy, 1, th, 1, 1, 0, r->s, a, NULL)); }
 #define JOB(m, q, qs, y, ys) (RJob){ m, q, qs, y, ys, 0 }
 #define GEMM(M, seg, ...) do { RJob j_[] = { __VA_ARGS__ }; r_gemm(r, M, seg, sizeof j_ / sizeof *j_, j_); } while (0)
 static inline void r_gemm(LinferResident *r, int M, int seg, int n, const RJob *j) { // matrices that share activations
     RJobs J; memset(&J, 0, sizeof J); J.n = n; J.M = M;
     for (int i = 0; i < n; ++i) { J.j[i] = j[i]; J.first[i + 1] = J.first[i] + (j[i].m.rows + 63) / 64; }
-    int w = r_width(M); r_launch(r, r->gemm[__builtin_ctz(seg)][w], J.first[n], (M + (1 << w) - 1) >> w, 64 * seg, (void *[]){ &J });
+    int w = r_width(M); if (seg == 8 && w > 3) w = 3;
+    r_launch(r, r->gemm[__builtin_ctz(seg)][w], J.first[n], (M + (1 << w) - 1) >> w, 64 * seg, (void *[]){ &J });
 }
 static inline void r_hyper_step(LinferResident *r, const RHyper *h, int M, Dev hy, Dev inj, Dev plain, Dev rot) {
     if (M <= RSTEP) {
@@ -275,9 +279,11 @@ static inline void r_moe(LinferResident *r, const RLayer *y, int M, Dev hy, Dev 
     GEMM(M, 4, JOB(y->shg, r->qr, 32, r->shg, REI), JOB(y->shu, r->qr, 32, r->shu, REI), JOB(y->gate, r->qp, 32, r->rl, RNE), JOB(y->shw, r->qp, 32, r->shw, 1));
     GO(route, M, 1, 256, A(r->rl), A(r->sel), A(r->wt));
     GO(swiglu, M, 1, 64, A(r->shg), A(r->shu), I(REI), A(r->qsh));
-    r_launch(r, r->k[two ? RK_gu2 : RK_gu3], 2 * REI / 64, M * RTK, 256, (void *[]){ A(y->gu.w), SZ(gup), I(2 * REI), I(32), FL(y->gu.off), A(r->sel), A(r->qr), I(0), A(r->exg) });
+    const int wide = M > RSTEP, n = wide ? RGI : M * RTK; const Dev hits = wide ? r->items : r->sel; // a prompt chunk reads each expert once per 16 hits
+    if (wide) GO(items, 1, 1, 512, A(r->sel), I(M), A(r->items));
+    r_launch(r, r->k[wide ? (two ? RK_guw2 : RK_guw3) : two ? RK_gu2 : RK_gu3], 2 * REI / 64, n, 256, (void *[]){ A(y->gu.w), SZ(gup), I(2 * REI), I(32), FL(y->gu.off), A(hits), A(r->qr), I(0), A(r->exg) });
     GO(swiglu, M * RTK, 1, 64, A(r->exg), A(r->exg + REI * 4), I(2 * REI), A(r->qe));
-    r_launch(r, r->k[two ? RK_ex2 : RK_ex3], RH / 64, M * RTK, 128, (void *[]){ A(y->ex.w), SZ(exp), I(RH), I(8), FL(y->ex.off), A(r->sel), A(r->qe), I(1), A(r->exo) });
+    r_launch(r, r->k[wide ? (two ? RK_exw2 : RK_exw3) : two ? RK_ex2 : RK_ex3], RH / 64, n, 128, (void *[]){ A(y->ex.w), SZ(exp), I(RH), I(8), FL(y->ex.off), A(hits), A(r->qe), I(1), A(r->exo) });
     GEMM(M, 2, JOB(y->shd, r->qsh, 8, r->sho, RH));
     GO(moe_out, M * RH / 256, 1, 256, A(hy), A(inj), A(r->sho), A(r->shw), A(r->exo), A(r->wt), I(M));
 }

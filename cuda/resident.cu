@@ -44,7 +44,7 @@ __device__ __forceinline__ float log1pf(float x) {
 // 64 rows x 64 columns per tile, 8*bits bytes per row, then 64 binary16 row scales.
 #define DEV __device__ __forceinline__
 #define UNROLL _Pragma("unroll") // Clang otherwise keeps small arrays that a loop indexes in local memory
-enum { H = 2048, HC = 4, HW = 8192, NE = 256, TK = 8, EI = 512, MAXM = 64, TB = 8 };
+enum { H = 2048, HC = 4, HW = 8192, NE = 256, TK = 8, EI = 512, MAXM = 128, TB = 8 };
 
 DEV int dp4_us(unsigned a, unsigned b, int c) { int r; asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c)); return r; }
 DEV int dp4_ss1(unsigned x) { int r; asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(x), "r"(0x01010101), "r"(0)); return r; }
@@ -73,25 +73,24 @@ template <int bits> DEV void group_load(Grp &w, const uint8_t *b, int r) {
     else if (bits == 8) for (int c = 0; c < 4; ++c) w.u[c] = *(const ulonglong2 *)chunk(b, r, c, 64, 16);
     else { w.u[0].x = *(const unsigned long long *)chunk(b, r, 0, 8 * bits, 8); w.u[0].y = *(const unsigned long long *)chunk(b, r, 1, 8 * bits, 8); w.u[1].x = bits == 3 ? *(const unsigned long long *)chunk(b, r, 2, 8 * bits, 8) : 0; }
 }
+// Products over 32 tokens request the activations of 8 tokens before they use them, so a warp waits for memory less often.
+#define BATCHES UNROLL for (int o = 0; o < T; o += B)
 // Accumulate one 64-weight group (row r of tile b) against T tokens.
 template <int bits, int T> DEV void group_acc(const Grp &w, const QA *q, const int *mi, int *acc) {
+    enum { B = T > 16 ? 8 : 1 };
     if (bits == 4) {
         const unsigned long long a[4] = { w.u[0].x, w.u[0].y, w.u[1].x, w.u[1].y };
         UNROLL for (int t = 0; t < 4; ++t) {
             unsigned v = (unsigned)a[t], z = (unsigned)(a[t] >> 32), lo = v & 0x0f0f0f0fu, hi = (v >> 4) & 0x0f0f0f0fu, lz = z & 0x0f0f0f0fu, hz = (z >> 4) & 0x0f0f0f0fu;
-            UNROLL for (int m = 0; m < T; ++m) {
-                const uint4 x = *(const uint4 *)(q[mi[m]].nb + 4 * t);
-                acc[m] = dp4_us(hz, x.w, dp4_us(lz, x.z, dp4_us(hi, x.y, dp4_us(lo, x.x, acc[m]))));
-            }
+            BATCHES { uint4 x[B]; UNROLL for (int m = 0; m < B; ++m) x[m] = *(const uint4 *)(q[mi[o + m]].nb + 4 * t);
+                UNROLL for (int m = 0; m < B; ++m) acc[o + m] = dp4_us(hz, x[m].w, dp4_us(lz, x[m].z, dp4_us(hi, x[m].y, dp4_us(lo, x[m].x, acc[o + m])))); }
         }
     } else if (bits == 8) { // repacked by k_repack8: word i lines up with pl[i]
         const ulonglong2 *u = w.u;
         UNROLL for (int i = 0; i < 8; i += 2) {
             unsigned long long a = u[i >> 1].x, e = u[i >> 1].y;
-            UNROLL for (int m = 0; m < T; ++m) {
-                const uint4 x = *(const uint4 *)(q[mi[m]].pl + 2 * i);
-                acc[m] = dp4_us((unsigned)(e >> 32), x.w, dp4_us((unsigned)e, x.z, dp4_us((unsigned)(a >> 32), x.y, dp4_us((unsigned)a, x.x, acc[m]))));
-            }
+            BATCHES { uint4 x[B]; UNROLL for (int m = 0; m < B; ++m) x[m] = *(const uint4 *)(q[mi[o + m]].pl + 2 * i);
+                UNROLL for (int m = 0; m < B; ++m) acc[o + m] = dp4_us((unsigned)(e >> 32), x[m].w, dp4_us((unsigned)e, x[m].z, dp4_us((unsigned)(a >> 32), x[m].y, dp4_us((unsigned)a, x[m].x, acc[o + m])))); }
         }
     } else {
         const unsigned long long a[3] = { w.u[0].x, w.u[0].y, w.u[1].x };
@@ -100,7 +99,8 @@ template <int bits, int T> DEV void group_acc(const Grp &w, const QA *q, const i
             UNROLL for (int k = 0; k < 8; k += 4) {
                 unsigned v[4];
                 UNROLL for (int i = 0; i < 4; ++i) { v[i] = ((p0 >> (k + i)) & 0x01010101u) | (((p1 >> (k + i)) & 0x01010101u) << 1); if (bits == 3) v[i] |= ((p2 >> (k + i)) & 0x01010101u) << 2; }
-                UNROLL for (int m = 0; m < T; ++m) { const uint4 x = *(const uint4 *)(q[mi[m]].pl + k + 8 * h); acc[m] = dp4_us(v[3], x.w, dp4_us(v[2], x.z, dp4_us(v[1], x.y, dp4_us(v[0], x.x, acc[m])))); }
+                BATCHES { uint4 x[B]; UNROLL for (int m = 0; m < B; ++m) x[m] = *(const uint4 *)(q[mi[o + m]].pl + k + 8 * h);
+                    UNROLL for (int m = 0; m < B; ++m) acc[o + m] = dp4_us(v[3], x[m].w, dp4_us(v[2], x[m].z, dp4_us(v[1], x[m].y, dp4_us(v[0], x[m].x, acc[o + m])))); }
             }
         }
     }
@@ -495,34 +495,41 @@ template <int bits, int SEG> __global__ void k_expert(const uint8_t *w, size_t p
     __syncthreads();
     if (!seg) { float t = 0.f; for (int k = 0; k < SEG; ++k) t += sh[k][r]; y[(size_t)h * rows + row] = t; }
 }
+// Wide steps: the M*TK hits of a chunk sorted into work items of one expert and up to GN hits. Item = { expert, hits, slot... }; unused items have 0 hits.
+enum { GN = 16, GW = GN + 2, GI = 256 + MAXM * TK / GN };
+__global__ void k_items(const int *sel, int M, int *items) { // one block of 512 threads, each owns every 512th hit
+    __shared__ int cnt[256], id[MAXM * TK]; const int t = threadIdx.x, n = M * TK;
+    if (t < 256) cnt[t] = 0;
+    for (int i = t; i < GI; i += 512) items[i * GW + 1] = 0;
+    __syncthreads();
+    for (int i = t; i < n; i += 512) { id[i] = sel[i]; atomicAdd(cnt + id[i], 1); }
+    __syncthreads();
+    for (int h = t; h < n; h += 512) {
+        const int e = id[h]; int k = 0, o = 0;
+        for (int i = 0; i < h; ++i) k += id[i] == e;
+        for (int i = 0; i < e; ++i) o += (cnt[i] + GN - 1) / GN;
+        int *it = items + (o + k / GN) * GW; it[2 + k % GN] = h;
+        if (k % GN == 0) { it[0] = e; it[1] = min(GN, cnt[e] - k); }
+    }
+}
+template <int bits, int SEG, int T> DEV void item_rows(const uint8_t *w, int rows, int groups, float off, const QA *q, const int *it, int per_hit, int row, int seg, float (*sh)[64][GN], float *y) {
+    int mi[T]; float s[T]; const int n = it[1], r = row & 63;
+    UNROLL for (int m = 0; m < T; ++m) { const int h = it[2 + (m < n ? m : 0)]; mi[m] = (per_hit ? h : h / TK) * groups; s[m] = 0.f; }
+    row_sum<bits, T>(w, groups, off, row, seg, SEG, q, mi, s);
+    UNROLL for (int m = 0; m < T; ++m) sh[seg][r][m] = s[m];
+    __syncthreads();
+    if (!seg) for (int m = 0; m < n; ++m) { float t = 0.f; UNROLL for (int k = 0; k < SEG; ++k) t += sh[k][r][m]; y[(size_t)it[2 + m] * rows + row] = t; }
+}
+template <int bits, int SEG> __global__ void k_expertw(const uint8_t *w, size_t pitch, int rows, int groups, float off, const int *items, const QA *q, int per_hit, float *y) {
+    __shared__ float sh[SEG][64][GN]; const int *it = items + blockIdx.y * GW; const int n = it[1]; if (!n) return;
+    const int t = threadIdx.x, seg = t >> 6, row = blockIdx.x * 64 + (t & 63); w += pitch * it[0];
+    if (n == 1) item_rows<bits, SEG, 1>(w, rows, groups, off, q, it, per_hit, row, seg, sh, y);
+    else if (n == 2) item_rows<bits, SEG, 2>(w, rows, groups, off, q, it, per_hit, row, seg, sh, y);
+    else if (n <= 4) item_rows<bits, SEG, 4>(w, rows, groups, off, q, it, per_hit, row, seg, sh, y);
+    else if (n <= 8) item_rows<bits, SEG, 8>(w, rows, groups, off, q, it, per_hit, row, seg, sh, y);
+    else item_rows<bits, SEG, 16>(w, rows, groups, off, q, it, per_hit, row, seg, sh, y);
+}
 // silu(g) * u over `n` values per row with g and u separate, then rotate and quantize. 64 threads per row.
-// Same outputs for M tokens, loading each distinct expert once: the block of an expert's first slot serves
-// every token that chose it (a token picks an expert at most once), the blocks of later slots return.
-template <int bits, int SEG, int NT> DEV void expert_group(const uint8_t *w, int rows, int groups, float off, const QA *q, const int *mi,
-                                                           const int *slot, int n, int row, int seg, float (*sh)[64][TB], float *y) {
-    float s[NT]; int r = row & 63, mm[NT];
-    for (int m = 0; m < NT; ++m) { s[m] = 0.f; mm[m] = mi[min(m, n - 1)]; }
-    row_sum<bits, NT>(w, groups, off, row, seg, SEG, q, mm, s);
-    for (int m = 0; m < NT; ++m) sh[seg][r][m] = s[m];
-    __syncthreads();
-    if (!seg) for (int m = 0; m < n; ++m) { float t = 0.f; for (int k = 0; k < SEG; ++k) t += sh[k][r][m]; y[(size_t)slot[m] * rows + row] = t; }
-}
-template <int bits, int SEG> __global__ void k_expertg(const uint8_t *w, size_t pitch, int rows, int groups, float off,
-                                                       const int *sel, const QA *q, int per_hit, float *y, int M) {
-    __shared__ float sh[SEG][64][TB]; __shared__ int hit[TB];
-    int h = blockIdx.y, t = threadIdx.x, r = t & 63, seg = t >> 6, row = blockIdx.x * 64 + r, id = sel[h];
-    if (t < TB) hit[t] = -1;
-    __syncthreads();
-    if (t < M * TK && sel[t] == id) hit[t / TK] = t;
-    __syncthreads();
-    int slot[TB], mi[TB], n = 0;
-    for (int m = 0; m < M; ++m) if (hit[m] >= 0) { if (hit[m] < h) return; slot[n] = hit[m]; mi[n++] = (per_hit ? hit[m] : m) * groups; }
-    w += pitch * id;
-    if (n == 1) expert_group<bits, SEG, 1>(w, rows, groups, off, q, mi, slot, n, row, seg, sh, y);
-    else if (n == 2) expert_group<bits, SEG, 2>(w, rows, groups, off, q, mi, slot, n, row, seg, sh, y);
-    else if (n <= 4) expert_group<bits, SEG, 4>(w, rows, groups, off, q, mi, slot, n, row, seg, sh, y);
-    else expert_group<bits, SEG, 8>(w, rows, groups, off, q, mi, slot, n, row, seg, sh, y);
-}
 __global__ void k_swiglu(const float *g0, const float *u0, int stride, QA *q) {
     __shared__ QShared S;
     int h = blockIdx.x, t = threadIdx.x & 7, g = threadIdx.x >> 3;
@@ -704,14 +711,20 @@ template __global__ void k_gemm<1, 1>(Jobs);
 template __global__ void k_gemm<1, 2>(Jobs);
 template __global__ void k_gemm<1, 4>(Jobs);
 template __global__ void k_gemm<1, 8>(Jobs);
+template __global__ void k_gemm<1, 16>(Jobs);
+template __global__ void k_gemm<1, 32>(Jobs);
 template __global__ void k_gemm<2, 1>(Jobs);
 template __global__ void k_gemm<2, 2>(Jobs);
 template __global__ void k_gemm<2, 4>(Jobs);
 template __global__ void k_gemm<2, 8>(Jobs);
+template __global__ void k_gemm<2, 16>(Jobs);
+template __global__ void k_gemm<2, 32>(Jobs);
 template __global__ void k_gemm<4, 1>(Jobs);
 template __global__ void k_gemm<4, 2>(Jobs);
 template __global__ void k_gemm<4, 4>(Jobs);
 template __global__ void k_gemm<4, 8>(Jobs);
+template __global__ void k_gemm<4, 16>(Jobs);
+template __global__ void k_gemm<4, 32>(Jobs);
 template __global__ void k_gemm<8, 1>(Jobs);
 template __global__ void k_gemm<8, 2>(Jobs);
 template __global__ void k_gemm<8, 4>(Jobs);
@@ -733,6 +746,8 @@ template __global__ void k_repack<8>(uint8_t *);
 template __global__ void k_expert<2, 4>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
 template __global__ void k_expert<2, 2>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
 template __global__ void k_expert<3, 4>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
-template __global__ void k_expertg<3, 4>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *, int);
 template __global__ void k_expert<3, 2>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
-template __global__ void k_expertg<3, 2>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *, int);
+template __global__ void k_expertw<2, 4>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
+template __global__ void k_expertw<2, 2>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
+template __global__ void k_expertw<3, 4>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
+template __global__ void k_expertw<3, 2>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
