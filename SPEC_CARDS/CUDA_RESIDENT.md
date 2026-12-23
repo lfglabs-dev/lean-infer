@@ -23,7 +23,8 @@ embedding table must not. A pack with other shapes or formats is rejected by ten
 All weights, the Engram shard, caches, recurrent states and activations stay on the
 device, about 28 GB. One step stages its tokens, 16 Engram row numbers per token and a
 position, replays one captured graph and reads back the greedy tokens. The host CPU does no
-tensor arithmetic. Prompts run in chunks of 64 tokens.
+tensor arithmetic. Prompts run in chunks of 128 tokens, and
+the tokens of a chunk that picked the same expert share one read of its weights.
 
 - **Rejected drafts.** Keys, values and convolution inputs are stored by position, so a
   rejected token is overwritten later. Recurrent updates wait in a list and enter the state
@@ -51,8 +52,9 @@ tensor arithmetic. Prompts run in chunks of 64 tokens.
 The kernels, the driver JIT and the address arithmetic are trusted. No Lean theorem covers
 them. The output is **not bit-identical to the CPU engine**: rounding differs, and a changed
 last bit can move an 8-bit activation code. Within this engine, the tokens and
-logits must not depend on the number of tokens per step, on rejected drafts or on when
-recurrent updates are applied.
+logits after a prompt must not depend on the number of tokens per step (1 to 8), on rejected
+drafts or on when recurrent updates are applied. Prompt chunks of more than 8 tokens use
+other kernels with a different order of sums, so the chunk size can change a last bit.
 
 `tests/cuda_resident.sh` runs the host logic under ASan and UBSan against a scripted
 driver: malformed containers, positions, rejected drafts, staging reuse, refused requests
