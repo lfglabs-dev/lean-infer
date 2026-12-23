@@ -63,7 +63,7 @@ F(VkResult, vkAllocateCommandBuffers, VkDevice d, const VkCommandBufferAllocateI
 F(void, vkFreeCommandBuffers, VkDevice d, VkCommandPool p, uint32_t n, const VkCommandBuffer *c) { U d; U p; CHECK(n && c[0]); commands -= (int)n; }
 F(VkResult, vkBeginCommandBuffer, VkCommandBuffer c, const VkCommandBufferBeginInfo *i) { U c; U i; piece = -1; layers_bound = 0; return 0; }
 F(VkResult, vkEndCommandBuffer, VkCommandBuffer c) { U c; return 0; }
-static int kernel, experts[2];
+static int kernel, experts[2]; static long scanned;
 F(void, vkCmdBindPipeline, VkCommandBuffer c, VkPipelineBindPoint b, VkPipeline p) { U c; U b; for (kernel = 0; r->k[kernel] != p;) ++kernel; }
 F(void, vkCmdBindDescriptorSets, VkCommandBuffer c, VkPipelineBindPoint b, VkPipelineLayout l, uint32_t s, uint32_t n, const VkDescriptorSet *d, uint32_t m, const uint32_t *o) { U c; U b; U l; U m; U o; CHECK(n == 1); if (s) layers_bound = 1; else for (piece = 0; r->ws[piece] != *d;) ++piece; }
 F(void, vkCmdPushConstants, VkCommandBuffer c, VkPipelineLayout l, VkShaderStageFlags f, uint32_t o, uint32_t n, const void *p) { U c; U l; U f; CHECK(!o && n <= 80); memcpy(push, p, n); }
@@ -71,10 +71,12 @@ F(void, vkCmdDispatch, VkCommandBuffer c, uint32_t x, uint32_t y, uint32_t z) { 
     U c; ++dispatches; CHECK(x && y && z == 1 && x < 65536 && y < 65536 && piece >= 0);
     if (kernel == VP_DELTA || kernel == VP_KV || kernel == VP_ATTN) CHECK(layers_bound);
     if (kernel == VP_EXPERT2 || kernel == VP_EXPERT3) { CHECK(push[3] ? push[0] == VH && push[6] == v_gu(kernel == VP_EXPERT2 ? 2 : 3) / 8 : push[0] == 2 * VEI && !push[6]); ++experts[kernel == VP_EXPERT3]; }
+    if (kernel == VP_HSCAN + 4 || (kernel >= VP_HSCAN && kernel < VP_HSCAN + 4) || kernel == VP_HLIST) { const uint32_t t = kernel == VP_HLIST ? 256 : 64; CHECK(piece >= 0 && x == (push[1] + t - 1) / t && push[2] % 64 == 0 && push[2] + push[1] <= VVOCAB && r->wused[piece] == (uint64_t)push[1] / 64 * 32 * VST); scanned += kernel != VP_HLIST ? push[1] : 0; return; }
     if (kernel < VP_GEMM) return;
-    const uint32_t tile = push[2] * (kernel >= VP_GEMM + 15 ? 264 : 136), rows = push[1], M = push[8]; CHECK(rows && x == (rows + 63) / 64 && ((uint64_t)push[0] + (uint64_t)x * tile) * 16 <= r->wused[piece]);
+    const uint32_t tile = push[2] * (kernel >= VP_SPLIT ? VST / 16 : kernel >= VP_GEMM + 15 ? 264 : 136), rows = push[1], M = push[8]; CHECK(rows && x == (rows + 63) / 64 && ((uint64_t)push[0] + (uint64_t)x * tile) * 16 <= r->wused[piece]);
     CHECK((push[3] + (uint64_t)M * push[4] * 9) * 4 <= r->sused); if (push[11] == V_TO_LAYER) CHECK(layers_bound && push[7]); else CHECK((uint64_t)push[5] + (M - 1) * push[6] + rows <= (push[11] ? r->hused : r->sused));
 }
+F(void, vkCmdDispatchIndirect, VkCommandBuffer c, VkBuffer b, VkDeviceSize o) { U c; ++dispatches; CHECK(kernel == VP_HEXACT && b == r->S.b && o == push[11] * 4ull && o + 16 <= r->S.n && r->wused[piece] == (uint64_t)push[1] / 64 * 32 * VST); }
 F(void, vkCmdWaitEvents, VkCommandBuffer c, uint32_t n, const VkEvent *e, VkPipelineStageFlags a, VkPipelineStageFlags b, uint32_t k, const VkMemoryBarrier *m, uint32_t x, const VkBufferMemoryBarrier *y, uint32_t z, const VkImageMemoryBarrier *w) { U a; U b; U m; U x; U y; U z; U w; CHECK(ahead && n == 1 && k == 1 && go_index(*e) < VLAYERS); waits_for[(uintptr_t)c / 64 & 65535] = 1ull << go_index(*e); }
 F(VkResult, vkSetEvent, VkDevice d, VkEvent e) { U d; CHECK(ahead && !r->io.inflight && go_index(e) < VLAYERS); is_set |= 1ull << go_index(e); return 0; }
 F(void, vkCmdPipelineBarrier, VkCommandBuffer c, VkPipelineStageFlags a, VkPipelineStageFlags b, VkDependencyFlags f, uint32_t n, const VkMemoryBarrier *m, uint32_t x, const VkBufferMemoryBarrier *y, uint32_t z, const VkImageMemoryBarrier *w) { U c; U a; U b; U f; U m; U x; U y; U z; U w; CHECK(n == 1); }
@@ -213,12 +215,19 @@ static void loader(void) { /* repacked bytes and an unaligned vector, against th
     int fd = open("data", O_RDWR | O_CREAT | O_TRUNC, 0600); CHECK(fd >= 0 && write(fd, f, sizeof f) == (ssize_t)sizeof f); r = v_new(); r->mfd = fd; r->t = calloc(3, sizeof *r->t); r->nt = 3; r->W[0].p = w;
     r->t[0] = (VTensor){ .fmt = 3, .rows = 64, .cols = 128, .off = 4112, .bytes = N, .w = 0 }; r->t[1] = (VTensor){ .fmt = 6, .rows = 1, .cols = 100, .off = 16000, .bytes = 400, .w = 1024 }; r->t[2] = (VTensor){ .fmt = 1, .w = VNONE }; v_loader(r); CHECK(!r->load_failed && !memcmp(w + 16384, f + 16000, 400));
     for (int t = 0; t < 2; ++t) for (int row = 0; row < 64; ++row) for (int i = 0; i < 64; ++i) { const uint8_t *s = f + 4112 + 4224 * t + 64 * row; int v = 0, h = i / 32, b = i % 32 / 8, k = i % 8; for (int p = 0; p < 8; ++p) v |= (s[8 * p + i / 8] >> k & 1) << p; CHECK(w[4224 * t + 64 * row + 4 * (k + 8 * h) + b] == v); }
+    static uint8_t o[4224], d[VST]; v_unplane(f + 4112, o); v_split(o, d); CHECK(!memcmp(d + 2048, f + 4112 + 4096, 128)); /* split tile: both halves in 4-bit order, bound of the dropped nibbles */
+    for (int row = 0; row < 64; ++row) { double e = 0; for (int i = 0; i < 64; ++i) { const uint8_t *q = f + 4112 + 64 * row; int v = 0; for (int p = 0; p < 8; ++p) v |= (q[8 * p + i / 8] >> (i % 8) & 1) << p;
+            const int n = 32 * row + i / 2, sh = 4 * (i & 1); CHECK((d[n] >> sh & 15) == v >> 4 && (d[2240 + n] >> sh & 15) == (v & 15)); e += ((v & 15) - 7.5) * ((v & 15) - 7.5); }
+        CHECK(d[2176 + row] * (60. / 255) >= sqrt(e) && d[2176 + row] * (60. / 255) < sqrt(e) + .25); }
+    { static uint8_t w8[VPIECES]; LinferVulkan g; memset(&g, 0, sizeof g); for (int c = 0; c < VPIECES; ++c) g.W[c].p = w8; VTensor h = { .cols = VH, .w = 0 }, q = { .cols = VHW, .w = 100 }; const uint64_t per = VPIECE / (32 * VST);
+        CHECK(per == 488 && v_tile(&g, &h, 33) == w8 + 33 * VST && v_tile(&g, &h, per * 32 - 1) == w8 + (per * 32 - 1) * VST && v_tile(&g, &h, per * 32) == w8 && v_tile(&g, &h, 2 * per * 32 + 5) == w8 + 5 * VST && v_tile(&g, &q, 129) == w8 + 1600 + 129 * VST); }
     r->t[1].off = sizeof f - 64; r->next_tensor = 0; v_loader(r); CHECK(r->load_failed); CHECK(!linfer_vulkan_close(r)); r = NULL;
 }
 static void sessions(void) {
     int32_t p[150], next[VSTEP], d, c[9]; float q; for (int i = 0; i < 150; ++i) p[i] = 10 + i;
     fresh(0, 700); reply[0] = 500; CHECK(linfer_vulkan_verify(r, p, 1, next, NULL) == EINVAL && strstr(r->bad, "no prompt") && !submits);
     CHECK(!linfer_vulkan_prefill(r, p, 150, 1, next) && next[0] == 500 && r->len == 150 && r->npend == 0 && r->mtpos == 149);
+    CHECK(scanned == 2 * VVOCAB); /* chunks of 32 and 22 tokens are recorded; both scan every row once */
     CHECK(submits == 5 * 41 + 5 && seen[0].pos == 0 && seen[42].pos == 32 && seen[4 * 42].pos == 128 && seen[4 * 42 + 41].pos == 128 && r->hist[149] == 159); /* chunks of 32, 32, 32, 32 and 22, each with the drafter's warm-up */
     reply[0] = 501; CHECK(!linfer_vulkan_draft(r, 500, &d, &q) && d == 501 && q == .75f && seen[nseen - 1].pos == 149); CHECK(!linfer_vulkan_draft(r, 501, &d, &q) && seen[nseen - 1].pos == 150);
     c[0] = 500; c[1] = 501; c[2] = 502; reply[1] = 600; reply[2] = 601; CHECK(!linfer_vulkan_verify(r, c, 3, next, NULL) && next[1] == 600 && next[2] == 601 && seen[nseen - 1].pos == 150 && !seen[nseen - 1].np);

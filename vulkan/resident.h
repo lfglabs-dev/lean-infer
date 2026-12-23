@@ -18,23 +18,24 @@
 enum { VH = 2048, VHC = 4, VHW = 8192, VNE = 256, VTK = 8, VEI = 512, VLAYERS = 40, VVOCAB = 248320, VCHUNK = 32, VSTEP = 8, VMAXPOS = 2048, VRING = 64, VPEND = 16, VPU = 260,
        VDRAFT = 65536, VPAD = 248044,
        VBANKS = 16, VBANK = 1 << 27, VDRAFTX = 32, // expert buffers, their largest size, slots of the drafter's experts when their width differs
-       VPIECE = 496 * 135168, VPIECES = 32,    // dense weights: buffers of 496 tile rows of the output matrix
+       VPIECE = 496 * 135168, VPIECES = 32, VST = 4288, // VST: bytes of a split tile    // dense weights: buffers of 496 tile rows of the output matrix
        VEROW = 69632, VEBUF = VEROW + 4096,    // one tile row of the embedding, read with its page misalignment
        VTIMEOUT_MS = 60000, VMIN_MIB = 384, VMAX_MIB = 2047, VPROGS = 48 };
 #define VNONE (~0u)
-enum VKernel { VP_QUANT, VP_HNORM, VP_SILUQ, VP_HMIX, VP_SWIGLU, VP_INJECT, VP_DELTA, VP_KV, VP_ATTN, VP_EXPERT2, VP_EXPERT3, VP_MOEOUT, VP_LOADH, VP_PLEGATE, VP_PLEOUT, VP_BCAST, VP_ARGMAX, VP_COPY, VP_GEMM, VP_KERNELS = VP_GEMM + 30 };
+enum VKernel { VP_QUANT, VP_HNORM, VP_SILUQ, VP_HMIX, VP_SWIGLU, VP_INJECT, VP_DELTA, VP_KV, VP_ATTN, VP_EXPERT2, VP_EXPERT3, VP_MOEOUT, VP_LOADH, VP_PLEGATE, VP_PLEOUT, VP_BCAST, VP_ARGMAX, VP_COPY, VP_HPREP, VP_HTHR, VP_HLIST, VP_HEXACT, VP_HPICK,
+               VP_GEMM, VP_SPLIT = VP_GEMM + 30, VP_HSCAN = VP_SPLIT + 10, VP_KERNELS = VP_HSCAN + 5 };
 _Static_assert(sizeof linfer_resident_spv / sizeof *linfer_resident_spv == VP_KERNELS, "vulkan/embed.py order");
 
 #define VDEVICE(X) X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceFeatures2) X(vkEnumerateDeviceExtensionProperties) \
     X(vkCreateDevice) X(vkDestroyDevice) X(vkDeviceWaitIdle) X(vkGetDeviceQueue) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory) X(vkMapMemory) \
     X(vkQueueBindSparse) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateComputePipelines) \
     X(vkDestroyPipeline) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkFreeCommandBuffers) \
-    X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) X(vkCmdSetEvent) X(vkCreateFence) X(vkDestroyFence) \
+    X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdPipelineBarrier) X(vkCmdSetEvent) X(vkCreateFence) X(vkDestroyFence) \
     X(vkResetFences) X(vkWaitForFences) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkCreateEvent) X(vkDestroyEvent) X(vkGetEventStatus) X(vkResetEvent) X(vkSetEvent) X(vkCmdWaitEvents)
 
 typedef struct { VkBuffer b; uint8_t *p; uint64_t n; } VBuf;
-typedef struct { char name[65]; int fmt, had, rows, cols; uint64_t off, bytes; uint32_t w; } VTensor; // w: place among the dense weights, in 16-byte units
-typedef struct { uint32_t w; int rows, groups, bits; } VMat;
+typedef struct { char name[65]; int fmt, had, rows, cols; uint64_t off, bytes; uint32_t w; int split; } VTensor; // w: place among the dense weights, in 16-byte units
+typedef struct { uint32_t w; int rows, groups, bits, split; } VMat; // split: 1 all eight bits, 2 only the high four
 typedef struct { uint32_t norm; VMat down, up, inj; int has; } VHyper;
 typedef struct { VHyper a, m; int sa; VMat qkv, z, da, db, out, q, k, v, o, gate, shg, shu, shd, shw; uint32_t cw, alog, dtb, dn, qn, kn; int xb; uint64_t gu, ex;
                  VBuf st; VkDescriptorSet set; uint32_t K, V, cv, rec, pend; } VLayer; // st: what the layer keeps between steps
@@ -51,11 +52,11 @@ typedef struct LinferVulkan {
     struct { int kind; uint64_t h; } *own; int nown, cown; struct { void *p; size_t n; } maps[VPIECES + VBANKS + VLAYERS + 8]; int nmaps;
     VkDescriptorSetLayout dsl[2]; VkPipelineLayout pl; VkPipeline k[VP_KERNELS]; VkDescriptorPool pool; VkDescriptorSet ws[VPIECES]; VkCommandPool cp; VkFence fence; VkEvent ev;
     int ahead, held; VkEvent go[VLAYERS]; // queue-ahead (opt-in): layer l + 1 is submitted early and waits for go[l]; held: such layers may be waiting
-    VkCommandBuffer cb; int curw; const VLayer *curl; VProg prog[VPROGS], tmp; int nprog; long dispatches, submits;
+    VkCommandBuffer cb; VkDeviceSize indirect; int curw; const VLayer *curl; VProg prog[VPROGS], tmp; int nprog; long dispatches, submits;
     VTensor *t; int nt, mfd, efd, next_tensor, load_failed; VBuf W[VPIECES], S, Hb, E[VBANKS]; uint64_t wused[VPIECES]; float *hf; uint32_t *hi; uint8_t *pages; uint64_t emb; int emb_had;
     VPager io; uint64_t mult[3], vs[16], vo[16], erow[VCHUNK][16];
     VLayer l[VLAYERS + 1]; VHyper fin, mix; VMat head, pk, pv, fce, fch; uint32_t pnk, pnq, pnc, pcw, nemb, nhid;
-    uint32_t hy, nr, dn, up, inj, bufA, bufZ, b32a, b32b, br, att, exg, exo, shg, shu, sho, shw, lg, gv, kp, vp, qnm, knm, plecv, mhy, emb1, embp, qn4, qs, qpl, qr, qe, qsh, qo, qh; // floats in S
+    uint32_t hy, nr, dn, up, inj, bufA, bufZ, b32a, b32b, br, att, exg, exo, shg, shu, sho, shw, lg, gv, kp, vp, qnm, knm, plecv, mhy, emb1, embp, qn4, qs, qpl, qr, qe, qsh, qo, qh, hnrm, hbest, hwin, hthr, hlist, hargs; // floats in S
     uint32_t h_emb, h_memb, h_ple, h_rl, h_sel, h_wt, h_out, h_trig; uint64_t sused, hused;                                                                          // floats in Hb
     int32_t hist[VMAXPOS]; int len, verified, pbase, npend, hpos, hoff, hcount, chain, mtpos; // as in cuda/resident.h
     VGuard guard; int guarded, loading, quit, watching; const char *feed; char feed_path[256]; const char *stop; pthread_mutex_t mu; pthread_t watcher; // mu: held by every call that uses the GPU
@@ -172,7 +173,7 @@ static inline int v_pipelines(LinferVulkan *r) {
 // a compaction pass that stalls every process, so where the driver can, a buffer is made of 2 MiB memories at adjacent addresses.
 static inline VBuf v_buffer(LinferVulkan *r, uint64_t n, int cached) {
     enum { PC = 2 << 20 }; VBuf z = { 0, NULL, n }, bad = { 0, NULL, 0 }; VkMemoryRequirements mr; int ty = -1; v_check_stop(r);
-    VKC(vkCreateBuffer(r->dv, V_INFO(BufferCreateInfo, BUFFER_CREATE_INFO, .flags = r->sparse ? VK_BUFFER_CREATE_SPARSE_BINDING_BIT : 0, .size = n, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), NULL, &z.b)); if (r->err[0]) return bad;
+    VKC(vkCreateBuffer(r->dv, V_INFO(BufferCreateInfo, BUFFER_CREATE_INFO, .flags = r->sparse ? VK_BUFFER_CREATE_SPARSE_BINDING_BIT : 0, .size = n, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT), NULL, &z.b)); if (r->err[0]) return bad;
     v_own(r, VO_BUFFER, (uint64_t)z.b); r->vkGetBufferMemoryRequirements(r->dv, z.b, &mr);
     for (int want = 1; want >= 0 && ty < 0; --want) for (uint32_t i = 0; i < r->mp.memoryTypeCount && ty < 0; ++i) { // visible and coherent; cached or not as asked, else either
         VkMemoryPropertyFlags f = r->mp.memoryTypes[i].propertyFlags; if ((mr.memoryTypeBits >> i & 1) && (f & 6) == 6 && (!want || !!(f & 8) == cached)) ty = (int)i; }
@@ -230,9 +231,9 @@ static inline uint32_t v_vec(LinferVulkan *r, const char *a, const char *b, int 
 }
 static inline int v_width(LinferVulkan *r, const char *a, const char *b, int fmt, int bits, int usual) { const VTensor *t = v_find(r, a, b); return t && t->fmt == fmt ? bits : usual; }
 static inline VMat v_mat(LinferVulkan *r, const char *a, const char *b, int bits, int rows, int cols) {
-    VTensor *t = v_find(r, a, b); VMat z = { 0, rows, cols / 64, bits }; if (r->err[0]) return z;
+    VTensor *t = v_find(r, a, b); VMat z = { 0, rows, cols / 64, bits, 0 }; if (r->err[0]) return z;
     if (!t || t->fmt != (bits == 4 ? 2 : 3) || t->had != (bits == 4 ? 64 : 0) || t->rows != rows || t->cols != cols || t->w == VNONE) { v_fail(r, "tensor %s%s: need %dx%d at %d bits, %srotated", a, b, rows, cols, bits, bits == 4 ? "" : "un"); return z; }
-    z.w = t->w; return z;
+    z.w = t->w; z.split = t->split; return z;
 }
 static inline uint64_t v_expert(LinferVulkan *r, const char *b, const char *part, int bits, int rows, int cols) { // file offset of 256 experts
     VTensor *t = v_find(r, b, part); if (r->err[0]) return 0;
@@ -240,7 +241,7 @@ static inline uint64_t v_expert(LinferVulkan *r, const char *b, const char *part
     return t->off;
 }
 static inline VHyper v_hyper(LinferVulkan *r, const char *p, const char *s, int inj) {
-    char b[64]; snprintf(b, sizeof b, "%s%s", p, s); VHyper h = { v_vec(r, b, ".norm", VHW), v_mat(r, b, ".down", 8, 256, VHW), v_mat(r, b, ".up", v_width(r, b, ".up", 2, 4, 8), VHW, 256), { 0, 0, 0, 0 }, inj };
+    char b[64]; snprintf(b, sizeof b, "%s%s", p, s); VHyper h = { v_vec(r, b, ".norm", VHW), v_mat(r, b, ".down", 8, 256, VHW), v_mat(r, b, ".up", v_width(r, b, ".up", 2, 4, 8), VHW, 256), { 0, 0, 0, 0, 0 }, inj };
     if (inj) h.inj = v_mat(r, b, ".inj", 8, VHC, VHW);
     return h;
 }
@@ -248,8 +249,12 @@ static inline VHyper v_hyper(LinferVulkan *r, const char *p, const char *s, int 
 static inline int v_place(LinferVulkan *r) {
     for (int pass = 0; pass < 3 && !r->err[0]; ++pass) for (int i = 0; i < r->nt && !r->err[0]; ++i) {
         VTensor *t = r->t + i; if (t->fmt < 2 || !strcmp(t->name, "tok_embd") || pass != (t->fmt == 6 ? 0 : t->bytes > VPIECE ? 2 : 1)) continue;
-        uint64_t n = (t->bytes + 255) & ~255ull; int c = 0;
-        if (pass == 2) { if (t->fmt != 3 || t->cols != VH) return v_fail(r, "tensor %s: too large", t->name); while (c < VPIECES && r->wused[c]) ++c; } else while (c < VPIECES && r->wused[c] + n > VPIECE) ++c;
+        t->split = !strcmp(t->name, "lm_head") && t->fmt == 3; uint64_t n = ((t->split ? v_tiles(t) * VST : t->bytes) + 255) & ~255ull; int c = 0;
+        if (pass == 2) { if (t->fmt != 3 || t->cols != VH) return v_fail(r, "tensor %s: too large", t->name); while (c < VPIECES && r->wused[c]) ++c;
+            if (t->split) { // whole tile rows in each piece
+                const uint32_t tr = VH / 64 * VST, per = VPIECE / tr; t->w = (uint32_t)((uint64_t)c * VPIECE / 16);
+                for (uint32_t left = ((uint32_t)t->rows + 63) / 64; left; ++c) { if (c >= VPIECES) return v_fail(r, "tensor %s: no room", t->name); const uint32_t m = left < per ? left : per; r->wused[c] = (uint64_t)m * tr; left -= m; }
+                continue; } } else while (c < VPIECES && r->wused[c] + n > VPIECE) ++c;
         if (c >= VPIECES || (!pass && c) || (uint64_t)c * VPIECE + n > (uint64_t)VPIECES * VPIECE) return v_fail(r, "tensor %s: no room", t->name);
         t->w = (uint32_t)(((uint64_t)c * VPIECE + r->wused[c]) / 16); for (; n; ++c) { uint64_t m = n < VPIECE - r->wused[c] ? n : VPIECE - r->wused[c]; r->wused[c] += m; n -= m; }
     }
@@ -283,6 +288,7 @@ static inline int v_layers(LinferVulkan *r) { // every shape the kernels rely on
 #define N(x, n) r->x = v_take(s, m * (n) * 36) // activation records: 64 codes in two orders, scale and sum
     N(qn4, 128); N(qs, 4); N(qpl, 32); N(qr, 32); N(qe, VTK * 8); N(qsh, 8); N(qo, 64); N(qh, 128);
 #undef N
+    r->hnrm = v_take(s, VSTEP * 32); r->hbest = v_take(s, 2 * VSTEP * VVOCAB / 64); r->hwin = v_take(s, 2 * VSTEP * VVOCAB / 64); r->hthr = v_take(s, 2 * VSTEP); r->hlist = v_take(s, VVOCAB); r->hargs = v_take(s, 4 * VPIECES);
     r->h_emb = v_take(h, m * VH); r->h_memb = v_take(h, m * VH); r->h_ple = v_take(h, m * VH); r->h_rl = v_take(h, m * VNE); r->h_sel = v_take(h, m * VTK * 2); r->h_wt = v_take(h, m * VTK); r->h_out = v_take(h, m * 2); r->h_trig = v_take(h, VMAXPOS * 64);
     return r->err[0] ? EIO : 0;
 }
@@ -310,14 +316,27 @@ static inline uint8_t *v_slot(const LinferVulkan *r, int s, uint32_t *sel) { // 
     const int own = s >= r->io.nslot; const uint32_t n = v_xsize(r->l[own ? VLAYERS : 0].xb), per = VBANK / n, i = (uint32_t)(own ? s - r->io.nslot : s);
     sel[0] = own ? VBANKS - 1 : i / per; const uint64_t at = (uint64_t)(own ? i : i % per) * n; sel[1] = (uint32_t)(at / 8); return r->E[sel[0]].p + at;
 }
+// Split tile of an 8-bit matrix: high nibbles (2048 bytes), scales (128), per row the norm of the dropped nibbles in units of 60/255,
+// rounded up (64), low nibbles (2048). A scan reads the first half only; the nibbles are in the order of a 4-bit tile.
+static inline void v_split(const uint8_t *o, uint8_t *d) { // o: from v_unplane
+    memset(d, 0, VST); memcpy(d + 2048, o + 4096, 128);
+    for (int r = 0; r < 64; ++r) { int e = 0; for (int p = 0; p < 64; ++p) { const int v = o[r * 64 + p], i = 32 * (p >> 5) + 8 * (p & 3) + (p >> 2 & 7), s = 4 * (i & 1), y = 2 * (v & 15) - 15; d[r * 32 + i / 2] |= (uint8_t)((v >> 4) << s); d[2240 + r * 32 + i / 2] |= (uint8_t)((v & 15) << s); e += y * y; }
+        const int u = (int)ceil(sqrt(e * .25) * 1.0001 * (255. / 60)); d[2176 + r] = (uint8_t)(u > 255 ? 255 : u); }
+}
+static inline uint8_t *v_tile(const LinferVulkan *r, const VTensor *t, uint64_t i) { // address of split tile i; pieces hold whole tile rows
+    const uint64_t G = (uint64_t)t->cols / 64, tr = G * VST, at = (uint64_t)t->w * 16; uint64_t row = i / G, c = at / VPIECE, o = at % VPIECE; const uint64_t per = (VPIECE - o) / tr;
+    if (row >= per) { row -= per; o = 0; c += 1 + row / (VPIECE / tr); row %= VPIECE / tr; } return r->W[c].p + o + row * tr + i % G * VST;
+}
 static inline void *v_loader(void *p) { // several threads share next_tensor
     enum { CAP = 4224 * 1984 }; LinferVulkan *r = p; uint8_t *b, o[4224]; int bad = posix_memalign((void **)&b, 4096, CAP + 8192); if (bad) b = NULL;
     while (!bad && !__atomic_load_n(&r->load_failed, __ATOMIC_RELAXED) && !__atomic_load_n(&r->stop, __ATOMIC_ACQUIRE)) {
         int i = __atomic_fetch_add(&r->next_tensor, 1, __ATOMIC_RELAXED); if (i >= r->nt) break; const VTensor *t = r->t + i; if (t->w == VNONE) continue;
         for (uint64_t x = 0, n; x < t->bytes && !bad; x += n) {
-            uint64_t at = (uint64_t)t->w * 16 + x, left = VPIECE - at % VPIECE, a = (t->off + x) & ~4095ull, skip = t->off + x - a, g = 0; n = t->bytes - x; if (n > CAP) n = CAP; if (n > left) n = left;
+            uint64_t at = (uint64_t)t->w * 16 + x, left = VPIECE - at % VPIECE, a = (t->off + x) & ~4095ull, skip = t->off + x - a, g = 0; n = t->bytes - x; if (n > CAP) n = CAP; if (n > left && !t->split) n = left;
             const uint64_t len = (skip + n + 4095) & ~4095ull; while (g < len && !bad) { ssize_t k = pread(r->mfd, b + g, len - g, (off_t)(a + g)); if (k <= 0) bad = 1; else g += (uint64_t)k; }
-            uint8_t *d = r->W[at / VPIECE].p + at % VPIECE; if (bad) break;
+            if (bad) break;
+            if (t->split) { for (uint64_t y = 0; y < n; y += 4224) { v_unplane(b + skip + y, o); v_split(o, v_tile(r, t, (x + y) / 4224)); } continue; }
+            uint8_t *d = r->W[at / VPIECE].p + at % VPIECE;
             if (t->fmt != 3) memcpy(d, b + skip, n); else for (uint64_t y = 0; y < n; y += 4224) { v_unplane(b + skip + y, o); memcpy(d + y, o, 4224); }
         }
     }
@@ -340,7 +359,7 @@ static inline void v_weights(LinferVulkan *r, int c) { if (c != r->curw && !r->e
 static inline void v_state(LinferVulkan *r, const VLayer *y) { if (y != r->curl && !r->err[0]) r->vkCmdBindDescriptorSets(r->cb, VK_PIPELINE_BIND_POINT_COMPUTE, r->pl, 1, 1, &y->set, 0, NULL); r->curl = y; }
 static inline void v_dispatch(LinferVulkan *r, int k, int gx, int gy, int n, const uint32_t *a) {
     if (r->err[0]) return;
-    ++r->dispatches; r->vkCmdBindPipeline(r->cb, VK_PIPELINE_BIND_POINT_COMPUTE, r->k[k]); r->vkCmdPushConstants(r->cb, r->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4 * n, a); r->vkCmdDispatch(r->cb, (uint32_t)gx, (uint32_t)gy, 1);
+    ++r->dispatches; r->vkCmdBindPipeline(r->cb, VK_PIPELINE_BIND_POINT_COMPUTE, r->k[k]); r->vkCmdPushConstants(r->cb, r->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4 * n, a); if (r->indirect) r->vkCmdDispatchIndirect(r->cb, r->S.b, r->indirect); else r->vkCmdDispatch(r->cb, (uint32_t)gx, (uint32_t)gy, 1);
 }
 #define GO(k, gx, gy, ...) do { const uint32_t a_[] = { __VA_ARGS__ }; v_weights(r, 0); v_dispatch(r, VP_##k, gx, gy, sizeof a_ / 4, a_); } while (0)
 #define BAR() v_barrier(r, 0)
@@ -351,11 +370,11 @@ static inline void v_barrier(LinferVulkan *r, int host) {
 enum { V_TO_S, V_TO_HOST, V_TO_LAYER }; // V_TO_LAYER writes a ring indexed by position
 // y = m x for M tokens. q: activation records (float index in S), qs: records per token, seg: how many workgroup rows share a sum
 static inline void v_gemm(LinferVulkan *r, VMat m, int seg, uint32_t q, uint32_t qs, uint32_t y, uint32_t ys, int M, int dst) {
-    static const float off[2] = { -8.f, -128.f }; const int nt = M <= 4 ? M : 8, v = nt == 8 ? 4 : nt - 1, big = m.bits == 8, unit = VPIECE / 16; uint32_t o; memcpy(&o, &off[big], 4);
-    uint32_t a[] = { m.w % unit, 0, (uint32_t)m.groups, q / 4, qs, y, ys, dst == V_TO_LAYER, (uint32_t)M, o, 0, (uint32_t)dst }; const uint32_t tile = (uint32_t)m.groups * (big ? 264 : 136); int c = (int)(m.w / unit);
+    static const float off[3] = { -8.f, -128.f, -120.5f / 16 }; const int nt = M <= 4 ? M : 8, v = nt == 8 ? 4 : nt - 1, big = m.bits == 8, unit = VPIECE / 16; uint32_t o; memcpy(&o, &off[m.split == 2 ? 2 : big], 4); const int k = m.split ? VP_SPLIT + 5 * (m.split - 1) : VP_GEMM + 15 * big + 5 * (seg == 1 ? 0 : seg == 4 ? 1 : 2);
+    uint32_t a[] = { m.w % unit, 0, (uint32_t)m.groups, q / 4, qs, y, ys, dst == V_TO_LAYER, (uint32_t)M, o, 0, (uint32_t)dst }; const uint32_t tile = (uint32_t)m.groups * (m.split ? VST / 16 : big ? 264 : 136); int c = (int)(m.w / unit);
     for (uint32_t left = (uint32_t)m.rows; left && !r->err[0]; ++c, a[0] = 0) {
         uint32_t n = (unit - a[0]) / tile * 64; if (n > left) n = left; if (!n || c >= VPIECES) { v_fail(r, "matrix crosses a piece"); return; }
-        a[1] = n; v_weights(r, c); v_dispatch(r, VP_GEMM + 15 * big + 5 * (seg == 1 ? 0 : seg == 4 ? 1 : 2) + v, (int)(n + 63) / 64, (M + nt - 1) / nt, 12, a); a[5] += n; left -= n;
+        a[1] = n; v_weights(r, c); v_dispatch(r, k + v, (int)(n + 63) / 64, (M + nt - 1) / nt, 12, a); a[5] += n; left -= n;
     }
 }
 #define GEMM(m, seg, q, qs, y, ys) v_gemm(r, m, seg, q, qs, y, ys, M, V_TO_S)
@@ -392,8 +411,26 @@ static inline void v_layer(LinferVulkan *r, int l, int M) { // up to the router 
         GO(DELTA, 32, 1, y->cv, y->cw, r->b32a, r->b32b, r->bufZ, y->alog, y->dtb, y->dn, y->rec, y->pend, M <= VSTEP, r->att, (uint32_t)M); BAR(); GO(QUANT, 8, M, r->att, 4096, 64, VNONE, r->qo / 4, 0); BAR(); GEMM(y->out, 1, r->qo, 64, r->br, VH); BAR(); }
     GO(INJECT, M * VH / 256, 1, r->hy, r->br, r->inj, (uint32_t)M); BAR(); v_hyper_step(r, &y->m, M, r->hy, r->inj, r->qpl, r->qr); v_gate(r, y, M);
 }
-static inline void v_logits(LinferVulkan *r, const VHyper *w, int M, uint32_t y, int rows, int prob) { // greedy token of each of M rows
-    v_hyper_step(r, w, M, y, r->inj, r->qpl, VNONE); VMat m = r->head; m.rows = rows; GEMM(m, 1, r->qpl, 32, r->lg, (uint32_t)rows); BAR(); GO(ARGMAX, M, 1, r->lg, (uint32_t)rows, r->h_out, (uint32_t)prob, 0); v_barrier(r, 1);
+// Greedy token of M rows of activations without the full product (K_HPREP to K_HPICK): scan the high nibbles, bound the rest, score exactly what is left.
+static inline void v_pick(LinferVulkan *r, int M) {
+    const uint32_t per = VPIECE / (VH / 64 * VST) * 64, c0 = r->head.w / (VPIECE / 16); const int np = (int)((VVOCAB + per - 1) / per), nt = M <= 4 ? M : 8, v = nt == 8 ? 4 : nt - 1;
+    uint32_t a[] = { 0, 0, 0, r->qpl / 4, (uint32_t)M, r->lg, r->hnrm, r->hbest, r->hwin, r->hthr, r->hlist, r->hargs, VVOCAB, r->h_out, (uint32_t)np };
+    v_weights(r, 0); v_dispatch(r, VP_HPREP, M, 1, 15, a); BAR();
+    for (int pass = 0; pass < 4 && !r->err[0]; ++pass) {
+        for (int i = 0; i < np; ++i) { // one pass over the pieces of the matrix
+            a[2] = (uint32_t)i * per; a[1] = VVOCAB - a[2] < per ? VVOCAB - a[2] : per; a[11] = r->hargs + 4 * (uint32_t)i; v_weights(r, (int)c0 + i);
+            if (!pass) v_dispatch(r, VP_HSCAN + v, (int)a[1] / 64, (M + nt - 1) / nt, 15, a); else if (pass == 1) v_dispatch(r, VP_HTHR, M, 1, 15, a); else if (pass == 2) v_dispatch(r, VP_HLIST, (int)(a[1] + 255) / 256, 1, 15, a);
+            else { r->indirect = a[11] * 4ull; v_dispatch(r, VP_HEXACT, 0, 0, 15, a); r->indirect = 0; }
+        }
+        VkMemoryBarrier m = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT };
+        if (!r->err[0]) r->vkCmdPipelineBarrier(r->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &m, 0, NULL, 0, NULL);
+    }
+    a[11] = r->hargs; v_weights(r, 0); v_dispatch(r, VP_HPICK, M, 1, 15, a); v_barrier(r, 1);
+}
+enum { V_PICK, V_DRAFT, V_LOGITS }; // greedy token; draft with its probability, from the high nibbles of the first `rows` rows; greedy token and all logits
+static inline void v_logits(LinferVulkan *r, const VHyper *w, int M, uint32_t y, int rows, int mode) {
+    v_hyper_step(r, w, M, y, r->inj, r->qpl, VNONE); if (mode == V_PICK) { v_pick(r, M); return; }
+    const int prob = mode == V_DRAFT; VMat m = r->head; m.rows = rows; if (prob) m.split = 2; GEMM(m, 1, r->qpl, 32, r->lg, (uint32_t)rows); BAR(); GO(ARGMAX, M, 1, r->lg, (uint32_t)rows, r->h_out, (uint32_t)prob, 0); v_barrier(r, 1);
 }
 static inline void v_begin(LinferVulkan *r, VProg *p) {
     r->cb = NULL; VKC(vkAllocateCommandBuffers(r->dv, V_INFO(CommandBufferAllocateInfo, COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = r->cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1), &r->cb)); if (r->err[0]) return;
@@ -460,20 +497,20 @@ static inline void v_engram(LinferVulkan *r, int M, float *out) {
         float *o = out + m * VH + h * 128, k[2] = { v_half(f[0]), v_half(f[1]) }; for (int c = 0; c < 128; ++c) o[c] = k[c >> 6] * ((float)(b[s * 64 + (c >> 1)] >> (4 * (c & 1)) & 15) - 8.f); }
 }
 static inline void v_set_step(LinferVulkan *r, int pos, int np, int flush) { r->hi[0] = (uint32_t)pos; r->hi[1] = (uint32_t)np; r->hi[2] = (uint32_t)flush; }
-enum { V_FORWARD = 1 << 24, V_MTP = 2 << 24, V_AHEAD = 1 << 20 };
+enum { V_FORWARD = 1 << 24, V_MTP = 2 << 24, V_AHEAD = 1 << 20, V_ALL = 1 << 21 };
 static inline void v_wait_go(LinferVulkan *r, int l) {
     VkMemoryBarrier m = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT };
     if (!r->err[0]) r->vkCmdWaitEvents(r->cb, 1, &r->go[l], VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 1, &m, 0, NULL, 0, NULL);
 }
-static inline void v_run(LinferVulkan *r, const int32_t *tok, int M, int all) { // backbone over M tokens at position len; greedy token of the last or of all
+static inline void v_run(LinferVulkan *r, const int32_t *tok, int M, int all, int logits) { // backbone over M tokens at position len; greedy token of the last or of all, and all logits if asked
     const int flush = r->npend >= VPEND, pos = r->len, n = all ? M : 1, ahead = r->ahead && all; int fresh; memcpy(r->hist + pos, tok, 4 * (size_t)M); r->pbase = flush || M > VSTEP ? 0 : r->npend; r->verified = M;
     v_queue_embedding(r, tok, M); v_queue_engram(r, M, pos); v_drain(&r->io); v_io(r); if (r->err[0]) return;
     v_embedding(r, tok, M, r->hf + r->h_emb); v_engram(r, M, r->hf + r->h_ple); v_set_step(r, pos, r->npend, flush);
-    VProg *p = v_program(r, V_FORWARD | M | n << 8 | (ahead ? V_AHEAD : 0), M == VCHUNK || M <= VSTEP, &fresh);
+    VProg *p = v_program(r, V_FORWARD | M | n << 8 | (ahead ? V_AHEAD : 0) | (logits ? V_ALL : 0), M == VCHUNK || M <= VSTEP, &fresh);
     for (int l = 0; fresh && l <= VLAYERS && !r->err[0]; ++l) {
         v_begin(r, p); if (l && ahead) v_wait_go(r, l - 1);
         if (!l) { GO(LOADH, M * VH / 64, 1, r->h_emb, r->hy, (uint32_t)M, VHC); BAR(); } else v_experts(r, r->l[l - 1].xb, M, r->hy);
-        if (l < VLAYERS) v_layer(r, l, M); else v_logits(r, &r->fin, n, r->hy + (uint32_t)(M - n) * VHW, VVOCAB, 0);
+        if (l < VLAYERS) v_layer(r, l, M); else v_logits(r, &r->fin, n, r->hy + (uint32_t)(M - n) * VHW, VVOCAB, logits ? V_LOGITS : V_PICK);
         v_end(r); }
     if (ahead) { // on any error v_release sets every event before it waits for the queue
         if (!r->err[0]) { r->held = 1; v_submit(r, p->c[0], 0); }
@@ -495,7 +532,7 @@ static inline void v_mtp(LinferVulkan *r, const int32_t *tok, int row, int M, in
         GEMM(r->fce, 1, r->qr, 32, r->embp, VH); v_gemm(r, r->fch, 1, r->qh, 32, r->mhy, VH, M * VHC, V_TO_S); BAR(); GO(BCAST, M * VH / 64, 1, r->mhy, r->embp, (uint32_t)M); BAR();
         v_hyper_step(r, &y->a, M, r->mhy, r->inj, r->qpl, r->qr); GEMM(y->k, 1, r->qr, 32, r->b32a, 512); GEMM(y->v, 1, r->qr, 32, r->b32b, 512); BAR(); v_keys(r, y, M);
         if (draft) { v_attend(r, y, 1, r->qr + (uint32_t)o * 32 * 36, o, 0); GO(INJECT, VH / 256, 1, sy, r->br, sj, 1); BAR(); v_hyper_step(r, &y->m, 1, sy, r->inj, r->qpl, r->qr); v_gate(r, y, 1); }
-        v_end(r); if (draft) { v_begin(r, p); v_experts(r, y->xb, 1, sy); v_logits(r, &r->mix, 1, sy, VDRAFT, 1); if (o) GO(COPY, VHW / 64, 1, sy, r->mhy, VHW); v_end(r); }
+        v_end(r); if (draft) { v_begin(r, p); v_experts(r, y->xb, 1, sy); v_logits(r, &r->mix, 1, sy, VDRAFT, V_DRAFT); if (o) GO(COPY, VHW / 64, 1, sy, r->mhy, VHW); v_end(r); }
     }
     if (r->err[0]) return;
     v_submit(r, p->c[0], !draft); if (draft) { v_wait_router(r); v_route(r, VLAYERS, 1); if (!r->err[0]) v_submit(r, p->c[1], 1); }
@@ -523,7 +560,7 @@ static inline int linfer_vulkan_prefill(LinferVulkan *r, const int32_t *tok, int
     v_reset(r);
     for (int p = 0; p < n && !r->err[0]; p += VCHUNK) {
         const int M = n - p < VCHUNK ? n - p : VCHUNK, k = p + M < n ? M : M - 1; if (p && r->guarded && (r->bad = v_thermal(r->feed))) { r->len = r->hcount = 0; return v_refuse(r); }
-        v_run(r, tok + p, M, 0); if (r->err[0]) break;
+        v_run(r, tok + p, M, 0, 0); if (r->err[0]) break;
         *next = (int32_t)r->hi[r->h_out]; r->len += M; r->npend = M > VSTEP ? 0 : r->pbase + M; r->verified = 0; r->hpos = p + M - 1; r->hoff = M - 1; r->hcount = 1; r->chain = 0;
         if (mtp && k) { v_mtp(r, tok + p + 1, 0, k, p, 0); r->mtpos = p + k; }
     }
@@ -543,7 +580,7 @@ static inline int linfer_vulkan_draft(LinferVulkan *r, int32_t tok, int32_t *nex
 static inline int linfer_vulkan_verify(LinferVulkan *r, const int32_t *tok, int n, int32_t *next, float *logits) {
     if (v_lock(r)) return v_leave(r);
     r->bad = r->verified ? "a step is still open" : !r->len ? "no prompt yet" : n > VSTEP ? "more than 8 tokens in a step" : NULL; if (r->bad || !v_accepts(r, tok, n, r->len)) return v_refuse(r);
-    v_run(r, tok, n, 1);
+    v_run(r, tok, n, 1, logits != NULL);
     if (!r->err[0]) { for (int i = 0; i < n; ++i) next[i] = (int32_t)r->hi[r->h_out + 2 * i]; if (logits) memcpy(logits, r->S.p + (size_t)r->lg * 4, 4ull * n * VVOCAB); }
     return v_leave(r);
 }

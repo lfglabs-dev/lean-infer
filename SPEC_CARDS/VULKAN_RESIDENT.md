@@ -46,6 +46,16 @@ pending command buffer waits for. It is therefore off by default and refused on 
 Mesa's Adreno driver, which implements the wait as a memory poll. If the process
 is killed in the middle of a step, the GPU waits until the kernel driver resets it.
 
+**Output head.** The 8-bit output matrix is stored with the high four bits of its weights
+apart from the low four, plus one rounded-up norm per row and group for the part that the high bits
+leave out (1.5 % more bytes). Greedy decoding needs the best token, not all logits. The GPU scores
+every row from the high bits and bounds the error by Cauchy-Schwarz. It then scores exactly only the rows
+whose upper bound reaches the exact score of the best coarse row. The result is the greedy
+token of the full product, the lowest index among equals. How many rows remain depends on the
+input, so that pass is an indirect dispatch whose size the GPU writes. A request for logits runs the full
+product. Drafts use the high bits of the first 65,536 rows without a correction: a draft may be
+wrong, the verified text may not.
+
 Prompts run in chunks of 32 tokens. Convolution inputs live in rings of 64 positions,
 recurrent updates of up to 16 tokens wait in a list, so a rejected draft leaves no trace.
 
@@ -78,8 +88,9 @@ needs a large contiguous page table, and searching for one stalls every process.
 
 ## Evidence boundary
 
-The shaders, the GLSL compiler, the driver and the address arithmetic are trusted. No
-Lean theorem covers them. The output is **not bit-identical to the CPU or CUDA
+The shaders, the GLSL compiler, the driver and the address arithmetic are trusted. The error
+bound of the output head and its margin for rounding are part of the shaders. No
+Lean theorem covers any of this. The output is **not bit-identical to the CPU or CUDA
 engine**: rounding differs. Within this engine, the text must not depend on the draft width,
 on the cache size or on rejected drafts.
 
