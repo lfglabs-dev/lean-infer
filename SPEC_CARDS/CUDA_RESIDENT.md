@@ -23,8 +23,9 @@ embedding table must not. A pack with other shapes or formats is rejected by ten
 All weights, the Engram shard, caches, recurrent states and activations stay on the
 device, about 28 GB. One step stages its tokens, 16 Engram row numbers per token and a
 position, replays one captured graph and reads back the greedy tokens. The host CPU does no
-tensor arithmetic. Prompts run in chunks of 128 tokens, and
-the tokens of a chunk that picked the same expert share one read of its weights.
+tensor arithmetic. Prompts run in chunks of 128 tokens. In a
+chunk of more than 8 tokens, up to 16 tokens that picked the same expert share one read of
+its weights.
 
 - **Rejected drafts.** Keys, values and convolution inputs are stored by position, so a
   rejected token is overwritten later. Recurrent updates wait in a list and enter the state
