@@ -46,11 +46,17 @@ its weights.
 ## Parallel chats
 
 `--parallel N` (1 to 64, default 1) lets N completions run at the same time. Each chat may get a
-slot with its own caches and states, about 175 MB. The slots are allocated at the start.
+slot with its own caches and states, about 200 MB. The slots are allocated at the start.
 
 - A chat that is alone keeps the session and decodes with drafts, as without the option.
 - When another request arrives, the chat moves to a slot after its current step and stays there
-  until it ends. Chats in slots decode one token each per shared step, without drafts.
+  until it ends.
+- A shared step runs the next token of every chat in a slot. With up to 8 chats it also runs
+  drafts: the drafter extends all chains together, one token per pass. The probability that a
+  chain is right must reach `0.2 + 0.05 n` with `n` chats for a draft to join, and 1.3 times that
+  for the chain to grow on. Lean accepts drafts with `verifyMtpDraft`, as for a single chat.
+- Rejected rows leave no trace: positions and pending updates count only accepted tokens, and the
+  rings of older convolution inputs are long enough that no row replaces one still in use.
 - A shared step starts when every chat in a slot has asked for its next token.
 - New prompts run on the session, one at a time. After each prompt chunk the slots get one step.
 - The lock is first come, first served, so no request waits for another one to finish unless
@@ -86,7 +92,7 @@ GPU: it checks that the attention kernel of prompt chunks (four query heads per 
 same bits as the usual one in 144 cases. `tests/cuda_experts.sh` does the same for the expert
 kernels of prompt chunks (up to 16 tokens per expert, two weight rows per thread) in 40 cases.
 `tests/cuda_parallel.sh` runs five chats at different
-positions for 20 steps and compares every output and state of the four slot kernels with the
+positions for 24 steps of 1 to 8 rows per chat, of which a part is rejected, and compares every output and state of the four slot kernels with the
 single-chat kernels. It does the same for a step of 64 rows through the hyper-connection kernels
 and checks that nothing is written past their buffer. CI runs none of the four. Other kernel evidence is recorded with
 each change.

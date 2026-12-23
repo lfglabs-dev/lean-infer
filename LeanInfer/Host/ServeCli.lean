@@ -64,7 +64,7 @@ def usage : String :=
   "[--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]\n" ++
   "--page-expert-banks requires --preload-limit-mib N (recommended >= 2048 MiB on Razr so bank 0 + bank 1 lm_head [1935 MiB] stay resident).\n" ++
   "When --cdsp is active without --preload-limit-mib or --paged-moe, defaults to 2048 MiB.\n" ++
-  "--parallel N (1 to 64) decodes up to N completions together; needs LINFER_CUDA_RESIDENT=1 and about 175 MB of GPU memory each.\n" ++
+  "--parallel N (1 to 64) decodes up to N completions together; needs LINFER_CUDA_RESIDENT=1 and about 200 MB of GPU memory each.\n" ++
   "Qwen4-35B-A3B requires --engram PATH.hqpage (full 20B shard)."
 
 /-- Open and probe CDSP. If `keepOpen = true`, returns `(some handle, some receipt)` so the runtime

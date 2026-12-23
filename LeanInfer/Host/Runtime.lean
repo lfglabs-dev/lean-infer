@@ -1303,13 +1303,13 @@ private def residentDraftFloor : Float := 0.5
 private def residentPositions : Nat := 2048
 
 /-- `generateTokens` on the CUDA session: greedy tokens, drafts accepted by `verifyMtpDraft` alone.
-    When other requests are present (`--parallel`), the chat moves to a slot for good and decodes without drafts. -/
+    When other requests are present (`--parallel`), the chat moves to a slot for good. -/
 private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (promptIds : Array Nat) (maxNewTokens mtpWidth : Nat)
     (isStop : Nat → Bool) (publish : Nat → Nat → IO Unit) : IO (List Nat × RuntimeGenStats) := do
   let width := if rt.hasMtp then max 1 (min mtpWidth mtpMaxTreeNodes) else 1
   let t0 ← IO.monoMsNow
   let crowded := (← residentCrowded 0) != 0
-  let first ← residentPrefill (u32ArrayToByteArray (promptIds.map (·.toUInt32))) (if width > 1 && !crowded then 1 else 0)
+  let first ← residentPrefill (u32ArrayToByteArray (promptIds.map (·.toUInt32))) (if width > 1 then 1 else 0)
   let t1 ← IO.monoMsNow
   let mut stats : RuntimeGenStats := {
     promptTokens := promptIds.size, emittedTokens := 0, prefillMs := t1 - t0
@@ -1321,34 +1321,37 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
   while !stopped && emitted.size < maxNewTokens do
     if (← slot?.get).isNone then
       if crowded || (← residentCrowded 0) != 0 then slot?.set (some (← residentMove 0))
-    if let some slot ← slot?.get then
-      let tok := (← residentStep slot anchor.toUInt32).toNat
-      stats := { stats with mtpSteps := stats.mtpSteps + 1 }
-      if isStop tok then stopped := true
-      else
-        emitted := emitted.push tok
-        anchor := tok
-      publish emitted.size ((← IO.monoMsNow) - t1)
-      continue
     -- The anchor sits at position `prompt + emitted - 1`; drafts must fit behind it.
     let room := residentPositions + 1 - promptIds.size - emitted.size
     let w := min (min width (maxNewTokens - emitted.size + 1)) (max 1 room)
     let mut chain : Array Nat := #[anchor]
-    let mut p : Float := 1.0
-    let mut drafting := true
-    while drafting && chain.size < w do
-      let r ← residentDraft chain.back!.toUInt32
-      stats := { stats with mtpDrafted := stats.mtpDrafted + 1 }
-      p := p * (Float32.ofBits (r >>> 32).toUInt32).toFloat
-      drafting := p ≥ residentDraftFloor
-      if p ≥ residentDraftFloor / 2 then chain := chain.push r.toUInt32.toNat
-    let ids ← residentVerify (u32ArrayToByteArray (chain.map (·.toUInt32))) 0
-    let target := (List.range chain.size).map fun i => (readU32LE ids (4 * i)).toNat
+    let mut target : List Nat := []
+    let place ← slot?.get
+    if let some slot := place then
+      let out ← residentStep slot anchor.toUInt32 w.toUInt32
+      let n := out.size / 8
+      let ids := (List.range (2 * n)).map fun i => (readU32LE out (4 * i)).toNat
+      chain := (ids.take n).toArray
+      target := ids.drop n
+      stats := { stats with mtpDrafted := stats.mtpDrafted + (readU32LE out (8 * n)).toNat }
+    else
+      let mut p : Float := 1.0
+      let mut drafting := true
+      while drafting && chain.size < w do
+        let r ← residentDraft chain.back!.toUInt32
+        stats := { stats with mtpDrafted := stats.mtpDrafted + 1 }
+        p := p * (Float32.ofBits (r >>> 32).toUInt32).toFloat
+        drafting := p ≥ residentDraftFloor
+        if p ≥ residentDraftFloor / 2 then chain := chain.push r.toUInt32.toNat
+      let ids ← residentVerify (u32ArrayToByteArray (chain.map (·.toUInt32))) 0
+      target := (List.range chain.size).map fun i => (readU32LE ids (4 * i)).toNat
     let tree : MtpTreeSpec :=
       { nodes := chain.size, parentIdx := (List.range chain.size).map fun i => i - 1 }
     let some r := verifyMtpDraft tree chain.toList target
       | throw (IO.userError "resident decode: malformed draft tree")
-    residentAccept r.emittedTokens.length.toUInt32
+    match place with
+    | some slot => residentKeep slot r.emittedTokens.length.toUInt32
+    | none => residentAccept r.emittedTokens.length.toUInt32
     stats := { stats with mtpSteps := stats.mtpSteps + 1, mtpAccepted := stats.mtpAccepted + r.emittedTokens.length - 1 }
     for tok in r.emittedTokens do
       if !stopped && emitted.size < maxNewTokens then

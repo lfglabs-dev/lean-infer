@@ -1,5 +1,5 @@
 /* Parallel chats on one GPU session (SPEC_CARDS/CUDA_RESIDENT.md). Every request runs its own loop in its own thread:
-   take the session, run the prompt, then either keep the session (alone, with drafts) or move to a slot and ask for one token at a time.
+   take the session, run the prompt, then either keep the session (alone) or move to a slot and ask for one step at a time.
    A shared step starts when every chat in a slot has asked, on the thread that asked last. All functions from s_chats on are called with the lock held.
    The lock is held during GPU work and is first come, first served: a plain mutex lets the thread that just ran a step take it again before a new request. */
 #ifndef LINFER_CUDA_SHARE_H
@@ -11,7 +11,7 @@ typedef struct {
     pthread_mutex_t mu; pthread_cond_t cv; uint64_t tail, head, news; // the lock: tickets given out and served; calls of s_tell. Guarded by mu
     LinferResident *r;                                                // this and all that follows, also inside r, is guarded by the lock
     int held, waiting; uint64_t steps;                        // the session has an owner; threads waiting for it; shared steps so far
-    struct { int asked, rc; int32_t tok, next; } c[RCHATS];
+    struct { int asked, rc; RAsk q; } c[RCHATS];
 } RShare;
 
 static inline void s_ticket(RShare *s) { const uint64_t t = s->tail++; while (s->head != t) pthread_cond_wait(&s->cv, &s->mu); }
@@ -36,24 +36,24 @@ static inline int s_move(RShare *s, int32_t *slot) { // the owner's chat goes to
 }
 static inline int s_drop(RShare *s, int slot) { const int rc = linfer_resident_drop(s->r, slot); if (!rc) s_tell(s); return rc; } // the others may now be complete
 static inline void s_run(RShare *s) { // one shared step for all chats, if all have asked
-    int32_t slot[RCHATS], tok[RCHATS], next[RCHATS]; int n = 0;
-    for (int i = 0; i < s->r->chats; ++i) if (s->r->chat[i].used) { if (!s->c[i].asked) return; slot[n] = i; tok[n++] = s->c[i].tok; }
+    RAsk q[RCHATS]; int n = 0;
+    for (int i = 0; i < s->r->chats; ++i) if (s->r->chat[i].used) { if (!s->c[i].asked) return; q[n++] = s->c[i].q; }
     if (!n) return;
-    const int rc = linfer_resident_shared(s->r, n, slot, tok, next);
-    for (int i = 0; i < n; ++i) { s->c[slot[i]].asked = 0; s->c[slot[i]].rc = rc; s->c[slot[i]].next = next[i]; }
+    const int rc = linfer_resident_shared(s->r, n, q);
+    for (int i = 0; i < n; ++i) { const int k = q[i].slot; s->c[k].asked = 0; s->c[k].rc = rc; s->c[k].q = q[i]; }
     ++s->steps; s_tell(s);
 }
-static inline int s_step(RShare *s, int slot, int32_t tok, int32_t *next) { // the greedy token after tok; a bad request fails alone
+static inline int s_step(RShare *s, int slot, int32_t tok, int width, RAsk *out) { // tok, up to width - 1 drafts and the greedy token after each; linfer_resident_keep must follow. A bad request fails alone
     LinferResident *r = s->r; r->bad = NULL; if (r->err[0]) return EIO;
-    if (slot < 0 || slot >= r->chats || !r->chat[slot].used || s->c[slot].asked) return EINVAL;
-    r->bad = tok < 0 || tok >= RVOCAB ? "token out of range" : r->chat[slot].pos >= RMAXPOS ? "context limit of 2048 tokens" : NULL; if (r->bad) return EINVAL;
-    s->c[slot].tok = tok; s->c[slot].asked = 1; s_run(s);
+    if (slot < 0 || slot >= r->chats || !r->chat[slot].used || s->c[slot].asked || width < 1 || width > RSTEP) return EINVAL;
+    r->bad = r->chat[slot].open ? "a step is still open" : tok < 0 || tok >= RVOCAB ? "token out of range" : r->chat[slot].pos > RMAXPOS - width ? "context limit of 2048 tokens" : NULL; if (r->bad) return EINVAL;
+    s->c[slot].q = (RAsk){ .slot = slot, .width = width, .tok = { tok } }; s->c[slot].asked = 1; s_run(s);
     while (s->c[slot].asked) {
         s_wait(s); if (!s->c[slot].asked) break;
         if (r->err[0]) { s->c[slot].asked = 0; return EIO; } // another thread's driver error; it tells when it gives back its slot or the session
         s_run(s);
     }
-    *next = s->c[slot].next; return s->c[slot].rc;
+    *out = s->c[slot].q; return s->c[slot].rc;
 }
 // Called between the chunks of a prompt: chats in slots get one step per chunk.
 static inline void s_between(void *p) { RShare *s = p; const uint64_t k = s->steps; while (s_chats(s) && s->steps == k && !s->r->err[0]) s_wait(s); }

@@ -129,8 +129,10 @@ template <int bits, int T> DEV void row_sum(const uint8_t *w, int groups, float 
 // Up to four matrices that share activations. Block = one 64-row tile row, up to 8 tokens, SEG segments.
 // Per-step values live in device memory so that a recorded graph can be replayed unchanged.
 struct Step { int pos, np, flush; }; // np updates are pending; flush folds them into the stored state
-// Parallel chats (kernels with PC = 1): row m of the step is the next token of chat rows[m].slot, and every state array holds one part per slot.
-struct Row { Step s; int slot; };
+// Parallel chats (kernels with PC = 1): row m of the step is a token of chat rows[m].slot, and every state array holds one part per slot.
+// The rows of one chat (its next token and drafts) follow each other: s.pos counts up, i = 0, 1, ..., and the first has their number in n, the others 0.
+struct Row { Step s; int slot, i, n; };
+enum { CR = 16, PR = 32 }; // rows of the rings that hold older inputs of the two convolutions: at least 3 + 8 and 9 + 8, so that no row, rejected or not, replaces one that this step or the next still reads
 enum { SPEND = 24 }; // pending updates kept per slot
 struct Job { Mat m; const QA *q; int qstride; float *y; int ystride; const Step *ring; }; // ring: y is offset by pos rows
 struct Jobs { int n, M; int first[5]; Job j[4]; };
@@ -364,7 +366,8 @@ enum { PU = 260 }; // floats per pending update: decay, 3 unused, k[128], d[128]
 template <int PC> __global__ void k_deltanet(const float *cv, const float *cw, const float *a, const float *b, const float *z,
                            const float *alog, const float *dtb, const float *nw, float *rec, float *pend, const Step *st, int defer, float *out, int M, float *hist) {
     const Row *w0 = (const Row *)st + blockIdx.y; const Step c0 = PC ? w0->s : *st; const int np = c0.np, flush = c0.flush, base = flush ? 0 : np;
-    if (PC) { const int y = blockIdx.y; cv += (size_t)y * HW; a += y * 32; b += y * 32; z += (size_t)y * 4096; out += (size_t)y * 4096; hist += (size_t)w0->slot * 4 * HW; rec += (size_t)w0->slot * 32 * 128 * 128; pend += (size_t)w0->slot * SPEND * 32 * PU; }
+    if (PC && !w0->n) return; // the block of a chat's first row runs all its rows
+    if (PC) { const int y = blockIdx.y; M = w0->n; cv += (size_t)y * HW; a += y * 32; b += y * 32; z += (size_t)y * 4096; out += (size_t)y * 4096; hist += (size_t)w0->slot * CR * HW; rec += (size_t)w0->slot * 32 * 128 * 128; pend += (size_t)w0->slot * SPEND * 32 * PU; }
     else cv += (size_t)c0.pos * HW;
     __shared__ float q[128], k[128], vv[128], part[4][128];
     int hv = blockIdx.x, hk = hv >> 1, j = threadIdx.x & 127, sg = threadIdx.x >> 7;
@@ -382,9 +385,10 @@ template <int PC> __global__ void k_deltanet(const float *cv, const float *cw, c
         if (sg < 3) {
             int ch = (sg == 0 ? hk * 128 : sg == 1 ? 2048 + hk * 128 : 4096 + hv * 128) + j;
             float s = 0.f;
-            if (PC) { // three older rows from the slot's ring of four, then the new one, which replaces the oldest; two heads share q and k, one of them stores
-                UNROLL for (int t = 0; t < 3; ++t) s += hist[(size_t)((c0.pos - 3 + t) & 3) * HW + ch] * cw[ch * 4 + t];
-                s += cv[ch] * cw[ch * 4 + 3]; if (sg == 2 || !(hv & 1)) hist[(size_t)(c0.pos & 3) * HW + ch] = cv[ch];
+            if (PC) { // older rows from this step or the slot's ring, then the new one, which is stored; two heads share q and k, one of them stores
+                const float x = cv[(size_t)m * HW + ch];
+                UNROLL for (int t = 0; t < 3; ++t) { const int o = m - 3 + t; s += (o < 0 ? hist[(size_t)((c0.pos + o) & (CR - 1)) * HW + ch] : cv[(size_t)o * HW + ch]) * cw[ch * 4 + t]; }
+                s += x * cw[ch * 4 + 3]; if (sg == 2 || !(hv & 1)) hist[(size_t)((c0.pos + m) & (CR - 1)) * HW + ch] = x;
             } else UNROLL for (int t = 0; t < 4; ++t) s += cv[(ptrdiff_t)(m - 3 + t) * HW + ch] * cw[ch * 4 + t];
             s *= sigm(s);
             (sg == 0 ? q : sg == 1 ? k : vv)[j] = s;
@@ -674,10 +678,10 @@ template <int PC> __global__ void k_ple_out(float *hy, const float *gv, const fl
     int id = blockIdx.x * blockDim.x + threadIdx.x, m = id / HW, c = id % HW;
     if (m >= M) return;
     float s = 0.f;
-    if (PC) { // as in k_deltanet, with a ring of 16 rows
-        const Row *w0 = (const Row *)st + m; hist += (size_t)w0->slot * 16 * HW + c; const float x = cv[(size_t)m * HW + c];
-        for (int t = 0; t < 3; ++t) s += hist[(size_t)((w0->s.pos - (3 - t) * 3) & 15) * HW] * cw[c * 4 + t];
-        s += x * cw[c * 4 + 3]; hist[(size_t)(w0->s.pos & 15) * HW] = x;
+    if (PC) { // as in k_deltanet
+        const Row *w0 = (const Row *)st + m; hist += (size_t)w0->slot * PR * HW + c; const float x = cv[(size_t)m * HW + c];
+        for (int t = 0; t < 3; ++t) { const int d = (3 - t) * 3; s += (w0->i < d ? hist[(size_t)((w0->s.pos - d) & (PR - 1)) * HW] : cv[(size_t)(m - d) * HW + c]) * cw[c * 4 + t]; }
+        s += x * cw[c * 4 + 3]; hist[(size_t)(w0->s.pos & (PR - 1)) * HW] = x;
     } else for (int t = 0; t < 4; ++t) s += cv[(ptrdiff_t)(m - (3 - t) * 3) * HW + c] * cw[c * 4 + t];
     hy[(size_t)m * HW + c] += gv[(size_t)m * HW + c] + s * sigm(s);
 }
