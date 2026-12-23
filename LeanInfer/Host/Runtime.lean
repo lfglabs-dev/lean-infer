@@ -317,6 +317,8 @@ structure Qwen4Runtime where
   profile?   : Option OpProfile := none
   /-- Weights, caches and states live on the CUDA device (`SPEC_CARDS/CUDA_RESIDENT.md`). -/
   resident   : Bool := false
+  /-- Tokens of all resident requests, which may run at the same time. -/
+  served?    : Option (IO.Ref Nat) := none
 
 instance : Inhabited Qwen4Runtime where
   default := {
@@ -659,6 +661,7 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
       let some path := engramPath? | throw (IO.userError "LINFER_CUDA_RESIDENT=1 requires --engram")
       residentOpen modelPath path (residentRope dims)
       residentOpened := true
+    let served? ← if resident then some <$> IO.mkRef 0 else pure none
     let cachedBanks ← enableExpertCaches dims tmap pagedBanks residentMiB expertCacheMiB preloadLimitMiB
     if expertCacheMiB > 0 && cachedBanks.isEmpty then
       IO.eprintln "[expert-cache] disabled (no eligible pair or insufficient budget)"
@@ -675,6 +678,7 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
       hasMtp := hasMtp
       smallCache := smalls
       resident := resident
+      served? := served?
     }
   catch e =>
     if residentOpened then
@@ -1298,12 +1302,14 @@ private def residentDraftFloor : Float := 0.5
 /-- Positions of a CUDA session (`RMAXPOS` in `cuda/resident.h`). -/
 private def residentPositions : Nat := 2048
 
-/-- `generateTokens` on the CUDA session: greedy tokens, drafts accepted by `verifyMtpDraft` alone. -/
-private def generateResident (rt : Qwen4Runtime) (promptIds : Array Nat) (maxNewTokens mtpWidth : Nat)
+/-- `generateTokens` on the CUDA session: greedy tokens, drafts accepted by `verifyMtpDraft` alone.
+    When other requests are present (`--parallel`), the chat moves to a slot for good and decodes without drafts. -/
+private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (promptIds : Array Nat) (maxNewTokens mtpWidth : Nat)
     (isStop : Nat → Bool) (publish : Nat → Nat → IO Unit) : IO (List Nat × RuntimeGenStats) := do
   let width := if rt.hasMtp then max 1 (min mtpWidth mtpMaxTreeNodes) else 1
   let t0 ← IO.monoMsNow
-  let first ← residentPrefill (u32ArrayToByteArray (promptIds.map (·.toUInt32))) (if width > 1 then 1 else 0)
+  let crowded := (← residentCrowded 0) != 0
+  let first ← residentPrefill (u32ArrayToByteArray (promptIds.map (·.toUInt32))) (if width > 1 && !crowded then 1 else 0)
   let t1 ← IO.monoMsNow
   let mut stats : RuntimeGenStats := {
     promptTokens := promptIds.size, emittedTokens := 0, prefillMs := t1 - t0
@@ -1313,6 +1319,17 @@ private def generateResident (rt : Qwen4Runtime) (promptIds : Array Nat) (maxNew
   let mut anchor := first.toNat
   let mut stopped := false
   while !stopped && emitted.size < maxNewTokens do
+    if (← slot?.get).isNone then
+      if crowded || (← residentCrowded 0) != 0 then slot?.set (some (← residentMove 0))
+    if let some slot ← slot?.get then
+      let tok := (← residentStep slot anchor.toUInt32).toNat
+      stats := { stats with mtpSteps := stats.mtpSteps + 1 }
+      if isStop tok then stopped := true
+      else
+        emitted := emitted.push tok
+        anchor := tok
+      publish emitted.size ((← IO.monoMsNow) - t1)
+      continue
     -- The anchor sits at position `prompt + emitted - 1`; drafts must fit behind it.
     let room := residentPositions + 1 - promptIds.size - emitted.size
     let w := min (min width (maxNewTokens - emitted.size + 1)) (max 1 room)
@@ -1342,6 +1359,18 @@ private def generateResident (rt : Qwen4Runtime) (promptIds : Array Nat) (maxNew
     publish emitted.size ((← IO.monoMsNow) - t1)
   return (emitted.toList, { stats with emittedTokens := emitted.size, decodeMs := (← IO.monoMsNow) - t1 })
 
+/-- `residentLoop` as owner of the session; gives back the session or the slot at the end, also after an error. -/
+private def generateResident (rt : Qwen4Runtime) (promptIds : Array Nat) (maxNewTokens mtpWidth : Nat)
+    (isStop : Nat → Bool) (publish : Nat → Nat → IO Unit) : IO (List Nat × RuntimeGenStats) := do
+  let slot? ← IO.mkRef none
+  residentTake 0
+  try
+    residentLoop slot? rt promptIds maxNewTokens mtpWidth isStop publish
+  finally
+    match ← slot?.get with
+    | some slot => residentDrop slot
+    | none => residentRelease 0
+
 /-- Prefill `promptIds` in `prefillChunk` batches, then decode up to `maxNewTokens` using
     lossless `blk.40` MTP speculative tree verification (`mtpWidth = 1..8`). -/
 def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens : Nat)
@@ -1360,11 +1389,18 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
   if publishTelemetry then
     telemetrySet 1 0 prevTelem.tokensGenerated.toUInt32
   if rt.resident then
+    let served ← match rt.served? with
+      | some r => pure r
+      | none => IO.mkRef prevTelem.tokensGenerated
+    let counted ← IO.mkRef 0
+    let total (n : Nat) : IO Nat := do
+      let old ← counted.modifyGet fun k => (k, n)
+      served.modifyGet fun k => (k + n - old, k + n - old)
     let result ← rt.generateResident pIds maxNewTokens mtpWidth isStop fun n ms => do
       if publishTelemetry then
-        telemetrySet 2 (decodeRateTenths n ms).toUInt32 (prevTelem.tokensGenerated + n).toUInt32
+        telemetrySet 2 (decodeRateTenths n ms).toUInt32 (← total n).toUInt32
     if publishTelemetry then
-      telemetrySet 0 0 (prevTelem.tokensGenerated + result.1.length).toUInt32
+      telemetrySet 0 0 (← total result.1.length).toUInt32
     return result
   let t0 ← IO.monoMsNow
   let mut cache := Qwen4CacheState.empty d

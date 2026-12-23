@@ -105,9 +105,10 @@ target linfer_host_shim_o pkg : FilePath := do
     let moe ← inputTextFile <| pkg.dir / "cuda" / "moe.h"
     let gen := pkg.buildDir / "cuda"
     let resident ← inputTextFile <| pkg.dir / "cuda" / "resident.h"
+    let share ← inputTextFile <| pkg.dir / "cuda" / "share.h"
     let residentPtx ← inputTextFile <| gen / "linfer_resident_ptx.h"
     let ptx ← inputTextFile <| gen / "linfer_cuda_ptx.h"
-    let src := (src.zipWith (fun src _ => src) resident).zipWith (fun src _ => src) residentPtx
+    let src := ((src.zipWith (fun src _ => src) resident).zipWith (fun src _ => src) share).zipWith (fun src _ => src) residentPtx
     let deps := ((src.zipWith (fun src _ => src) driver).zipWith (fun src _ => src) dispatch)
     buildO oFile ((deps.zipWith (fun src _ => src) moe).zipWith (fun src _ => src) ptx) #["-I", leanIncludeDir.toString]
       (flags ++ #["-DLINFER_ENABLE_CUDA", "-I", gen.toString]) "cc"

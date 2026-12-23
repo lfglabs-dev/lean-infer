@@ -44,7 +44,7 @@ __device__ __forceinline__ float log1pf(float x) {
 // 64 rows x 64 columns per tile, 8*bits bytes per row, then 64 binary16 row scales.
 #define DEV __device__ __forceinline__
 #define UNROLL _Pragma("unroll") // Clang otherwise keeps small arrays that a loop indexes in local memory
-enum { H = 2048, HC = 4, HW = 8192, NE = 256, TK = 8, EI = 512, MAXM = 128, TB = 8 };
+enum { H = 2048, HC = 4, HW = 8192, NE = 256, TK = 8, EI = 512, MAXM = 128, TB = 8, MAXPOS = 2048 };
 
 DEV int dp4_us(unsigned a, unsigned b, int c) { int r; asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c)); return r; }
 DEV int dp4_ss1(unsigned x) { int r; asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(x), "r"(0x01010101), "r"(0)); return r; }
@@ -129,6 +129,9 @@ template <int bits, int T> DEV void row_sum(const uint8_t *w, int groups, float 
 // Up to four matrices that share activations. Block = one 64-row tile row, up to 8 tokens, SEG segments.
 // Per-step values live in device memory so that a recorded graph can be replayed unchanged.
 struct Step { int pos, np, flush; }; // np updates are pending; flush folds them into the stored state
+// Parallel chats (kernels with PC = 1): row m of the step is the next token of chat rows[m].slot, and every state array holds one part per slot.
+struct Row { Step s; int slot; };
+enum { SPEND = 24 }; // pending updates kept per slot
 struct Job { Mat m; const QA *q; int qstride; float *y; int ystride; const Step *ring; }; // ring: y is offset by pos rows
 struct Jobs { int n, M; int first[5]; Job j[4]; };
 // NT tokens per block, fixed at compile time so accumulators stay in registers.
@@ -358,9 +361,11 @@ __global__ void k_inject(float *hy, const float *br, const float *inj, int M) {
 // appended to pend and rec stays behind, so rejecting draft tokens only lowers the pending count and
 // the 2 MB state is written only on a flush. The arithmetic does not depend on when flushes happen.
 enum { PU = 260 }; // floats per pending update: decay, 3 unused, k[128], d[128]
-__global__ void k_deltanet(const float *cv, const float *cw, const float *a, const float *b, const float *z,
-                           const float *alog, const float *dtb, const float *nw, float *rec, float *pend, const Step *st, int defer, float *out, int M) {
-    const int np = st->np, flush = st->flush, base = flush ? 0 : np; cv += (size_t)st->pos * HW;
+template <int PC> __global__ void k_deltanet(const float *cv, const float *cw, const float *a, const float *b, const float *z,
+                           const float *alog, const float *dtb, const float *nw, float *rec, float *pend, const Step *st, int defer, float *out, int M, float *hist) {
+    const Row *w0 = (const Row *)st + blockIdx.y; const Step c0 = PC ? w0->s : *st; const int np = c0.np, flush = c0.flush, base = flush ? 0 : np;
+    if (PC) { const int y = blockIdx.y; cv += (size_t)y * HW; a += y * 32; b += y * 32; z += (size_t)y * 4096; out += (size_t)y * 4096; hist += (size_t)w0->slot * 4 * HW; rec += (size_t)w0->slot * 32 * 128 * 128; pend += (size_t)w0->slot * SPEND * 32 * PU; }
+    else cv += (size_t)c0.pos * HW;
     __shared__ float q[128], k[128], vv[128], part[4][128];
     int hv = blockIdx.x, hk = hv >> 1, j = threadIdx.x & 127, sg = threadIdx.x >> 7;
     float r[32];
@@ -377,7 +382,10 @@ __global__ void k_deltanet(const float *cv, const float *cw, const float *a, con
         if (sg < 3) {
             int ch = (sg == 0 ? hk * 128 : sg == 1 ? 2048 + hk * 128 : 4096 + hv * 128) + j;
             float s = 0.f;
-            UNROLL for (int t = 0; t < 4; ++t) s += cv[(ptrdiff_t)(m - 3 + t) * HW + ch] * cw[ch * 4 + t];
+            if (PC) { // three older rows from the slot's ring of four, then the new one, which replaces the oldest; two heads share q and k, one of them stores
+                UNROLL for (int t = 0; t < 3; ++t) s += hist[(size_t)((c0.pos - 3 + t) & 3) * HW + ch] * cw[ch * 4 + t];
+                s += cv[ch] * cw[ch * 4 + 3]; if (sg == 2 || !(hv & 1)) hist[(size_t)(c0.pos & 3) * HW + ch] = cv[ch];
+            } else UNROLL for (int t = 0; t < 4; ++t) s += cv[(ptrdiff_t)(m - 3 + t) * HW + ch] * cw[ch * 4 + t];
             s *= sigm(s);
             (sg == 0 ? q : sg == 1 ? k : vv)[j] = s;
             part[sg][j] = s * s;
@@ -414,10 +422,10 @@ __global__ void k_deltanet(const float *cv, const float *cw, const float *a, con
 DEV float inv_freq(int k) { return expf(-(float)(2 * k) / 64.f * 16.11809565f); }
 // k: normalize and rotate, write K and V rows at pos. One block per (token, kv head), 256 threads.
 // cos and sin of position / 1e7^(2k/64), k = 0..31
-__global__ void k_kv(const float *kr, const float *vr, const float *kn, float *Kc, float *Vc, const Step *st, const float2 *rope) {
-    const int pos = st->pos;
+template <int PC> __global__ void k_kv(const float *kr, const float *vr, const float *kn, float *Kc, float *Vc, const Step *st, const float2 *rope) {
     __shared__ float x[256], ss[256];
     int m = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
+    const Row *w0 = (const Row *)st + m; const int pos = PC ? w0->s.pos : st->pos + m; const size_t part = PC ? (size_t)w0->slot * MAXPOS : 0;
     float v = kr[(size_t)m * 512 + h * 256 + i];
     ss[i] = v * v;
     __syncthreads();
@@ -426,18 +434,17 @@ __global__ void k_kv(const float *kr, const float *vr, const float *kn, float *K
     x[i] = v;
     __syncthreads();
     if (i < 64) {
-        const float2 w = rope[(pos + m) * 32 + (i & 31)]; const float c = w.x, s = w.y;
+        const float2 w = rope[pos * 32 + (i & 31)]; const float c = w.x, s = w.y;
         v = i < 32 ? x[i] * c - x[i + 32] * s : x[i] * c + x[i - 32] * s;
     }
-    size_t o = ((size_t)(pos + m) * 2 + h) * 256 + i;
+    size_t o = ((part + pos) * 2 + h) * 256 + i;
     Kc[o] = v; Vc[o] = vr[(size_t)m * 512 + h * 256 + i];
 }
 // One block per (query head, token). All positions < pos+m+1 are visible (valid up to the index budget).
-enum { MAXPOS = 2048 };
-__global__ void k_attn(const float *qg, const float *qn, const float *Kc, const float *Vc, float *out, const Step *st, int off, const float2 *rope) {
-    const int pos = st->pos + off;
+template <int PC> __global__ void k_attn(const float *qg, const float *qn, const float *Kc, const float *Vc, float *out, const Step *st, int off, const float2 *rope) {
     __shared__ float q[256], ss[256], sc[MAXPOS];
-    int hq = blockIdx.x, m = blockIdx.y, i = threadIdx.x, L = pos + m + 1, hk = hq >> 3;
+    int hq = blockIdx.x, m = blockIdx.y, i = threadIdx.x, hk = hq >> 3;
+    const Row *w0 = (const Row *)st + m; const int pos = PC ? w0->s.pos : st->pos + off + m, L = pos + 1; if (PC) { const size_t part = (size_t)w0->slot * MAXPOS * 512; Kc += part; Vc += part; }
     const float *qr = qg + ((size_t)m * 16 + hq) * 512;
     float v = qr[i];
     ss[i] = v * v;
@@ -446,7 +453,7 @@ __global__ void k_attn(const float *qg, const float *qn, const float *Kc, const 
     q[i] = v = v / sqrtf(ss[0] / 256.f + 1e-6f) * (1.f + qn[i]);
     __syncthreads();
     if (i < 64) {
-        const float2 w = rope[(pos + m) * 32 + (i & 31)]; const float c = w.x, s = w.y;
+        const float2 w = rope[pos * 32 + (i & 31)]; const float c = w.x, s = w.y;
         v = i < 32 ? q[i] * c - q[i + 32] * s : q[i] * c + q[i - 32] * s;
     }
     __syncthreads();
@@ -662,12 +669,16 @@ __global__ void k_ple_gate(const float *kn, const float *qn, const float *v, flo
     for (int i = 0; i < 8; ++i) gv[(size_t)s * H + 8 * t + i] = w * v[(size_t)(s / HC) * H + 8 * t + i];
 }
 // Dilated causal convolution (kernel 4, dilation 3) over the ring row cv, then hy += gv + silu(conv).
-__global__ void k_ple_out(float *hy, const float *gv, const float *cv, const float *cw, int M, const Step *st) {
-    cv += (size_t)st->pos * HW;
+template <int PC> __global__ void k_ple_out(float *hy, const float *gv, const float *cv, const float *cw, int M, const Step *st, float *hist) {
+    if (!PC) cv += (size_t)st->pos * HW;
     int id = blockIdx.x * blockDim.x + threadIdx.x, m = id / HW, c = id % HW;
     if (m >= M) return;
     float s = 0.f;
-    for (int t = 0; t < 4; ++t) s += cv[(ptrdiff_t)(m - (3 - t) * 3) * HW + c] * cw[c * 4 + t];
+    if (PC) { // as in k_deltanet, with a ring of 16 rows
+        const Row *w0 = (const Row *)st + m; hist += (size_t)w0->slot * 16 * HW + c; const float x = cv[(size_t)m * HW + c];
+        for (int t = 0; t < 3; ++t) s += hist[(size_t)((w0->s.pos - (3 - t) * 3) & 15) * HW] * cw[c * 4 + t];
+        s += x * cw[c * 4 + 3]; hist[(size_t)(w0->s.pos & 15) * HW] = x;
+    } else for (int t = 0; t < 4; ++t) s += cv[(ptrdiff_t)(m - (3 - t) * 3) * HW + c] * cw[c * 4 + t];
     hy[(size_t)m * HW + c] += gv[(size_t)m * HW + c] + s * sigm(s);
 }
 __global__ void k_argmax(const float *lg, int V, int *out, float *prob) { // 512 threads, one block per row
@@ -840,3 +851,11 @@ template __global__ void k_expertw<2, 4>(const uint8_t *, size_t, int, int, floa
 template __global__ void k_expertw<2, 2>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
 template __global__ void k_expertw<3, 4>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
 template __global__ void k_expertw<3, 2>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
+template __global__ void k_kv<0>(const float *, const float *, const float *, float *, float *, const Step *, const float2 *);
+template __global__ void k_attn<0>(const float *, const float *, const float *, const float *, float *, const Step *, int, const float2 *);
+template __global__ void k_deltanet<0>(const float *, const float *, const float *, const float *, const float *, const float *, const float *, const float *, float *, float *, const Step *, int, float *, int, float *);
+template __global__ void k_ple_out<0>(float *, const float *, const float *, const float *, int, const Step *, float *);
+template __global__ void k_kv<1>(const float *, const float *, const float *, float *, float *, const Step *, const float2 *);
+template __global__ void k_attn<1>(const float *, const float *, const float *, const float *, float *, const Step *, int, const float2 *);
+template __global__ void k_deltanet<1>(const float *, const float *, const float *, const float *, const float *, const float *, const float *, const float *, float *, float *, const Step *, int, float *, int, float *);
+template __global__ void k_ple_out<1>(float *, const float *, const float *, const float *, int, const Step *, float *);

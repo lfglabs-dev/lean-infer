@@ -14,7 +14,7 @@ int main(void) {
     RDRIVER(X)
 #undef X
     DO(cuInit(0)); DO(cuDeviceGet(&dev, 0)); DO(cuCtxCreate_v2(&r->ctx, 0, dev)); r_kernels(r); CHECK(!r->err[0]); DO(cuStreamCreate(&r->s, 0));
-    const size_t out = (size_t)HITS * RH, wmax = (size_t)E * 512 * 1664, qn = (size_t)HITS * 32 * RQA; uint8_t *w = malloc(wmax), *q = malloc(qn); float *a = malloc(4 * out), *b = malloc(4 * out); int32_t sel[HITS]; CHECK(w && q && a && b);
+    const size_t out = (size_t)HITS * RH, wmax = (size_t)E * 512 * 1664, qn = (size_t)HITS * 32 * RQA; uint8_t *w = malloc(wmax), *q = malloc(qn); float *a = malloc(4 * out), *b = malloc(4 * out); int32_t sel[HITS] = { 0 }; CHECK(w && q && a && b);
     Dev W = r_new(r, wmax), Q = r_new(r, qn), S = r_new(r, sizeof sel), T = r_new(r, 4 * RGI * 18), Y = r_new(r, 4 * out); CHECK(!r->err[0]);
     for (size_t i = 0; i < qn / RQA; ++i) { uint8_t *p = q + i * RQA; for (int k = 0; k < 128; ++k) p[k] = (uint8_t)rnd(); const float f[4] = { (float)(1 + rnd() % 1000) / 999, 0, 1, 0 }; memcpy(p + 128, f, 16); const int32_t sum = (int)(rnd() % 8001) - 4000; memcpy(p + 132, &sum, 4); }
     DO(cuMemcpyHtoD_v2(Q, q, qn));
