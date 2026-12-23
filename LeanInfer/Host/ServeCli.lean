@@ -57,13 +57,14 @@ def defaultCdspUri : String :=
   "file:///liblinfer_cdsp_skel.so?linfer_cdsp_skel_handle_invoke&_modver=1.0&_dom=cdsp"
 
 def usage : String :=
-  "Usage: linfer-serve [--host H] [--port N] [--mtp-width W] [--prefix-entries N] [--max-requests N] " ++
+  "Usage: linfer-serve [--host H] [--port N] [--mtp-width W] [--parallel N] [--prefix-entries N] [--max-requests N] " ++
   "[--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH] [--engram PATH] " ++
   "[--paged-moe | --page-expert-banks] [--preload-limit-mib N [--expert-cache-mib N]] " ++
   "[--op-profile NEW_FILE] [--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N] [--ppl-trace NEW_DIR]] " ++
   "[--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]\n" ++
   "--page-expert-banks requires --preload-limit-mib N (recommended >= 2048 MiB on Razr so bank 0 + bank 1 lm_head [1935 MiB] stay resident).\n" ++
   "When --cdsp is active without --preload-limit-mib or --paged-moe, defaults to 2048 MiB.\n" ++
+  "--parallel N (1 to 64) decodes up to N completions together; needs LINFER_CUDA_RESIDENT=1 and about 175 MB of GPU memory each.\n" ++
   "Qwen4-35B-A3B requires --engram PATH.hqpage (full 20B shard)."
 
 /-- Open and probe CDSP. If `keepOpen = true`, returns `(some handle, some receipt)` so the runtime
@@ -178,6 +179,8 @@ def main (args : List String) : IO UInt32 := do
     | .ok n => pure n | .error msg => IO.eprintln msg; return 1
   let maxReq ← match argNat? args "--max-requests" 0 with
     | .ok n => pure n | .error msg => IO.eprintln msg; return 1
+  let parallel ← match argNat? args "--parallel" 1 with
+    | .ok n => pure n | .error msg => IO.eprintln msg; return 1
   let pplMaxTok ← match argNat? args "--ppl-max-tokens" 0 with
     | .ok n => pure n | .error msg => IO.eprintln msg; return 1
   let pplWin ← match argNat? args "--ppl-window" 512 with
@@ -196,6 +199,10 @@ def main (args : List String) : IO UInt32 := do
     IO.eprintln "[linfer-serve] port out of range"; return 1
   if width < 1 || width > 8 then
     IO.eprintln "[linfer-serve] mtp-width must be between 1 and 8"; return 1
+  if parallel < 1 || parallel > 64 then
+    IO.eprintln "[linfer-serve] parallel must be between 1 and 64"; return 1
+  if parallel > 1 && (modelPath?.isNone || maxReq > 0 || pplPath?.isSome || tuneOut?.isSome) then
+    IO.eprintln "[linfer-serve] --parallel requires --model and excludes --max-requests, --ppl-eval and --tune-out"; return 1
   if (pplPath?.isSome || tuneOut?.isSome) && modelPath?.isNone then
     IO.eprintln "[linfer-serve] --ppl-eval / --tune-out requires --model"; return 1
 
@@ -278,9 +285,13 @@ def main (args : List String) : IO UInt32 := do
           IO.eprintln s!"[linfer-serve] tune-out wrote {outJsonPath} but no run passed safety gate"
           return 1
 
+      if parallel > 1 then
+        if !(rt?.any (·.resident)) then
+          IO.eprintln "[linfer-serve] --parallel requires LINFER_CUDA_RESIDENT=1"; return 1
+        residentChats parallel.toUInt32
       IO.println s!"[linfer-serve] {host}:{port} model={serveModelId} mtp_width={width} model_ready={rt?.isSome}"
       let bound ← serveBound host port.toUInt16
-        { prefixEntries := entries, mtpWidth := width, cdspProbe := probe?, tokenizer := tok?, runtime := rt? } maxReq
+        { prefixEntries := entries, mtpWidth := width, cdspProbe := probe?, tokenizer := tok?, runtime := rt?, parallel := parallel } maxReq
       IO.println s!"[linfer-serve] served on {bound}"
       saveProfile
       return 0

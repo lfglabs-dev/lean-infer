@@ -1,0 +1,64 @@
+/* The state kernels of parallel chats (one row per chat, one state slot each) against the single-chat kernels on a GPU: same bits in every output and state. No model. */
+#include "../cuda/resident.h"
+#include <math.h>
+
+static LinferResident *r;
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s [%s]\n", __FILE__, __LINE__, #x, r ? r->err : ""); exit(1); } } while (0)
+#define DO(call) CHECK(!r->call)
+enum { CHATS = 5, STEPS = 20, PMAX = 1900, REC = 32 * 128 * 128, PEND = RSPEND * 32 * RPU, KV = RMAXPOS * 512 };
+static const int start[CHATS] = { 0, 1, 5, 130, PMAX - STEPS }, pending[CHATS] = { 0, 3, 16, 9, 15 }, slot[CHATS] = { 3, 0, 6, 1, 4 };
+static uint64_t state = 88172645463325252ull; static float rnd(void) { state ^= state << 13; state ^= state >> 7; state ^= state << 17; return (float)((int)(state >> 40) - (1 << 23)) / (1 << 23); }
+static float *host; static Dev fill(size_t n) { Dev d = r_new(r, n * 4); CHECK(!r->err[0]); for (size_t i = 0; i < n; ++i) host[i] = rnd(); DO(cuMemcpyHtoD_v2(d, host, n * 4)); return d; }
+static void copy(Dev to, Dev from, size_t n) { DO(cuMemcpyDtoDAsync_v2(to, from, n * 4, r->s)); }
+static float x[32 * 128 * 128 * 2], y[32 * 128 * 128 * 2];
+static int differ(Dev a, Dev b, size_t n) { CHECK(n <= sizeof x / 4); DO(cuStreamSynchronize(r->s)); DO(cuMemcpyDtoH_v2(x, a, n * 4)); DO(cuMemcpyDtoH_v2(y, b, n * 4)); int finite = 1; for (size_t i = 0; i < n; ++i) finite &= isfinite(x[i]) != 0; CHECK(finite); return memcmp(x, y, n * 4) != 0; }
+
+int main(void) {
+    r = calloc(1, sizeof *r); CHECK(r); int dev, wrong = 0, cases = 0; CHECK(r->lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL));
+#define X(name, args) CHECK(*(void **)&r->name = dlsym(r->lib, #name));
+    RDRIVER(X)
+#undef X
+    DO(cuInit(0)); DO(cuDeviceGet(&dev, 0)); DO(cuCtxCreate_v2(&r->ctx, 0, dev)); r_kernels(r); CHECK(!r->err[0]); DO(cuStreamCreate(&r->s, 0)); CHECK(host = malloc((size_t)(RMAXPOS + 9) * RHW * 4));
+    /* weights and the inputs of one step, a row per chat */
+    Dev cw = fill(4 * RHW), pcw = fill(4 * RHW), alog = fill(32), dtb = fill(32), dn = fill(128), kn = fill(256), qn = fill(256), rope = fill((RMAXPOS + 64) * 64);
+    Dev qkv = fill(CHATS * RHW), a = fill(CHATS * 32), b = fill(CHATS * 32), z = fill(CHATS * 4096), kr = fill(CHATS * 512), vr = fill(CHATS * 512), qg = fill(CHATS * RHW), gv = fill(CHATS * RHW), eng = fill(CHATS * RHW), hy = fill(CHATS * RHW), hy1 = r_new(r, CHATS * RHW * 4), hyp = r_new(r, CHATS * RHW * 4);
+    Dev out1 = r_new(r, CHATS * 4096 * 4), outp = r_new(r, CHATS * 4096 * 4), st = r_new(r, sizeof(RStep)), row = r_new(r, CHATS * sizeof(RRow));
+    /* single-chat states and the same states in slots of a larger allocation */
+    enum { SLOTS = 7 }; Dev rec[CHATS], pend[CHATS], K[CHATS], V[CHATS], cv = fill((RMAXPOS + 3) * RHW), ple = fill((RMAXPOS + 9) * RHW), cvs[CHATS], ples[CHATS];
+    Dev crec = fill(SLOTS * REC), cpend = fill(SLOTS * PEND), cK = r_new(r, (size_t)SLOTS * KV * 4), cV = r_new(r, (size_t)SLOTS * KV * 4), ccv = fill(SLOTS * 4 * RHW), cple = fill(SLOTS * 16 * RHW); int np[CHATS];
+    for (int c = 0; c < CHATS; ++c) { const uint64_t o = (uint64_t)slot[c] * 4; const int p = start[c]; np[c] = pending[c];
+        rec[c] = fill(REC); pend[c] = fill(PEND); K[c] = fill(KV); V[c] = fill(KV); cvs[c] = r_new(r, (STEPS + 3) * RHW * 4); ples[c] = r_new(r, (STEPS + 9) * RHW * 4); CHECK(!r->err[0]); /* only the rows from the start position on */
+        copy(cvs[c], cv + p * (uint64_t)RHW * 4, 3 * RHW); copy(ples[c], ple + p * (uint64_t)RHW * 4, 9 * RHW);
+        copy(crec + o * REC, rec[c], REC); copy(cpend + o * PEND, pend[c], PEND); copy(cK + o * KV, K[c], KV); copy(cV + o * KV, V[c], KV);
+        for (int i = 0; i < 3; ++i) copy(ccv + (o * 4 + ((p - 3 + i) & 3) * 4) * RHW, cvs[c] + i * RHW * 4, RHW);
+        for (int i = 0; i < 9; ++i) copy(cple + (o * 16 + ((p - 9 + i) & 15) * 4) * RHW, ples[c] + i * RHW * 4, RHW); }
+    int32_t M = CHATS, one = 1, zero = 0; Dev none = 0;
+    for (int s = 0; s < STEPS; ++s) {
+        RRow w[CHATS]; for (int c = 0; c < CHATS; ++c) w[c] = (RRow){ { start[c] + s, np[c], np[c] >= RPEND }, slot[c] };
+        copy(hy1, hy, CHATS * RHW); copy(hyp, hy, CHATS * RHW); DO(cuMemcpyHtoD_v2(row, w, sizeof w));
+        r_go(r, RK_kvp, M, 2, 256, (void *[]){ &kr, &vr, &kn, &cK, &cV, &row, &rope });
+        r_go(r, RK_ple_outp, M * RHW / 256, 1, 256, (void *[]){ &hyp, &gv, &eng, &pcw, &M, &row, &cple });
+        for (int k = 0; k < 2; ++k) { /* attention, then the recurrent layer */
+            if (k) r_go(r, RK_deltanetp, 32, M, 512, (void *[]){ &qkv, &cw, &a, &b, &z, &alog, &dtb, &dn, &crec, &cpend, &row, &one, &outp, &one, &ccv });
+            else r_go(r, RK_attnp, 16, M, 256, (void *[]){ &qg, &qn, &cK, &cV, &outp, &row, &zero, &rope });
+            for (int c = 0; c < CHATS; ++c) {
+#define ROW(d, n) &(Dev){ d + (uint64_t)c * (n) * 4 }
+                DO(cuStreamSynchronize(r->s)); DO(cuMemcpyHtoD_v2(st, &w[c].s, sizeof(RStep))); const Dev o = out1 + (uint64_t)c * 4096 * 4;
+                if (!k) { r_go(r, RK_kv, 1, 2, 256, (void *[]){ ROW(kr, 512), ROW(vr, 512), &kn, K + c, V + c, &st, &rope });
+                    r_go(r, RK_attn, 16, 1, 256, (void *[]){ ROW(qg, RHW), &qn, K + c, V + c, (void *)&o, &st, &zero, &rope });
+                    Dev t = ples[c] + (s + 9) * RHW * 4, base = t - (uint64_t)w[c].s.pos * RHW * 4; copy(t, eng + c * RHW * 4, RHW); /* the kernel adds pos rows */
+                    r_go(r, RK_ple_out, RHW / 256, 1, 256, (void *[]){ ROW(hy1, RHW), ROW(gv, RHW), &base, &pcw, &one, &st, &none });
+                } else { Dev t = cvs[c] + (s + 3) * RHW * 4, base = t - (uint64_t)w[c].s.pos * RHW * 4; copy(t, qkv + c * RHW * 4, RHW);
+                    r_go(r, RK_deltanet, 32, 1, 512, (void *[]){ &base, &cw, ROW(a, 32), ROW(b, 32), ROW(z, 4096), &alog, &dtb, &dn, rec + c, pend + c, &st, &one, (void *)&o, &one, &none }); }
+                CHECK(!r->err[0]);
+            }
+            ++cases; if (differ(out1, outp, CHATS * 4096)) { ++wrong; printf("step %d: %s outputs differ\n", s, k ? "recurrent" : "attention"); }
+        }
+        ++cases; if (differ(hy1, hyp, CHATS * RHW)) { ++wrong; printf("step %d: Engram outputs differ\n", s); }
+        for (int c = 0; c < CHATS; ++c) np[c] = (np[c] >= RPEND ? 0 : np[c]) + 1;
+        copy(qkv, z, RHW); copy(a, dtb, 32); copy(z, qg, 4096); copy(qkv + s % CHATS * RHW * 4, out1, 4096); copy(eng, hy1, RHW); copy(kr + s % CHATS * 2048, out1, 512); /* new inputs */
+    }
+    for (int c = 0; c < CHATS; ++c) { const uint64_t o = (uint64_t)slot[c] * 4; cases += 4; wrong += differ(rec[c], crec + o * REC, REC) + differ(pend[c], cpend + o * PEND, np[c] * 32 * RPU) + differ(K[c], cK + o * KV, (start[c] + STEPS) * 512) + differ(V[c], cV + o * KV, (start[c] + STEPS) * 512); }
+    free(host); CHECK(!linfer_resident_close(r)); r = NULL;
+    printf("cuda parallel chats: %d of %d comparisons differ\n", wrong, cases); return wrong != 0;
+}
