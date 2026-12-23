@@ -17,6 +17,7 @@ the host shim, and the `LINFER_RESIDENT` switch. The session logic in Lean is sh
 | `LINFER_VULKAN_CACHE_MIB` | expert cache, 384 to 2047, default 1024 |
 | `LINFER_VULKAN_DRIVER` | loader or driver library, default `libvulkan.so.1`. The first device it reports is used |
 | `LINFER_VULKAN_QUEUE_AHEAD` | `1` turns on queue-ahead, below. Default `0` |
+| `LINFER_VULKAN_PREFETCH` | `1` reads experts before they are asked for, below. Default `0` |
 
 There is no fallback to the CPU. A failed driver call, a failed read or a memory stop ends
 the session: the first cause is kept, reported by every later call, and the GPU memory is
@@ -45,6 +46,14 @@ Vulkan specification**: VUID-vkSetEvent-event-09543 forbids the host to set an e
 pending command buffer waits for. It is therefore off by default and refused on every driver but
 Mesa's Adreno driver, which implements the wait as a memory poll. If the process
 is killed in the middle of a step, the GPU waits until the kernel driver resets it.
+
+**Prefetch** guesses experts in verify steps, not in prompts or drafts. From layer 1 on, the state
+that enters layer `l` also goes through the router paths of layers `l` and `l + 1`, with the
+high four bits of their `mhc.down` matrices. Per token, the best eight of the first guess and
+the best six of the second are read while the CPU waits for the real router logits, two experts at
+a time. A guess only decides what is in the cache: the experts that run are always
+chosen by the exact router, and a layer waits for all of its own. Wrong guesses cost flash reads
+and may evict an expert that is needed later.
 
 **Output head.** The 8-bit output matrix is stored with the high four bits of its weights
 apart from the low four, plus one rounded-up norm per row and group for the part that the high bits
@@ -92,7 +101,7 @@ The shaders, the GLSL compiler, the driver and the address arithmetic are truste
 bound of the output head and its margin for rounding are part of the shaders. No
 Lean theorem covers any of this. The output is **not bit-identical to the CPU or CUDA
 engine**: rounding differs. Within this engine, the text must not depend on the draft width,
-on the cache size or on rejected drafts.
+on the cache size, on prefetch or on rejected drafts.
 
 `tests/vulkan_resident.sh` runs the host side under ASan and UBSan against a scripted driver:
 malformed containers, wrong shapes, direct reads, reads that never finish, eviction, routing with NaN

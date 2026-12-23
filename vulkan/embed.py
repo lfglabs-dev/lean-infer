@@ -16,7 +16,7 @@ MODULES = [(k, ["-DK_EXPERT", "-DSEG=4", f"-DXB={k[6:]}u"] if k.startswith("expe
 MODULES += [(f"gemm_{b}_{s}_{n}", ["-DK_GEMM", f"-DBITS={b}", f"-DSEG={s}", f"-DNT={n}"])
             for b in (4, 8) for s in (1, 4, 8) for n in (1, 2, 3, 4, 8)]
 MODULES += [(f"split_{h}_{s}_{n}", ["-DK_GEMM", "-DBITS=4", f"-DHALF={h}", f"-DSEG={s}", f"-DNT={n}"])
-            for h in (1, 2) for s in (1,) for n in (1, 2, 3, 4, 8)]
+            for h in (1, 2) for s in (1, 8) for n in (1, 2, 3, 4, 8)]
 MODULES += [(f"hscan_{n}", ["-DK_HSCAN", f"-DNT={n}"]) for n in (1, 2, 3, 4, 8)]
 
 

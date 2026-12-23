@@ -16,7 +16,7 @@ typedef struct {
     int fd, inflight, queued, dead, stuck; char err[96]; // first error; no further read is started. dead: the kernel refuses calls; stuck: and it kept reads that never finished
     void *map; size_t map_size, sqe_size; struct io_uring_sqe *sqe; struct io_uring_cqe *cqe;
     uint32_t *sq_tail, *sq_mask, *sq_array, *cq_head, *cq_tail, *cq_mask;
-    int nslot, extra, key2, *slot_of, *key_of, *next, *prev, *busy; uint64_t *pin, epoch; long hits, misses; uint64_t bytes; // cache; busy: reads outstanding
+    int nslot, extra, key2, *slot_of, *key_of, *next, *prev, *busy; uint64_t *pin, epoch; long hits, misses, guesses; int loading; uint64_t bytes; // cache; busy: reads outstanding; loading: slots with such reads; guesses: misses that no layer had asked for yet
 } VPager;
 
 // `nslot` slots for the keys below key2 and `extra` slots, numbered after them, for the others: two lists that never exchange slots. Without extra slots there is one list.
@@ -50,7 +50,7 @@ static inline void v_reap(VPager *p) { // take every finished read, without wait
         const struct io_uring_cqe *c = &p->cqe[h & *p->cq_mask]; int len = (int)(uint32_t)c->user_data, slot = (int)(c->user_data >> 32) - 1;
         if (c->res != len && !p->err[0]) snprintf(p->err, sizeof p->err, "read %d of %d bytes: %s", c->res, len, c->res < 0 ? strerror(-c->res) : "short");
         if (c->res > 0) p->bytes += c->res;
-        if (slot >= 0) --p->busy[slot];
+        if (slot >= 0 && !--p->busy[slot]) --p->loading;
         --p->inflight;
     }
     __atomic_store_n(p->cq_head, h, __ATOMIC_RELEASE);
@@ -71,7 +71,7 @@ static inline void v_read(VPager *p, int fd, uint64_t off, void *dst, uint32_t l
     while (p->inflight >= VRING_READS) { v_enter(p, 1); if (p->err[0]) return; }
     uint32_t t = *p->sq_tail, i = t & *p->sq_mask; struct io_uring_sqe *e = &p->sqe[i]; memset(e, 0, sizeof *e);
     e->opcode = IORING_OP_READ; e->fd = fd; e->off = off; e->addr = (uint64_t)(uintptr_t)dst; e->len = len; e->user_data = len | (uint64_t)(slot + 1) << 32;
-    p->sq_array[i] = i; __atomic_store_n(p->sq_tail, t + 1, __ATOMIC_RELEASE); ++p->inflight; ++p->queued; if (slot >= 0) ++p->busy[slot];
+    p->sq_array[i] = i; __atomic_store_n(p->sq_tail, t + 1, __ATOMIC_RELEASE); ++p->inflight; ++p->queued; if (slot >= 0 && !p->busy[slot]++) ++p->loading;
 }
 // Wait for every read, also after an error. If the kernel refuses calls, finished reads still show up in the ring, for a limited time.
 // Reads left after that keep `inflight` above 0: they may still write, so their memory and the ring must stay.
@@ -79,6 +79,10 @@ static inline void v_drain(VPager *p) {
     if (!p->cq_head) return; // never opened, or only in part
     v_enter(p, 0); v_reap(p); while (p->inflight > 0 && !p->dead) v_enter(p, 1);
     for (int t = 0; p->inflight > 0 && !p->stuck; ++t) { if (t == VDRAIN_MS) p->stuck = 1; else usleep(1000); v_reap(p); }
+}
+static inline void v_filled(VPager *p, const int *s, int n) { // start the queued reads and wait for those into the slots s; others may go on. After an error wait for all
+    v_enter(p, 0); v_reap(p); for (int i = 0; i < n; ++i) while (p->busy[s[i]] && !p->err[0]) v_enter(p, 1);
+    if (p->err[0]) v_drain(p);
 }
 static inline void v_front(VPager *p, int s) {
     p->prev[p->next[s]] = p->prev[s]; p->next[p->prev[s]] = p->next[s]; const int h = p->nslot + p->extra + (s >= p->nslot);
