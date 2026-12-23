@@ -66,5 +66,7 @@ It executes no kernel. `tests/cuda_head.sh` needs a GPU: it compares the two-sta
 with the argmax of the full product on 202 random and crafted cases (NaN and infinite scales
 and activations, huge scores, ties, large terms that cancel). `tests/cuda_attention.sh` also needs a
 GPU: it checks that the attention kernel of prompt chunks (four query heads per block) gives the
-same bits as the usual one in 144 cases. CI runs neither. Other kernel evidence is recorded with
+same bits as the usual one in 144 cases. `tests/cuda_experts.sh` does the same for the expert
+kernels of prompt chunks (up to 16 tokens per expert, two weight rows per thread) in 40 cases.
+CI runs none of the three. Other kernel evidence is recorded with
 each change.

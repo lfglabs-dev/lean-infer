@@ -578,22 +578,39 @@ __global__ void k_items(const int *sel, int M, int *items) { // one block of 512
         if (k % GN == 0) { it[0] = e; it[1] = min(GN, cnt[e] - k); }
     }
 }
-template <int bits, int SEG, int T> DEV void item_rows(const uint8_t *w, int rows, int groups, float off, const QA *q, const int *it, int per_hit, int row, int seg, float (*sh)[64][GN], float *y) {
-    int mi[T]; float s[T]; const int n = it[1], r = row & 63;
-    UNROLL for (int m = 0; m < T; ++m) { const int h = it[2 + (m < n ? m : 0)]; mi[m] = (per_hit ? h : h / TK) * groups; s[m] = 0.f; }
-    row_sum<bits, T>(w, groups, off, row, seg, SEG, q, mi, s);
-    UNROLL for (int m = 0; m < T; ++m) sh[seg][r][m] = s[m];
+// Each thread computes RW rows, so that one activation load serves all of them. Per row the operations are those of row_sum.
+enum { RW = 2 };
+template <int bits, int SEG, int T> DEV void item_rows(const uint8_t *w, int rows, int groups, float off, const QA *q, const int *it, int per_hit, int rt, int r0, int seg, float (*sh)[64][GN], float *y) {
+    const int tst = 512 * bits + 128, n = it[1]; const uint8_t *b0 = w + (size_t)rt * groups * tst; int mi[T]; float s[RW][T];
+    UNROLL for (int m = 0; m < T; ++m) { const int h = it[2 + (m < n ? m : 0)]; mi[m] = (per_hit ? h : h / TK) * groups; UNROLL for (int k = 0; k < RW; ++k) s[k][m] = 0.f; }
+    Grp c[RW], nx[RW]; uint16_t cs[RW], ns[RW];
+    auto get = [&](int g) { const uint8_t *b = b0 + (size_t)g * tst; UNROLL for (int k = 0; k < RW; ++k) { group_load<bits>(nx[k], b, r0 + k); ns[k] = ((const uint16_t *)(b + 512 * bits))[r0 + k]; } };
+    get(seg);
+    for (int g = seg; g < groups; g += SEG) {
+        UNROLL for (int k = 0; k < RW; ++k) { c[k] = nx[k]; cs[k] = ns[k]; }
+        if (g + SEG < groups) get(g + SEG);
+        int acc[RW][T]; UNROLL for (int k = 0; k < RW; ++k) UNROLL for (int m = 0; m < T; ++m) acc[k][m] = 0;
+        UNROLL for (int h = 0; h < 2; ++h) UNROLL for (int f = 0; f < 8; f += 4) {
+            unsigned v[RW][4];
+            UNROLL for (int k = 0; k < RW; ++k) { const unsigned p0 = (unsigned)(c[k].u[0].x >> (32 * h)), p1 = (unsigned)(c[k].u[0].y >> (32 * h)), p2 = (unsigned)(c[k].u[1].x >> (32 * h));
+                UNROLL for (int i = 0; i < 4; ++i) { v[k][i] = ((p0 >> (f + i)) & 0x01010101u) | (((p1 >> (f + i)) & 0x01010101u) << 1); if (bits == 3) v[k][i] |= ((p2 >> (f + i)) & 0x01010101u) << 2; } }
+            UNROLL for (int m = 0; m < T; ++m) { const uint4 x = *(const uint4 *)(q[g + mi[m]].pl + f + 8 * h);
+                UNROLL for (int k = 0; k < RW; ++k) acc[k][m] = dp4_us(v[k][3], x.w, dp4_us(v[k][2], x.z, dp4_us(v[k][1], x.y, dp4_us(v[k][0], x.x, acc[k][m])))); }
+        }
+        UNROLL for (int m = 0; m < T; ++m) { const QA *x = q + g + mi[m]; const float xs = x->xs, sum = (float)x->sum; UNROLL for (int k = 0; k < RW; ++k) s[k][m] = fmaf(f16(cs[k]) * xs, fmaf(off, sum, (float)acc[k][m]), s[k][m]); }
+    }
+    UNROLL for (int k = 0; k < RW; ++k) UNROLL for (int m = 0; m < T; ++m) sh[seg][r0 + k][m] = s[k][m];
     __syncthreads();
-    if (!seg) for (int m = 0; m < n; ++m) { float t = 0.f; UNROLL for (int k = 0; k < SEG; ++k) t += sh[k][r][m]; y[(size_t)it[2 + m] * rows + row] = t; }
+    if (!seg) for (int m = 0; m < n; ++m) UNROLL for (int k = 0; k < RW; ++k) { float t = 0.f; UNROLL for (int a = 0; a < SEG; ++a) t += sh[a][r0 + k][m]; y[(size_t)it[2 + m] * rows + rt * 64 + r0 + k] = t; }
 }
 template <int bits, int SEG> __global__ void k_expertw(const uint8_t *w, size_t pitch, int rows, int groups, float off, const int *items, const QA *q, int per_hit, float *y) {
     __shared__ float sh[SEG][64][GN]; const int *it = items + blockIdx.y * GW; const int n = it[1]; if (!n) return;
-    const int t = threadIdx.x, seg = t >> 6, row = blockIdx.x * 64 + (t & 63); w += pitch * it[0];
-    if (n == 1) item_rows<bits, SEG, 1>(w, rows, groups, off, q, it, per_hit, row, seg, sh, y);
-    else if (n == 2) item_rows<bits, SEG, 2>(w, rows, groups, off, q, it, per_hit, row, seg, sh, y);
-    else if (n <= 4) item_rows<bits, SEG, 4>(w, rows, groups, off, q, it, per_hit, row, seg, sh, y);
-    else if (n <= 8) item_rows<bits, SEG, 8>(w, rows, groups, off, q, it, per_hit, row, seg, sh, y);
-    else item_rows<bits, SEG, 16>(w, rows, groups, off, q, it, per_hit, row, seg, sh, y);
+    const int t = threadIdx.x, seg = t / (64 / RW), r0 = t % (64 / RW) * RW, rt = blockIdx.x; w += pitch * it[0]; // SEG * 64 / RW threads
+    if (n == 1) item_rows<bits, SEG, 1>(w, rows, groups, off, q, it, per_hit, rt, r0, seg, sh, y);
+    else if (n == 2) item_rows<bits, SEG, 2>(w, rows, groups, off, q, it, per_hit, rt, r0, seg, sh, y);
+    else if (n <= 4) item_rows<bits, SEG, 4>(w, rows, groups, off, q, it, per_hit, rt, r0, seg, sh, y);
+    else if (n <= 8) item_rows<bits, SEG, 8>(w, rows, groups, off, q, it, per_hit, rt, r0, seg, sh, y);
+    else item_rows<bits, SEG, 16>(w, rows, groups, off, q, it, per_hit, rt, r0, seg, sh, y);
 }
 // silu(g) * u over `n` values per row with g and u separate, then rotate and quantize. 64 threads per row.
 __global__ void k_swiglu(const float *g0, const float *u0, int stride, QA *q) {
