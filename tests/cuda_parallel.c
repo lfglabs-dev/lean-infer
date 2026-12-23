@@ -1,4 +1,5 @@
-/* The state kernels of parallel chats (one row per chat, one state slot each) against the single-chat kernels on a GPU: same bits in every output and state. No model. */
+/* Parallel chats on a GPU, no model: the state kernels with one row per chat and one state slot each, and a full step of 64 rows through the
+   hyper-connection kernels, against one chat at a time. Every output and state must have the same bits, and nothing may be written past a buffer. */
 #include "../cuda/resident.h"
 #include <math.h>
 
@@ -12,6 +13,24 @@ static float *host; static Dev fill(size_t n) { Dev d = r_new(r, n * 4); CHECK(!
 static void copy(Dev to, Dev from, size_t n) { DO(cuMemcpyDtoDAsync_v2(to, from, n * 4, r->s)); }
 static float x[32 * 128 * 128 * 2], y[32 * 128 * 128 * 2];
 static int differ(Dev a, Dev b, size_t n) { CHECK(n <= sizeof x / 4); DO(cuStreamSynchronize(r->s)); DO(cuMemcpyDtoH_v2(x, a, n * 4)); DO(cuMemcpyDtoH_v2(y, b, n * 4)); int finite = 1; for (size_t i = 0; i < n; ++i) finite &= isfinite(x[i]) != 0; CHECK(finite); return memcmp(x, y, n * 4) != 0; }
+
+static Dev tiles(int bits, int n) { /* random codes, scales between 2^-7 and 2^-2 */
+    const size_t t = 512 * bits + 128; uint8_t *w = malloc(n * t); CHECK(w); Dev d = r_new(r, n * t); CHECK(!r->err[0]);
+    for (int i = 0; i < n; ++i) { uint8_t *p = w + i * t; for (int k = 0; k < 512 * bits; ++k) p[k] = (uint8_t)((rnd() + 1) * 127); for (int k = 0; k < 64; ++k) { const uint16_t h = (uint16_t)((rnd() < 0) << 15 | (8 + (int)((rnd() + 1) * 2.49f)) << 10 | (int)((rnd() + 1) * 511)); memcpy(p + 512 * bits + 2 * k, &h, 2); } }
+    DO(cuMemcpyHtoD_v2(d, w, n * t)); free(w); return d;
+}
+static int hyper(int *cases) {
+    enum { PAD = RCHATS * 8 * 260 }; const size_t qn = (size_t)RCHATS * 32 * RQA; int wrong = 0; Dev hy = fill(RCHATS * RHW), inj[2], qp[2], qr[2]; uint8_t *a = malloc(qn), *b = malloc(qn); static float pad[PAD]; CHECK(a && b);
+    r->part = r_new(r, (RPART + PAD) * 4); r->nr = r_new(r, RCHATS * RHW * 4); for (int i = 0; i < 2; ++i) { inj[i] = r_new(r, RCHATS * 16); qp[i] = r_new(r, qn); qr[i] = r_new(r, qn); } CHECK(!r->err[0]);
+    for (int bits = 4; bits <= 8; bits += 4) {
+        const float off = bits == 4 ? -8.f : -128.f; const RHyper h = { fill(RHW), { tiles(bits, 4 * 128), 256, 128, bits, off }, { tiles(bits, 128 * 4), RHW, 4, bits, off }, { tiles(8, 128), RHC, 128, 8, -128.f }, 1 };
+        DO(cuMemsetD8_v2(r->part + RPART * 4ull, 0x5a, PAD * 4)); r->par = 1; r_hyper_step(r, &h, RCHATS, hy, inj[0], qp[0], qr[0]); r->par = 0;
+        for (int m = 0; m < RCHATS; ++m) r_hyper_step(r, &h, 1, hy + m * RHW * 4ull, inj[1] + m * 16ull, qp[1] + m * 32ull * RQA, qr[1] + m * 32ull * RQA);
+        *cases += 4; wrong += differ(inj[1], inj[0], RCHATS * RHC); DO(cuMemcpyDtoH_v2(a, qp[0], qn)); DO(cuMemcpyDtoH_v2(b, qp[1], qn)); wrong += memcmp(a, b, qn) != 0; DO(cuMemcpyDtoH_v2(a, qr[0], qn)); DO(cuMemcpyDtoH_v2(b, qr[1], qn)); wrong += memcmp(a, b, qn) != 0;
+        DO(cuMemcpyDtoH_v2(pad, r->part + RPART * 4ull, sizeof pad)); int spilled = 0; for (size_t i = 0; i < sizeof pad; ++i) spilled |= ((uint8_t *)pad)[i] != 0x5a; wrong += spilled; if (spilled) printf("a step of %d rows writes past `part`\n", RCHATS);
+    }
+    free(a); free(b); return wrong;
+}
 
 int main(void) {
     r = calloc(1, sizeof *r); CHECK(r); int dev, wrong = 0, cases = 0; CHECK(r->lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL));
@@ -59,6 +78,6 @@ int main(void) {
         copy(qkv, z, RHW); copy(a, dtb, 32); copy(z, qg, 4096); copy(qkv + s % CHATS * RHW * 4, out1, 4096); copy(eng, hy1, RHW); copy(kr + s % CHATS * 2048, out1, 512); /* new inputs */
     }
     for (int c = 0; c < CHATS; ++c) { const uint64_t o = (uint64_t)slot[c] * 4; cases += 4; wrong += differ(rec[c], crec + o * REC, REC) + differ(pend[c], cpend + o * PEND, np[c] * 32 * RPU) + differ(K[c], cK + o * KV, (start[c] + STEPS) * 512) + differ(V[c], cV + o * KV, (start[c] + STEPS) * 512); }
-    free(host); CHECK(!linfer_resident_close(r)); r = NULL;
+    wrong += hyper(&cases); free(host); CHECK(!linfer_resident_close(r)); r = NULL;
     printf("cuda parallel chats: %d of %d comparisons differ\n", wrong, cases); return wrong != 0;
 }

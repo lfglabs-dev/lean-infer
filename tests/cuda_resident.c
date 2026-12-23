@@ -6,7 +6,7 @@
 static LinferResident *r;
 static RStep steps[4096];
 static int32_t sent[4096][RCHUNK], sent_n[4096], reply[RSTEP];
-static int nstep, nsent, syncs, launches, captures, fail_launch, echo; /* echo: the token after t is t + 1 */
+static int nstep, nsent, syncs, launches, captures, fail_launch, fail_copy, echo; /* echo: the token after t is t + 1 */
 static RRow row[RCHATS]; static int nrow;
 
 static int ok_ctx(void *c) { (void)c; return 0; }
@@ -24,7 +24,7 @@ static int m_in_async(Dev d, const void *s, size_t n, void *q) {
 static int m_out_async(void *d, Dev s, size_t n, void *q) { (void)s; (void)q; if (!echo) { memcpy(d, reply, n); return 0; }
     const int k = (nsent - 1) & 4095, m = (int)(n / 4); for (int i = 0; i < m; ++i) ((int32_t *)d)[i] = sent[k][sent_n[k] - m + i] + 1;
     return 0; }
-static int m_copy(Dev a, Dev b, size_t n, void *q) { (void)a; (void)b; (void)n; (void)q; return 0; }
+static int m_copy(Dev a, Dev b, size_t n, void *q) { (void)a; (void)b; (void)n; (void)q; return fail_copy; }
 static int m_launch(void *f, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned g, unsigned h, void *s, void **p, void **x) {
     (void)f; (void)a; (void)e; (void)g; (void)h; (void)s; (void)x;
     CHECK(b && c && d && p); ++launches; return fail_launch;
@@ -46,7 +46,7 @@ static void fresh(void) {
     for (int l = 0; l < RLAYERS; ++l) { r->l[l].sa = l % 4 == 3; r->l[l].rec = r->l[l].cv = 64; }
     for (int h = 0; h < 16; ++h) { r->vs[h] = 97 + h; r->vo[h] = 1000 * h; }
     r->mult[0] = 3; r->mult[1] = 5; r->mult[2] = 7;
-    nstep = nsent = syncs = launches = captures = fail_launch = echo = 0;
+    nstep = nsent = syncs = launches = captures = fail_launch = fail_copy = echo = 0;
 }
 
 static void put(uint8_t *p, uint64_t v, int n) { memcpy(p, &v, n); }
@@ -88,8 +88,8 @@ static int table(int edit) { /* one bank, one 64x64 4-bit tensor (2176 bytes) at
     free((void *)(uintptr_t)r->G); return bad;
 }
 
-/* Six threads send requests of different lengths; every chat must see its own tokens and positions. */
-enum { THREADS = 6, REQUESTS = 5 };
+/* Twelve threads send requests of different lengths; every chat must see its own tokens and positions. */
+enum { THREADS = 12, REQUESTS = 4 };
 static RShare share = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
 static int together; /* largest shared step */
 static void *client(void *arg) {
@@ -110,6 +110,7 @@ static void *client(void *arg) {
     }
     return NULL;
 }
+static void *stuck(void *arg) { int32_t x; (void)arg; s_lock(&share); CHECK(s_step(&share, 0, 5, &x) == EIO && !share.c[0].asked && !s_drop(&share, 0)); s_unlock(&share); return NULL; }
 static void parallel(void) {
     int32_t p[20], t, slot; for (int i = 0; i < 20; ++i) p[i] = 10 + i;
     fresh(); echo = 1; r->crow = 48; share.r = r; r->between = s_between; r->between_arg = &share;
@@ -125,10 +126,16 @@ static void parallel(void) {
     r->chat[slot].pos = RMAXPOS; CHECK(s_step(&share, slot, t, &t) == EINVAL && strstr(r->bad, "2048")); CHECK(!s_drop(&share, slot) && s_drop(&share, slot) == EINVAL && !s_crowded(&share)); s_unlock(&share);
     pthread_t th[THREADS]; for (intptr_t i = 0; i < THREADS; ++i) CHECK(!pthread_create(th + i, NULL, client, (void *)i));
     for (int i = 0; i < THREADS; ++i) CHECK(!pthread_join(th[i], NULL));
-    CHECK(together >= 3 && !share.held && !share.waiting && !s_chats(&share));
+    CHECK(together > RSTEP && !share.held && !share.waiting && !s_chats(&share));
     /* a driver error reaches every chat and nobody waits forever */
     s_lock(&share); for (int i = 0; i < 2; ++i) { s_take(&share); CHECK(!linfer_resident_prefill(r, p, 20, 0, &t) && !s_move(&share, &slot)); }
     share.c[0].asked = 1; share.c[0].tok = 5; fail_launch = 700; CHECK(s_step(&share, 1, 5, &t) == EIO && share.c[0].rc == EIO && !share.c[0].asked); s_unlock(&share);
+    /* a driver error while a chat moves: its slot stays free, the session can be given back, and a chat that waits for a step gets the error */
+    fresh(); echo = 1; r->crow = 48; r->chats = THREADS; share.r = r; share.held = 0; s_lock(&share);
+    for (int i = 0; i < 2; ++i) { s_take(&share); CHECK(!linfer_resident_prefill(r, p, 20, 0, &t)); if (!i) CHECK(!s_move(&share, &slot) && !slot); }
+    r->chat[1].used = 1; pthread_t w; CHECK(!pthread_create(&w, NULL, stuck, NULL)); while (!share.c[0].asked) { s_unlock(&share); sched_yield(); s_lock(&share); } r->chat[1].used = 0; /* chat 0 waits for a second one */
+    fail_copy = 700; slot = -1; CHECK(s_move(&share, &slot) == EIO && slot == -1 && share.held && s_chats(&share) == 1); s_release(&share); s_unlock(&share);
+    CHECK(!pthread_join(w, NULL)); s_lock(&share); CHECK(!s_chats(&share) && !share.held); s_unlock(&share);
 }
 
 int main(void) {

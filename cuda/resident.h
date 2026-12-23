@@ -17,9 +17,9 @@
 #include <linfer_resident_ptx.h>
 
 enum { RH = 2048, RHC = 4, RHW = 8192, RNE = 256, RTK = 8, REI = 512, RLAYERS = 40, RVOCAB = 248320, RCHUNK = 128, RSTEP = 8,
-       RMAXPOS = 2048, RPEND = 16, RPU = 260, RPART = 8 * 8 * 260, RHCT = 2240, RDRAFT = 65536, RSLOTS = 32, RPAD = 248044, RQA = 144,
+       RMAXPOS = 2048, RPEND = 16, RPU = 260, RHCT = 2240, RDRAFT = 65536, RSLOTS = 32, RPAD = 248044, RQA = 144,
        RGN = 16, RGW = RGN + 2, RGI = RNE + RCHUNK * RTK / RGN, // work items of a prompt chunk: kern GN, GW, GI
-       RCHATS = 64, RSPEND = RPEND + RSTEP }; // parallel chats; pending updates per chat: kern SPEND
+       RCHATS = 64, RSPEND = RPEND + RSTEP, RPART = RCHATS * 8 * 260 }; // RPART: partial sums of k_hdown for a step of up to RCHATS rows, kern PS each. RSPEND: kern SPEND
 typedef uint64_t Dev; // device address
 typedef struct { Dev w; int32_t rows, groups, bits; float off; } RMat;            // kern: Mat
 typedef struct { RMat m; Dev q; int32_t qstride; Dev y; int32_t ystride; Dev ring; } RJob; // kern: Job
@@ -468,6 +468,7 @@ static inline int linfer_resident_move(LinferResident *r, int slot) {
         for (int p = n - 3; p < n; ++p) COPY(y->ccv + (o * 4 + (p & 3) * 4) * RHW, y->cv + (p + 3ull) * RHW * 4, RHW); }
     for (int p = n - 9; p < n; ++p) COPY(r->cplecv + (o * 16 + (p & 15) * 4) * RHW, r->plecv + (p + 9ull) * RHW * 4, RHW);
     #undef COPY
+    if (r->err[0]) return r_leave(r); // the slot stays free
     r->chat[slot].used = 1; r->chat[slot].pos = n; r->chat[slot].np = r->npend; r->chat[slot].last[0] = r->hist[n - 1]; r->chat[slot].last[1] = n > 1 ? r->hist[n - 2] : RPAD;
     return r_leave(r);
 }

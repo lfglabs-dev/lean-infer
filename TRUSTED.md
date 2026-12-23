@@ -80,7 +80,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 `c/linfer_backend_gpu.h`, 691 lines, fnv1a64=0x732a9545c8daaf36
 `LeanInfer/Host/OdirectFfi.lean`, 168 lines, fnv1a64=0xf916c1ce6d4c714b
 
-- **Does:** Thirty-one Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
+- **Does:** Thirty-eight Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
   `linfer_odirect_size`, `linfer_odirect_pread`, `linfer_odirect_pwrite`, `linfer_odirect_close`,
   `linfer_cdsp_open`, `linfer_cdsp_probe`, `linfer_cdsp_gemv`, `linfer_cdsp_close`,
   `linfer_bank_open`, `linfer_bank_close`, `linfer_bank_read_f32`, `linfer_bank_embed_row`,
@@ -88,7 +88,10 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   `linfer_telemetry_set`, `linfer_telemetry_get`, `linfer_hyper_op`, `linfer_causal_conv1d`,
   `linfer_moe_routed`, `linfer_bank_cache_set`, `linfer_bank_cache_get`, `linfer_resident_session_open`, `linfer_resident_session_close`,
   `linfer_resident_session_prefill`, `linfer_resident_session_draft`,
-  `linfer_resident_session_verify`, `linfer_resident_session_accept`)
+  `linfer_resident_session_verify`, `linfer_resident_session_accept`,
+  `linfer_resident_session_chats`, `linfer_resident_session_take`, `linfer_resident_session_release`,
+  `linfer_resident_session_crowded`, `linfer_resident_session_move`, `linfer_resident_session_step`,
+  `linfer_resident_session_drop`)
   bound by `LeanInfer/Host/OdirectFfi.lean`, the only module allowed to declare `@[extern]`.
   `linfer lint` checks that the bound symbols equal the shim's `LEAN_EXPORT` symbols, that every
   `extern` token there is an `@[extern "sym"]` attribute, and that each export takes as many C
@@ -328,13 +331,13 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 ## Optional GPU-resident Qwen4 engine
 
 `cuda/resident.cu`, 861 lines, fnv1a64=0x3c67bf595f023af2
-`cuda/resident.h`, 500 lines, fnv1a64=0x4a0ab816b17f7902
-`cuda/share.h`, 56 lines, fnv1a64=0xdb11d54453fbf399
-`tests/cuda_resident.c`, 182 lines, fnv1a64=0x5aa22b895279fafd
+`cuda/resident.h`, 501 lines, fnv1a64=0x73e609c740960f59
+`cuda/share.h`, 60 lines, fnv1a64=0x605a1a6f69e13254
+`tests/cuda_resident.c`, 189 lines, fnv1a64=0xb2191398154f5504
 `tests/cuda_head.c`, 99 lines, fnv1a64=0x02daa88a4edf33a6
 `tests/cuda_attention.c`, 41 lines, fnv1a64=0xb465abd81ae62525
 `tests/cuda_experts.c`, 42 lines, fnv1a64=0xfd54e2c53bbe73a4
-`tests/cuda_parallel.c`, 64 lines, fnv1a64=0x3906fb26bded7683
+`tests/cuda_parallel.c`, 83 lines, fnv1a64=0xececd949e61ae379
 
 Excluded unless `LINFER_ENABLE_CUDA` is defined, and idle unless
 `LINFER_CUDA_RESIDENT=1`. Trust the kernels, Clang NVPTX, the driver JIT and the

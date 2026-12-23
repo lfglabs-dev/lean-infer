@@ -44,11 +44,15 @@ static inline void s_run(RShare *s) { // one shared step for all chats, if all h
     ++s->steps; s_tell(s);
 }
 static inline int s_step(RShare *s, int slot, int32_t tok, int32_t *next) { // the greedy token after tok; a bad request fails alone
-    LinferResident *r = s->r; r->bad = NULL;
+    LinferResident *r = s->r; r->bad = NULL; if (r->err[0]) return EIO;
     if (slot < 0 || slot >= r->chats || !r->chat[slot].used || s->c[slot].asked) return EINVAL;
     r->bad = tok < 0 || tok >= RVOCAB ? "token out of range" : r->chat[slot].pos >= RMAXPOS ? "context limit of 2048 tokens" : NULL; if (r->bad) return EINVAL;
     s->c[slot].tok = tok; s->c[slot].asked = 1; s_run(s);
-    while (s->c[slot].asked) { s_wait(s); if (s->c[slot].asked) s_run(s); }
+    while (s->c[slot].asked) {
+        s_wait(s); if (!s->c[slot].asked) break;
+        if (r->err[0]) { s->c[slot].asked = 0; return EIO; } // another thread's driver error; it tells when it gives back its slot or the session
+        s_run(s);
+    }
     *next = s->c[slot].next; return s->c[slot].rc;
 }
 // Called between the chunks of a prompt: chats in slots get one step per chunk.

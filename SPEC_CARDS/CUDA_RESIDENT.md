@@ -78,7 +78,7 @@ other kernels with a different order of sums, so the chunk size can change a las
 
 `tests/cuda_resident.sh` runs the host logic under ASan and UBSan against a scripted
 driver: malformed containers, positions, rejected drafts, staging reuse, refused requests,
-sticky driver errors and parallel chats. Six threads that share the session also run under TSan.
+sticky driver errors and parallel chats. Twelve threads that share the session also run under TSan.
 It executes no kernel. `tests/cuda_head.sh` needs a GPU: it compares the two-stage output head
 with the argmax of the full product on 202 random and crafted cases (NaN and infinite scales
 and activations, huge scores, ties, large terms that cancel). `tests/cuda_attention.sh` also needs a
@@ -87,5 +87,6 @@ same bits as the usual one in 144 cases. `tests/cuda_experts.sh` does the same f
 kernels of prompt chunks (up to 16 tokens per expert, two weight rows per thread) in 40 cases.
 `tests/cuda_parallel.sh` runs five chats at different
 positions for 20 steps and compares every output and state of the four slot kernels with the
-single-chat kernels. CI runs none of the four. Other kernel evidence is recorded with
+single-chat kernels. It does the same for a step of 64 rows through the hyper-connection kernels
+and checks that nothing is written past their buffer. CI runs none of the four. Other kernel evidence is recorded with
 each change.
