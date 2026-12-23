@@ -287,9 +287,9 @@ static inline void r_moe(LinferResident *r, const RLayer *y, int M, Dev hy, Dev 
     GO(swiglu, M, 1, 64, A(r->shg), A(r->shu), I(REI), A(r->qsh));
     const int wide = M > RSTEP, n = wide ? RGI : M * RTK; const Dev hits = wide ? r->items : r->sel; // a prompt chunk reads each expert once per 16 hits
     if (wide) GO(items, 1, 1, 512, A(r->sel), I(M), A(r->items));
-    r_launch(r, r->k[wide ? (two ? RK_guw2 : RK_guw3) : two ? RK_gu2 : RK_gu3], 2 * REI / 64, n, 256, (void *[]){ A(y->gu.w), SZ(gup), I(2 * REI), I(32), FL(y->gu.off), A(hits), A(r->qr), I(0), A(r->exg) });
+    r_launch(r, r->k[wide ? (two ? RK_guw2 : RK_guw3) : two ? RK_gu2 : RK_gu3], 2 * REI / 64, n, wide ? 128 : 256, (void *[]){ A(y->gu.w), SZ(gup), I(2 * REI), I(32), FL(y->gu.off), A(hits), A(r->qr), I(0), A(r->exg) });
     GO(swiglu, M * RTK, 1, 64, A(r->exg), A(r->exg + REI * 4), I(2 * REI), A(r->qe));
-    r_launch(r, r->k[wide ? (two ? RK_exw2 : RK_exw3) : two ? RK_ex2 : RK_ex3], RH / 64, n, 128, (void *[]){ A(y->ex.w), SZ(exp), I(RH), I(8), FL(y->ex.off), A(hits), A(r->qe), I(1), A(r->exo) });
+    r_launch(r, r->k[wide ? (two ? RK_exw2 : RK_exw3) : two ? RK_ex2 : RK_ex3], RH / 64, n, wide ? 64 : 128, (void *[]){ A(y->ex.w), SZ(exp), I(RH), I(8), FL(y->ex.off), A(hits), A(r->qe), I(1), A(r->exo) });
     GEMM(M, 2, JOB(y->shd, r->qsh, 8, r->sho, RH));
     GO(moe_out, M * RH / 256, 1, 256, A(hy), A(inj), A(r->sho), A(r->shw), A(r->exo), A(r->wt), I(M));
 }
