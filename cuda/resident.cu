@@ -277,6 +277,7 @@ __global__ void k_hmix(const float *nr, const float *up, float *out, QA *plain, 
 }
 // Fused hyper block for few tokens. k_hdown: block = (tile row of down, 4 = inj; half stream), token.
 // Each block norms its whole stream, quantizes it into shared memory and writes partial products.
+// down has 4 or 8 bits, inj 8; neither is rotated.
 enum { PS = 8 * 260 };
 __global__ void k_hdown(const float *hy, const float *w, Mat down, Mat inj, float *nr, float *part) {
     __shared__ float ss[256], sh[4][64]; __shared__ QShared S[4]; __shared__ QA qa[16];
@@ -295,9 +296,9 @@ __global__ void k_hdown(const float *hy, const float *w, Mat down, Mat inj, floa
     const Mat &a = rt < 4 ? down : inj;
     int r = t & 63, sg = t >> 6, row = (rt < 4 ? rt * 64 : 0) + r; float y[TB]; y[0] = 0.f;
     if (row < a.rows) for (int g = sg; g < 16; g += 4) {
-        const uint8_t *b = a.w + ((size_t)(row >> 6) * a.groups + c * 16 + g) * 4224;
-        int acc = 0; const int mi = 0; group_dot<8, 1>(b, r, qa + g, &mi, &acc);
-        y[0] += f16(((const uint16_t *)(b + 4096))[r]) * qa[g].xs * ((float)acc + a.off * (float)qa[g].sum);
+        const int tw = 512 * a.bits; const uint8_t *b = a.w + ((size_t)(row >> 6) * a.groups + c * 16 + g) * (tw + 128);
+        int acc = 0; const int mi = 0; if (a.bits == 4) group_dot<4, 1>(b, r, qa + g, &mi, &acc); else group_dot<8, 1>(b, r, qa + g, &mi, &acc);
+        y[0] += f16(((const uint16_t *)(b + tw))[r]) * qa[g].xs * ((float)acc + a.off * (float)qa[g].sum);
     }
     sh[sg][r] = y[0];
     __syncthreads();

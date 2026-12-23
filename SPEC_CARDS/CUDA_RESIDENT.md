@@ -13,11 +13,11 @@ call ends the session, and every later call reports the first cause. A refused r
 long, bad token, call out of order) launches nothing and leaves the session usable.
 
 The engine supports one model shape: Qwen4-35B-A3B with the 20B Engram and one MTP
-layer. Experts are stored at 2 or 3 bits, one width per layer. Each DeltaNet, attention
-and shared-expert matrix has 3 or 4 bits, the other dense matrices have 4.
-Hyper-connection matrices have 8 bits, except that each `up` matrix may have 4.
-Matrices below 8 bits must be stored in the Hadamard-64 basis, 8-bit ones and the
-embedding table must not. A pack with other shapes or formats is rejected by tensor name.
+layer. Experts are stored at 2 or 3 bits, one width per layer. The projections of DeltaNet,
+attention and the shared expert have 3 or 4 bits each, other dense projections have 4,
+and the small gate matrices 8. Hyper-connection matrices have 8 bits, except that each
+`down` and `up` matrix may have 4. Matrices below 8 bits must be stored in the Hadamard-64
+basis. The 8-bit ones, a 4-bit `down` and the embedding table must not. A pack with other shapes or formats is rejected by tensor name.
 
 ## Data flow
 

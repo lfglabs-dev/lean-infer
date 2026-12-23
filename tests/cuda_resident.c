@@ -78,6 +78,9 @@ static int table(int edit) { /* one bank, one 64x64 4-bit tensor (2176 bytes) at
     if (edit == 0 || edit == 13 || edit == 15) { /* dense projections: 3 or 4 bits, nothing else */
         r->err[0] = 0; RMat m = r_dense(r, "x", "", 64, 64); CHECK(edit == 13 ? r->err[0] && !m.w : !r->err[0] && m.w == r->G + 4096 && m.bits == (edit ? 3 : 4) && m.off == (edit ? -4.f : -8.f));
     }
+    if (edit == 0 || edit == 12) { /* a 4-bit matrix that must not be rotated */
+        r->err[0] = 0; RMat m = r_mat_in(r, "x", "", 4, 0, 64, 64); CHECK(edit ? !r->err[0] && m.w && m.bits == 4 && m.off == -8.f : r->err[0] && !m.w);
+    }
     free((void *)(uintptr_t)r->G); return bad;
 }
 

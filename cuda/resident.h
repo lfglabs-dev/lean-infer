@@ -101,17 +101,18 @@ static inline Dev r_vec(LinferResident *r, const char *a, const char *b, int n) 
     if (!t || t->bits != 32 || t->bytes < 4ull * n) { RF(r, "tensor %s%s: need %d float32", a, b, n); return 0; }
     return t->d;
 }
-static inline RMat r_mat(LinferResident *r, const char *a, const char *b, int bits, int rows, int cols) { // below 8 bits, rows are stored in the Hadamard-64 basis
+static inline RMat r_mat_in(LinferResident *r, const char *a, const char *b, int bits, int had, int rows, int cols) { // had 64: rows are stored in the Hadamard-64 basis, 0: as they are
     static const float off[9] = { [2] = -1.5f, [3] = -4.f, [4] = -8.f, [8] = -128.f }; RTensor *t = r_find(r, a, b); RMat z = { 0, rows, cols / 64, bits, off[bits] };
     if (r->err[0]) return z;
-    if (!t || t->bits != bits || t->had != (bits < 8 ? 64 : 0) || t->rows != rows || t->cols != cols) { RF(r, "tensor %s%s: need %dx%d at %d bits, %srotated", a, b, rows, cols, bits, bits < 8 ? "" : "un"); return z; }
+    if (!t || t->bits != bits || t->had != had || t->rows != rows || t->cols != cols) { RF(r, "tensor %s%s: need %dx%d at %d bits, %srotated", a, b, rows, cols, bits, had ? "" : "un"); return z; }
     z.w = t->d; return z;
 }
+static inline RMat r_mat(LinferResident *r, const char *a, const char *b, int bits, int rows, int cols) { return r_mat_in(r, a, b, bits, bits < 8 ? 64 : 0, rows, cols); }
 static inline int r_bits(LinferResident *r, const char *a, const char *b, int alt, int bits) { RTensor *t = r_find(r, a, b); return t && t->bits == alt ? alt : bits; } // alt if stored so, else the usual width
 static inline RMat r_dense(LinferResident *r, const char *a, const char *b, int rows, int cols) { return r_mat(r, a, b, r_bits(r, a, b, 3, 4), rows, cols); }
 static inline RHyper r_hyper(LinferResident *r, const char *p, const char *s, int inj) {
     char b[64]; snprintf(b, sizeof b, "%s%s", p, s);
-    RHyper h = { r_vec(r, b, ".norm", RHW), r_mat(r, b, ".down", 8, 256, RHW), r_mat(r, b, ".up", r_bits(r, b, ".up", 4, 8), RHW, 256), { 0, 0, 0, 0, 0 }, inj };
+    RHyper h = { r_vec(r, b, ".norm", RHW), r_mat_in(r, b, ".down", r_bits(r, b, ".down", 4, 8), 0, 256, RHW), r_mat(r, b, ".up", r_bits(r, b, ".up", 4, 8), RHW, 256), { 0, 0, 0, 0, 0 }, inj };
     if (inj) h.inj = r_mat(r, b, ".inj", 8, RHC, RHW);
     return h;
 }
