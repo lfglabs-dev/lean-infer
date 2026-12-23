@@ -137,7 +137,7 @@ opaque residentVerify (tokensU32 : @& ByteArray) (logits : UInt32) : IO ByteArra
 opaque residentAccept (n : UInt32) : IO Unit
 
 /-! Parallel chats (`cuda/share.h`). A request takes the session, runs its prompt, and either keeps the session
-    or moves to a slot. Slots decode together, one token each per step. -/
+    or moves to a slot. Slots decode together: each step runs the next token of every slot, with drafts. -/
 
 /-- Allocate `n` slots, 1 to 64. Once per session. -/
 @[extern "linfer_resident_session_chats"]
@@ -158,9 +158,14 @@ opaque residentCrowded (tag : UInt32) : IO UInt32
 @[extern "linfer_resident_session_move"]
 opaque residentMove (tag : UInt32) : IO UInt32
 
-/-- The greedy token after `token` in `slot`. Waits until every other slot has asked too. -/
+/-- Run `token` and up to `width - 1` drafts in `slot`. Waits until every other slot has asked too.
+    Returns UInt32 values: the n tokens run, the greedy token after each, the number of drafts made. `residentKeep` must follow. -/
 @[extern "linfer_resident_session_step"]
-opaque residentStep (slot token : UInt32) : IO UInt32
+opaque residentStep (slot token width : UInt32) : IO ByteArray
+
+/-- Keep the first `n` tokens of the last `residentStep` of `slot`; the others leave no trace. -/
+@[extern "linfer_resident_session_keep"]
+opaque residentKeep (slot n : UInt32) : IO Unit
 
 @[extern "linfer_resident_session_drop"]
 opaque residentDrop (slot : UInt32) : IO Unit
