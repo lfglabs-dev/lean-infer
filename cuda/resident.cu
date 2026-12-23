@@ -217,7 +217,7 @@ template <int bits> __global__ void k_repack(uint8_t *w) {
         for (int i = 0; i < WD; ++i) a[i] = o[i];
     }
     __syncthreads();
-    const int cs = bits == 3 ? 8 : 16;
+    const int cs = bits <= 3 ? 8 : 16;
     for (int i = 0; i < WD; ++i) *(unsigned *)((uint8_t *)chunk(b, r, i * 4 / cs, 8 * bits, cs) + i * 4 % cs) = a[i];
 }
 // x: M rows of `cols`. plain and rot may each be null.
@@ -250,12 +250,13 @@ __global__ void k_hnorm(const float *a, const float *w, int /*streams*/, int wst
     if (rot) rotate(v, t & 7, g, S[c].f);
     if (q) quant_group(v, t & 7, g, S[c].mx, S[c].q, q + (size_t)s * 32 + gg);
 }
-// silu(x / HC) then quantize 4 groups. One block per token, 32 threads.
-__global__ void k_silu_quant(const float *x, QA *q) {
+// silu(x / HC), optionally rotate, then quantize 4 groups. One block per token, 32 threads.
+__global__ void k_silu_quant(const float *x, QA *q, int had) {
     __shared__ QShared S;
     int m = blockIdx.x, t = threadIdx.x & 7, g = threadIdx.x >> 3;
     float v[8];
     for (int i = 0; i < 8; ++i) { float a = x[(size_t)m * 256 + g * 64 + 8 * t + i] * (1.f / HC); v[i] = a * sigm(a); }
+    if (had) rotate(v, t, g, S.f);
     quant_group(v, t, g, S.mx, S.q, q + (size_t)m * 4 + g);
 }
 // mean over streams of sigmoid(up) * normed, then quantize plain and rotated. 256 threads per token.
@@ -301,8 +302,8 @@ __global__ void k_hdown(const float *hy, const float *w, Mat down, Mat inj, floa
     if (!sg && row < a.rows) part[(size_t)m * PS + c * 260 + rt * 64 + r] = sh[0][r] + sh[1][r] + sh[2][r] + sh[3][r];
 }
 // k_hup: block = (output group, token), 256 threads = 4 streams x 64 rows. Finishes down, applies silu,
-// up, sigmoid gate and stream mean, then quantizes the group plain and rotated.
-__global__ void k_hup(const float *part, const float *nr, Mat up, int has_inj, float *inj, QA *plain, QA *rot) {
+// up, sigmoid gate and stream mean, then quantizes the group plain and rotated. A 4-bit up is stored rotated.
+template <int UB> __global__ void k_hup(const float *part, const float *nr, Mat up, int has_inj, float *inj, QA *plain, QA *rot) {
     __shared__ float f[256], a4[4][64]; __shared__ QShared S; __shared__ QA qa[4];
     int g = blockIdx.x, m = blockIdx.y, t = threadIdx.x, s = t >> 6, r = t & 63;
     const float *p = part + (size_t)m * PS;
@@ -313,10 +314,11 @@ __global__ void k_hup(const float *part, const float *nr, Mat up, int has_inj, f
     __syncthreads();
     float v[8]; bool on = t < 32;
     for (int i = 0; i < 8; ++i) { float b = on ? f[8 * t + i] * (1.f / HC) : 0.f; v[i] = b * sigm(b); }
+    if (UB == 4) rotate(v, t & 7, (t >> 3) & 3, S.f, on);
     quant_group(v, t & 7, (t >> 3) & 3, S.mx, S.q, &qa[(t >> 3) & 3], on);
     __syncthreads();
     float y[TB]; y[0] = 0.f;
-    const int mi = 0; row_sum<8, 1>(up.w, up.groups, up.off, s * H + g * 64 + r, 0, 1, qa, &mi, y);
+    const int mi = 0; row_sum<UB, 1>(up.w, up.groups, up.off, s * H + g * 64 + r, 0, 1, qa, &mi, y);
     a4[s][r] = sigm(y[0]) * nr[((size_t)m * HC + s) * H + g * 64 + r];
     __syncthreads();
     on = t < 8;
@@ -467,7 +469,7 @@ __global__ void k_attn(const float *qg, const float *qn, const float *Kc, const 
 __global__ void k_route(const float *rl, int *sel, float *wt) {
     __shared__ float p[256], t[256]; __shared__ int ix[256];
     int m = blockIdx.x, e = threadIdx.x;
-    { float x = rl[(size_t)m * NE + e]; p[e] = x >= -3e38f ? x : -3e38f; } // NaN ranks last, so the ranks stay a permutation
+    { float x = rl[(size_t)m * NE + e]; p[e] = x >= -3e38f ? x < 3e38f ? x : 3e38f : -3e38f; } // NaN ranks last and infinities are clamped, so ranks stay a permutation and weights finite
     __syncthreads();
     float me = p[e]; int rank = 0;
     for (int i = 0; i < NE; ++i) rank += p[i] > me || (p[i] == me && i < e);
@@ -693,7 +695,7 @@ __global__ void k_hpick(const float *bv, const int *bi, int nb, int *out) { // t
     for (int i = t; i < nb; i += 256) if (bv[o + i] > b || (bv[o + i] == b && bv[o + i] > -1e30f && bi[o + i] < k)) { b = bv[o + i]; k = bi[o + i]; }
     v[t] = b; ix[t] = k;
     for (int l = 128; l; l >>= 1) { __syncthreads(); if (t < l && (v[t + l] > v[t] || (v[t + l] == v[t] && ix[t + l] < ix[t]))) { v[t] = v[t + l]; ix[t] = ix[t + l]; } }
-    if (!t) out[blockIdx.x] = ix[0];
+    if (!t) out[blockIdx.x] = ix[0] < 1 << 30 ? ix[0] : 0; // all NaN: row 0, as in k_argmax
 }
 
 template __global__ void k_gemm<1, 1>(Jobs);
@@ -720,9 +722,14 @@ template __global__ void k_hscan<4>(const uint8_t *, int, const QA *, int, float
 template __global__ void k_hexact<4>(Mat, const QA *, int, const int *, const int *, int, float *, int *);
 template __global__ void k_hscan<8>(const uint8_t *, int, const QA *, int, float *, float *, int *, int);
 template __global__ void k_hexact<8>(Mat, const QA *, int, const int *, const int *, int, float *, int *);
+template __global__ void k_hup<4>(const float *, const float *, Mat, int, float *, QA *, QA *);
+template __global__ void k_hup<8>(const float *, const float *, Mat, int, float *, QA *, QA *);
+template __global__ void k_repack<2>(uint8_t *);
 template __global__ void k_repack<3>(uint8_t *);
 template __global__ void k_repack<4>(uint8_t *);
 template __global__ void k_repack<8>(uint8_t *);
+template __global__ void k_expert<2, 4>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
+template __global__ void k_expert<2, 2>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
 template __global__ void k_expert<3, 4>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
 template __global__ void k_expertg<3, 4>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *, int);
 template __global__ void k_expert<3, 2>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
