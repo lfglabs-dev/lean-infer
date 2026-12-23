@@ -3273,7 +3273,15 @@ RESIDENT_CHAT(linfer_resident_session_take, (uint32_t tag), int, ((void)tag, SHA
 RESIDENT_CHAT(linfer_resident_session_release, (uint32_t tag), int, ((void)tag, SHARED((s_release(&g_share), 0), 0)), ((void)out, lean_box(0)))
 RESIDENT_CHAT(linfer_resident_session_crowded, (uint32_t tag), int, ((void)tag, SHARED((out = s_crowded(&g_share), 0), 0)), lean_box_uint32((uint32_t)out))
 RESIDENT_CHAT(linfer_resident_session_move, (uint32_t tag), int32_t, ((void)tag, SHARED(s_move(&g_share, &out), ENOTSUP)), lean_box_uint32((uint32_t)out))
-RESIDENT_CHAT(linfer_resident_session_step, (uint32_t slot, uint32_t tok), int32_t, ((void)slot, (void)tok, SHARED(slot < RCHATS ? s_step(&g_share, (int)slot, (int32_t)tok, &out) : EINVAL, ENOTSUP)), lean_box_uint32((uint32_t)out))
+#ifdef LINFER_ENABLE_CUDA
+static int resident_step(uint32_t slot, uint32_t tok, uint32_t width, lean_object **out) { /* n tokens, the n greedy tokens after them, the number of drafts made */
+    RAsk q; const int rc = slot < RCHATS && width <= RSTEP ? s_step(&g_share, (int)slot, (int32_t)tok, (int)width, &q) : EINVAL; if (rc) return rc;
+    *out = lean_alloc_sarray(1, 8 * q.n + 4, 8 * q.n + 4); uint8_t *p = lean_sarray_cptr(*out); const uint32_t d = (uint32_t)q.drafted;
+    memcpy(p, q.tok, 4 * q.n); memcpy(p + 4 * q.n, q.next, 4 * q.n); memcpy(p + 8 * q.n, &d, 4); return 0;
+}
+#endif
+RESIDENT_CHAT(linfer_resident_session_step, (uint32_t slot, uint32_t tok, uint32_t width), lean_object *, ((void)slot, (void)tok, (void)width, SHARED(resident_step(slot, tok, width, &out), ENOTSUP)), out ? out : lean_box(0))
+RESIDENT_CHAT(linfer_resident_session_keep, (uint32_t slot, uint32_t n), int, ((void)slot, (void)n, SHARED(slot < RCHATS && n <= RSTEP ? linfer_resident_keep(g_share.r, (int)slot, (int)n) : EINVAL, ENOTSUP)), ((void)out, lean_box(0)))
 RESIDENT_CHAT(linfer_resident_session_drop, (uint32_t slot), int, ((void)slot, SHARED(slot < RCHATS ? s_drop(&g_share, (int)slot) : EINVAL, ENOTSUP)), ((void)out, lean_box(0)))
 #else
 static lean_obj_res resident_absent(void) { return linfer_err("built without a resident engine (-KlinferCuda=1, -KlinferVulkan=1)", ENOTSUP); }
@@ -3289,5 +3297,6 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_release(uint32_t n) { (void)n; 
 LEAN_EXPORT lean_obj_res linfer_resident_session_crowded(uint32_t n) { (void)n; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_move(uint32_t n) { (void)n; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_drop(uint32_t n) { (void)n; return resident_absent(); }
-LEAN_EXPORT lean_obj_res linfer_resident_session_step(uint32_t slot, uint32_t tok) { (void)slot; (void)tok; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_resident_session_step(uint32_t slot, uint32_t tok, uint32_t width) { (void)slot; (void)tok; (void)width; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_resident_session_keep(uint32_t slot, uint32_t n) { (void)slot; (void)n; return resident_absent(); }
 #endif

@@ -1,12 +1,13 @@
 /* The host state machine of cuda/resident.h against a scripted driver: no GPU, no model.
    Covers container bounds, step positions, rejected drafts, staging reuse, sticky errors and parallel chats (cuda/share.h). */
 #include "../cuda/share.h"
+#include <math.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s [%s]\n", __FILE__, __LINE__, #x, r ? r->err : ""); exit(1); } } while (0)
 static LinferResident *r;
 static RStep steps[4096];
 static int32_t sent[4096][RCHUNK], sent_n[4096], reply[RSTEP];
-static int nstep, nsent, syncs, launches, captures, fail_launch, fail_copy, echo; /* echo: the token after t is t + 1 */
+static int nstep, nsent, syncs, launches, captures, fail_launch, fail_copy, echo, passes; /* echo: the token after t is t + 1 */
 static RRow row[RCHATS]; static int nrow;
 
 static int ok_ctx(void *c) { (void)c; return 0; }
@@ -22,9 +23,11 @@ static int m_in_async(Dev d, const void *s, size_t n, void *q) {
     return 0;
 }
 static int m_out_async(void *d, Dev s, size_t n, void *q) { (void)s; (void)q; if (!echo) { memcpy(d, reply, n); return 0; }
-    const int k = (nsent - 1) & 4095, m = (int)(n / 4); for (int i = 0; i < m; ++i) ((int32_t *)d)[i] = sent[k][sent_n[k] - m + i] + 1;
+    const int k = (nsent - 1) & 4095, m = (int)(n / 4);
+    if (m == 2 * sent_n[k]) { for (int i = 0; i < m / 2; ++i) { const int32_t t = sent[k][i]; const float p = t == 777 ? NAN : t % 7 ? .95f : .1f; ((int32_t *)d)[i] = t + (t % 5 ? 1 : 2); memcpy((int32_t *)d + m / 2 + i, &p, 4); } ++passes; return 0; } /* drafts: every fifth is wrong */ for (int i = 0; i < m; ++i) ((int32_t *)d)[i] = sent[k][sent_n[k] - m + i] + 1;
     return 0; }
-static int m_copy(Dev a, Dev b, size_t n, void *q) { (void)a; (void)b; (void)n; (void)q; return fail_copy; }
+static Dev moved[4096][2]; static int nmoved;
+static int m_copy(Dev a, Dev b, size_t n, void *q) { (void)n; (void)q; moved[nmoved & 4095][0] = a; moved[nmoved++ & 4095][1] = b; return fail_copy; }
 static int m_launch(void *f, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned g, unsigned h, void *s, void **p, void **x) {
     (void)f; (void)a; (void)e; (void)g; (void)h; (void)s; (void)x;
     CHECK(b && c && d && p); ++launches; return fail_launch;
@@ -46,7 +49,7 @@ static void fresh(void) {
     for (int l = 0; l < RLAYERS; ++l) { r->l[l].sa = l % 4 == 3; r->l[l].rec = r->l[l].cv = 64; }
     for (int h = 0; h < 16; ++h) { r->vs[h] = 97 + h; r->vo[h] = 1000 * h; }
     r->mult[0] = 3; r->mult[1] = 5; r->mult[2] = 7;
-    nstep = nsent = syncs = launches = captures = fail_launch = fail_copy = echo = 0;
+    nstep = nsent = syncs = launches = captures = fail_launch = fail_copy = echo = passes = 0;
 }
 
 static void put(uint8_t *p, uint64_t v, int n) { memcpy(p, &v, n); }
@@ -91,45 +94,66 @@ static int table(int edit) { /* one bank, one 64x64 4-bit tensor (2176 bytes) at
 /* Twelve threads send requests of different lengths; every chat must see its own tokens and positions. */
 enum { THREADS = 12, REQUESTS = 4 };
 static RShare share = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
-static int together; /* largest shared step */
+static int together, longest; /* most rows in a shared step, longest chain that was kept */
+/* One shared step of a chat; every token must follow the one before it, and the rows must hold the chain. Returns the number of tokens kept. */
+static int step(RShare *s, int slot, int32_t *t, int width) {
+    RAsk q; const int pos = r->chat[slot].pos; CHECK(!s_step(s, slot, *t, width, &q) && q.slot == slot && q.n >= 1 && q.n <= width && q.tok[0] == *t);
+    int k = 1; for (int i = 0; i < q.n; ++i) CHECK(q.next[i] == q.tok[i] + 1); while (k < q.n && q.tok[k] == q.next[k - 1]) ++k;
+    CHECK(linfer_resident_keep(r, slot, 0) == EINVAL && linfer_resident_keep(r, slot, q.n + 1) == EINVAL && !linfer_resident_keep(r, slot, k) && linfer_resident_keep(r, slot, 1) == EINVAL);
+    CHECK(r->chat[slot].pos == pos + k && r->chat[slot].last[0] == q.tok[k - 1]); *t = q.next[k - 1]; if (k > longest) longest = k; return k;
+}
 static void *client(void *arg) {
     const int id = (int)(intptr_t)arg; RShare *s = &share;
     for (int q = 0; q < REQUESTS; ++q) {
         const int n = 5 + 53 * ((id * 7 + q) % 6), gen = 20 + 9 * ((id + q) % 5); int32_t p[300], t, slot = -1; for (int i = 0; i < n; ++i) p[i] = 1000 * (id + 1) + 100 * q + i;
         s_lock(s); s_take(s); s_unlock(s);
-        s_lock(s); int crowd = s_crowded(s); CHECK(!linfer_resident_prefill(r, p, n, 0, &t) && t == p[n - 1] + 1); s_unlock(s);
-        for (int i = 0; i < gen; ++i) {
+        s_lock(s); int crowd = s_crowded(s); CHECK(!linfer_resident_prefill(r, p, n, id & 1, &t) && t == p[n - 1] + 1); s_unlock(s);
+        for (int i = 0, bad = 0; i < gen;) {
             s_lock(s); if (slot < 0 && (crowd || s_crowded(s))) CHECK(!s_move(s, &slot)); s_unlock(s);
             s_lock(s); int32_t x;
-            if (slot < 0) CHECK(!linfer_resident_verify(r, &t, 1, &x, NULL) && !linfer_resident_accept(r, 1) && r->len == n + i + 1);
-            else { if (i == 7) CHECK(s_step(s, slot, -1, &x) == EINVAL && strstr(r->bad, "range")); /* a bad request fails alone */
-                CHECK(!s_step(s, slot, t, &x) && r->chat[slot].pos == n + i + 1); if (nrow > together) together = nrow; }
-            CHECK(x == t + 1); t = x; s_unlock(s);
+            if (slot < 0) { CHECK(!linfer_resident_verify(r, &t, 1, &x, NULL) && !linfer_resident_accept(r, 1) && r->len == n + ++i && x == t + 1); t = x; }
+            else { RAsk q; if (i > 6 && !bad++) CHECK(s_step(s, slot, -1, 1, &q) == EINVAL && strstr(r->bad, "range")); /* a bad request fails alone */
+                i += step(s, slot, &t, 1 + id % RSTEP); CHECK(r->chat[slot].pos == n + i && t == p[n - 1] + 1 + i); if (nrow > together) together = nrow; }
+            s_unlock(s);
         }
         s_lock(s); if (slot < 0) s_release(s); else CHECK(!s_drop(s, slot)); s_unlock(s);
     }
     return NULL;
 }
-static void *stuck(void *arg) { int32_t x; (void)arg; s_lock(&share); CHECK(s_step(&share, 0, 5, &x) == EIO && !share.c[0].asked && !s_drop(&share, 0)); s_unlock(&share); return NULL; }
+static void *stuck(void *arg) { RAsk x; (void)arg; s_lock(&share); CHECK(s_step(&share, 0, 5, 1, &x) == EIO && !share.c[0].asked && !s_drop(&share, 0)); s_unlock(&share); return NULL; }
 static void parallel(void) {
-    int32_t p[20], t, slot; for (int i = 0; i < 20; ++i) p[i] = 10 + i;
+    int32_t p[20], t, slot; RAsk q; for (int i = 0; i < 20; ++i) p[i] = 10 + i;
     fresh(); echo = 1; r->crow = 48; share.r = r; r->between = s_between; r->between_arg = &share;
     s_lock(&share); s_take(&share); CHECK(!s_crowded(&share) && s_move(&share, &slot) == EINVAL && linfer_resident_chats(r, 0) == EINVAL && linfer_resident_chats(r, RCHATS + 1) == EINVAL);
     r->chats = THREADS; CHECK(!s_crowded(&share) && s_move(&share, &slot) == EINVAL && strstr(r->bad, "empty")); /* slots without memory: the scripted driver never touches it */
     /* a chat of 20 tokens moves with its pending updates; the shared step uses its position and then flushes like the session */
     CHECK(!linfer_resident_prefill(r, p, 20, 0, &t)); for (int i = 0; i < 18; ++i) CHECK(!linfer_resident_verify(r, &t, 1, &t, NULL) && !linfer_resident_accept(r, 1));
-    CHECK(r->npend == 2 && !s_move(&share, &slot) && !share.held && s_crowded(&share) && s_step(&share, slot + 1, t, &t) == EINVAL);
+    CHECK(r->npend == 2 && !s_move(&share, &slot) && !share.held && s_crowded(&share) && s_step(&share, slot + 1, t, 1, &q) == EINVAL && s_step(&share, slot, t, 0, &q) == EINVAL && s_step(&share, slot, t, 9, &q) == EINVAL);
     const int32_t h = r->hist[37]; const int nsl = r->nslot == RSLOTS ? 0 : r->nslot;
-    CHECK(!s_step(&share, slot, t, &t) && nrow == 1 && row[0].slot == slot && row[0].s.pos == 38 && row[0].s.np == 2 && !row[0].s.flush);
-    const uint64_t x2 = (uint64_t)(t - 1) * 3 ^ (uint64_t)h * 5; CHECK(r->slot[nsl].rows[3] == (int64_t)(x2 % 100 + 3000)); /* Engram row from the chat's own history */
-    for (int i = 0; i < 20; ++i) CHECK(!s_step(&share, slot, t, &t) && row[0].s.flush == (i == 13) && row[0].s.pos == 39 + i);
-    r->chat[slot].pos = RMAXPOS; CHECK(s_step(&share, slot, t, &t) == EINVAL && strstr(r->bad, "2048")); CHECK(!s_drop(&share, slot) && s_drop(&share, slot) == EINVAL && !s_crowded(&share)); s_unlock(&share);
+    const int32_t t0 = t; CHECK(step(&share, slot, &t, 1) == 1 && nrow == 1 && row[0].slot == slot && row[0].n == 1 && row[0].s.pos == 38 && row[0].s.np == 2 && !row[0].s.flush);
+    const uint64_t x2 = (uint64_t)t0 * 3 ^ (uint64_t)h * 5; CHECK(r->slot[nsl].rows[3] == (int64_t)(x2 % 100 + 3000)); /* Engram row from the chat's own history */
+    for (int i = 0; i < 20; ++i) CHECK(step(&share, slot, &t, 1) == 1 && row[0].s.flush == (i == 13) && row[0].s.pos == 39 + i);
+    r->chat[slot].pos = RMAXPOS - 3; CHECK(s_step(&share, slot, t, 4, &q) == EINVAL && strstr(r->bad, "2048") && !s_step(&share, slot, t, 3, &q) && s_step(&share, slot, t, 1, &q) == EINVAL && strstr(r->bad, "open")); CHECK(!s_drop(&share, slot) && s_drop(&share, slot) == EINVAL && !s_crowded(&share)); s_unlock(&share);
+    /* drafts: the drafter gets the accepted tokens it has not seen, then the anchor */
+    int32_t two[2], a[2]; s_lock(&share); for (int i = 0; i < 2; ++i) { s_take(&share); for (int k = 0; k < 20; ++k) p[k] = 101 + 100 * i + k; CHECK(!linfer_resident_prefill(r, p, 20, 1, a + i) && !s_move(&share, two + i) && r->chat[two[i]].hid == 1); }
+    for (int i = 0; i < 2; ++i) { s_drop(&share, two[1 - i]); int all = 0; while (all < 40) { const int left = r->chat[two[i]].hid, k0 = nsent; const int k = step(&share, two[i], a + i, 8); all += k; CHECK(r->chat[two[i]].hid == k && row[0].n == nrow && row[nrow - 1].i == nrow - 1 && row[nrow - 1].s.pos == row[0].s.pos + nrow - 1);
+            CHECK(sent_n[k0 & 4095] == (left > 1 ? left - 1 : 1)); if (left > 1) CHECK(sent[(k0 + 1) & 4095][0] == sent[k0 & 4095][left - 2] + 1); }
+        CHECK(all >= 40); r->chat[two[1 - i]].used = 1; }
+    /* both in one step: chat 0 stops at its first draft, the other row moves up in the drafter's states and goes on; NaN also stops a chain */
+    for (int nan = 0; nan < 2; ++nan) { r->pmhy = 1 << 30; r->chid = 1ull << 40; nmoved = 0; const int first = nsent;
+        RAsk w[2] = { { .slot = two[0], .width = 8, .tok = { nan ? 777 : 7 * 31 } }, { .slot = two[1], .width = 5, .tok = { 7 * 31 + 1 } } }; const int p0 = r->chat[two[0]].pos, p1 = r->chat[two[1]].pos, fill = r->chat[two[0]].hid + r->chat[two[1]].hid - 2;
+        CHECK(!linfer_resident_shared(r, 2, w) && w[0].n == 1 && w[0].drafted == 1 && w[1].n == 5 && w[1].drafted == 4 && nsent - first == 5 + (fill > 0));
+        int up = 0; for (int i = 0; i < nmoved; ++i) up += moved[i][0] == r->pmhy && moved[i][1] == r->pmhy + RHW * 4; CHECK(up == 1);
+        CHECK(nrow == 6 && row[0].slot == two[0] && row[0].n == 1 && row[0].s.pos == p0 && row[1].slot == two[1] && row[1].n == 5 && row[5].i == 4 && row[5].n == 0 && row[5].s.pos == p1 + 4 && w[1].next[4] == w[1].tok[4] + 1);
+        CHECK(!linfer_resident_keep(r, two[0], 1) && !linfer_resident_keep(r, two[1], 2) && r->chat[two[1]].hid == 2 && r->chat[two[1]].t[0] == w[1].tok[1]); }
+    CHECK(longest > 3); s_drop(&share, two[0]); s_drop(&share, two[1]); for (int i = 0; i < 20; ++i) p[i] = 10 + i;
+    s_unlock(&share);
     pthread_t th[THREADS]; for (intptr_t i = 0; i < THREADS; ++i) CHECK(!pthread_create(th + i, NULL, client, (void *)i));
     for (int i = 0; i < THREADS; ++i) CHECK(!pthread_join(th[i], NULL));
     CHECK(together > RSTEP && !share.held && !share.waiting && !s_chats(&share));
     /* a driver error reaches every chat and nobody waits forever */
     s_lock(&share); for (int i = 0; i < 2; ++i) { s_take(&share); CHECK(!linfer_resident_prefill(r, p, 20, 0, &t) && !s_move(&share, &slot)); }
-    share.c[0].asked = 1; share.c[0].tok = 5; fail_launch = 700; CHECK(s_step(&share, 1, 5, &t) == EIO && share.c[0].rc == EIO && !share.c[0].asked); s_unlock(&share);
+    share.c[0].asked = 1; share.c[0].q = (RAsk){ .slot = 0, .width = 1, .tok = { 5 } }; fail_launch = 700; CHECK(s_step(&share, 1, 5, 1, &q) == EIO && share.c[0].rc == EIO && !share.c[0].asked); s_unlock(&share);
     /* a driver error while a chat moves: its slot stays free, the session can be given back, and a chat that waits for a step gets the error */
     fresh(); echo = 1; r->crow = 48; r->chats = THREADS; share.r = r; share.held = 0; s_lock(&share);
     for (int i = 0; i < 2; ++i) { s_take(&share); CHECK(!linfer_resident_prefill(r, p, 20, 0, &t)); if (!i) CHECK(!s_move(&share, &slot) && !slot); }
