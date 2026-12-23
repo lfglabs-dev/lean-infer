@@ -478,6 +478,59 @@ __global__ void k_attn(const float *qg, const float *qn, const float *Kc, const 
     for (int p = 0; p < L; ++p) acc += sc[p] * Vc[((size_t)p * 2 + hk) * 256 + i];
     out[((size_t)m * 16 + hq) * 256 + i] = acc * inv * sigm(qr[256 + i]);
 }
+// k_attn for prompt chunks: one block per (four query heads, token). The heads share one key and value head, so each cached key and value is read once for
+// four queries. Every sum keeps k_attn's order, so the results are the same bits. Used without an offset.
+enum { AQ = 4 };
+__global__ void k_attnw(const float *qg, const float *qn, const float *Kc, const float *Vc, float *out, const Step *st, const float2 *rope) {
+    const int pos = st->pos;
+    __shared__ __align__(16) float q[AQ][256]; __shared__ float ss[AQ][256], sc[AQ][MAXPOS];
+    const int m = blockIdx.y, i = threadIdx.x, L = pos + m + 1, hk = blockIdx.x * AQ >> 3;
+    const float *qr = qg + ((size_t)m * 16 + blockIdx.x * AQ) * 512;
+    float v[AQ];
+    UNROLL for (int n = 0; n < AQ; ++n) { v[n] = qr[n * 512 + i]; ss[n][i] = v[n] * v[n]; }
+    __syncthreads();
+    for (int l = 128; l; l >>= 1) { if (i < l) UNROLL for (int n = 0; n < AQ; ++n) ss[n][i] += ss[n][i + l]; __syncthreads(); }
+    UNROLL for (int n = 0; n < AQ; ++n) q[n][i] = v[n] = v[n] / sqrtf(ss[n][0] / 256.f + 1e-6f) * (1.f + qn[i]);
+    __syncthreads();
+    if (i < 64) {
+        const float2 w = rope[(pos + m) * 32 + (i & 31)]; const float c = w.x, s = w.y;
+        UNROLL for (int n = 0; n < AQ; ++n) v[n] = i < 32 ? q[n][i] * c - q[n][i + 32] * s : q[n][i] * c + q[n][i - 32] * s;
+    }
+    __syncthreads();
+    UNROLL for (int n = 0; n < AQ; ++n) q[n][i] = v[n];
+    __syncthreads();
+    float mx[AQ]; UNROLL for (int n = 0; n < AQ; ++n) mx[n] = -1e30f;
+    const int lane = i & 7, p0 = i >> 3; // 8 threads share a position, 32 dims each
+    float ql[AQ][32]; UNROLL for (int n = 0; n < AQ; ++n) ld4(ql[n], q[n] + lane * 32, 32);
+    for (int it = 0; it <= (L - 1) / 32; ++it) {
+        const int p = p0 + 32 * it;
+        float d[AQ]; UNROLL for (int n = 0; n < AQ; ++n) d[n] = 0.f;
+        if (p < L) {
+            float kv[32]; ld4(kv, Kc + ((size_t)p * 2 + hk) * 256 + lane * 32, 32);
+            UNROLL for (int t = 0; t < 32; ++t) UNROLL for (int n = 0; n < AQ; ++n) d[n] += ql[n][t] * kv[t];
+        }
+        UNROLL for (int n = 0; n < AQ; ++n) ss[n][i] = d[n];
+        __syncthreads();
+        if (lane == 0 && p < L) UNROLL for (int n = 0; n < AQ; ++n) { UNROLL for (int t = 1; t < 8; ++t) d[n] += ss[n][i + t]; d[n] *= 1.f / 16.f; sc[n][p] = d[n]; mx[n] = fmaxf(mx[n], d[n]); }
+        __syncthreads();
+    }
+    UNROLL for (int n = 0; n < AQ; ++n) ss[n][i] = mx[n];
+    __syncthreads();
+    for (int l = 128; l; l >>= 1) { if (i < l) UNROLL for (int n = 0; n < AQ; ++n) ss[n][i] = fmaxf(ss[n][i], ss[n][i + l]); __syncthreads(); }
+    UNROLL for (int n = 0; n < AQ; ++n) mx[n] = ss[n][0];
+    __syncthreads();
+    UNROLL for (int n = 0; n < AQ; ++n) { float e = 0.f; for (int p = i; p < L; p += 256) { sc[n][p] = expf(sc[n][p] - mx[n]); e += sc[n][p]; } ss[n][i] = e; }
+    __syncthreads();
+    for (int l = 128; l; l >>= 1) { if (i < l) UNROLL for (int n = 0; n < AQ; ++n) ss[n][i] += ss[n][i + l]; __syncthreads(); }
+    float acc[AQ]; UNROLL for (int n = 0; n < AQ; ++n) acc[n] = 0.f;
+    const float *vp = Vc + hk * 256 + i; int p = 0;
+    for (; p + 8 <= L; p += 8) { // the eight loads are issued together
+        float x[8]; UNROLL for (int t = 0; t < 8; ++t) x[t] = vp[(size_t)(p + t) * 512];
+        UNROLL for (int t = 0; t < 8; ++t) UNROLL for (int n = 0; n < AQ; ++n) acc[n] += sc[n][p + t] * x[t];
+    }
+    for (; p < L; ++p) { const float x = vp[(size_t)p * 512]; UNROLL for (int n = 0; n < AQ; ++n) acc[n] += sc[n][p] * x; }
+    UNROLL for (int n = 0; n < AQ; ++n) out[((size_t)m * 16 + blockIdx.x * AQ + n) * 256 + i] = acc[n] * (1.f / ss[n][0]) * sigm(qr[n * 512 + 256 + i]);
+}
 
 // --- mixture of experts ---------------------------------------------------------------------------
 // Softmax over 256 logits, greedy top 8 (earlier index wins ties), renormalized. One block per token.
