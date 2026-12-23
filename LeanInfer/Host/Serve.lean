@@ -116,6 +116,8 @@ structure ServerConfig where
   cdspProbe : Option CdspProbeReceipt := none
   tokenizer : Option Qwen4Tokenizer := none
   runtime : Option Qwen4Runtime := none
+  /-- Completions that may run at the same time. More than one needs the CUDA session. -/
+  parallel : Nat := 1
   deriving Inhabited
 
 /-- Method 0 receipt that names a live unsigned-PD skel (`LINF`, VTCM mapped, `rcSum = 0`). -/
@@ -362,10 +364,10 @@ def dispatchServe (state : ServeState) (req : HttpRequest) : IO HttpResponse :=
   dispatchRoutes (serveRoutes state) req
 
 /-- Daemon accept loop: serves `GET /health` and `GET /v1/models` immediately on the accept thread
-    while running at most one `POST /v1/chat/completions` generation on a dedicated background task,
+    while running at most `state.parallel` `POST /v1/chat/completions` generations on dedicated background tasks,
     so live telemetry polling sees `prefilling` / `decoding` transitions without CDSP contention. -/
 private def serveDaemonConcurrent (listenFd : Fd) (state : ServeState) : IO Unit := do
-  let mut activePost? : Option (Task (Except IO.Error Unit)) := none
+  let mut active : Array (Task (Except IO.Error Unit)) := #[]
   try
     while true do
       match ← tcpAcceptPoll listenFd 1000 with
@@ -378,8 +380,10 @@ private def serveDaemonConcurrent (listenFd : Fd) (state : ServeState) : IO Unit
           discard <| closeFd clientFd
         | .ok req =>
           if req.method == "POST" then
-            if let some prev := activePost? then
-              discard <| IO.wait prev
+            active ← active.filterM fun t => return !(← IO.hasFinished t)
+            while active.size ≥ max state.parallel 1 do
+              if h : 0 < active.toList.length then discard <| IO.waitAny active.toList h
+              active ← active.filterM fun t => return !(← IO.hasFinished t)
             let t ← IO.asTask (prio := .dedicated) do
               try
                 let resp ← try
@@ -389,7 +393,7 @@ private def serveDaemonConcurrent (listenFd : Fd) (state : ServeState) : IO Unit
                 discard <| writeAll clientFd resp.toWireBytes false
               finally
                 discard <| closeFd clientFd
-            activePost? := some t
+            active := active.push t
           else
             try
               let resp ← try
@@ -400,13 +404,10 @@ private def serveDaemonConcurrent (listenFd : Fd) (state : ServeState) : IO Unit
             finally
               discard <| closeFd clientFd
       | .error _ =>
-        if let some prev := activePost? then
-          if ← IO.hasFinished prev then
-            discard <| IO.wait prev
-            activePost? := none
+        active ← active.filterM fun t => return !(← IO.hasFinished t)
   finally
-    if let some prev := activePost? then
-      discard <| IO.wait prev
+    for t in active do
+      discard <| IO.wait t
 
 /-- Bind `host:port` and serve. `maxRequests = 0` runs continuously as a daemon across idle poll
     timeouts; a positive count serves up to `maxRequests` connections synchronously. -/

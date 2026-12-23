@@ -137,4 +137,33 @@ opaque residentVerify (tokensU32 : @& ByteArray) (logits : UInt32) : IO ByteArra
 @[extern "linfer_resident_session_accept"]
 opaque residentAccept (n : UInt32) : IO Unit
 
+/-! Parallel chats (`cuda/share.h`). A request takes the session, runs its prompt, and either keeps the session
+    or moves to a slot. Slots decode together, one token each per step. -/
+
+/-- Allocate `n` slots, 1 to 64. Once per session. -/
+@[extern "linfer_resident_session_chats"]
+opaque residentChats (n : UInt32) : IO Unit
+
+/-- Wait until the session is free and own it. -/
+@[extern "linfer_resident_session_take"]
+opaque residentTake (tag : UInt32) : IO Unit
+
+@[extern "linfer_resident_session_release"]
+opaque residentRelease (tag : UInt32) : IO Unit
+
+/-- Nonzero if slots exist and another request waits for the session or decodes in a slot. -/
+@[extern "linfer_resident_session_crowded"]
+opaque residentCrowded (tag : UInt32) : IO UInt32
+
+/-- Copy the owned session into a free slot and release it. Returns the slot. -/
+@[extern "linfer_resident_session_move"]
+opaque residentMove (tag : UInt32) : IO UInt32
+
+/-- The greedy token after `token` in `slot`. Waits until every other slot has asked too. -/
+@[extern "linfer_resident_session_step"]
+opaque residentStep (slot token : UInt32) : IO UInt32
+
+@[extern "linfer_resident_session_drop"]
+opaque residentDrop (slot : UInt32) : IO Unit
+
 end LeanInfer.Host
