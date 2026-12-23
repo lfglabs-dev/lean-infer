@@ -339,12 +339,13 @@ before any launch. Lean decides which drafts are accepted. See
 
 ## Optional resident Vulkan session
 
-`vulkan/resident.comp`, 298 lines, fnv1a64=0xfe35f617768d645c
-`vulkan/resident.h`, 673 lines, fnv1a64=0x4d074f44922bb0db
+`vulkan/resident.comp`, 305 lines, fnv1a64=0x006d4ccbd19c14ae
+`vulkan/resident.h`, 673 lines, fnv1a64=0x25b2687a0257453c
 `vulkan/pager.h`, 103 lines, fnv1a64=0x22368527882d6536
 `vulkan/guard.h`, 80 lines, fnv1a64=0xc212826ae0db5db0
-`vulkan/embed.py`, 55 lines, fnv1a64=0x73b74caf2aec19fa
-`tests/vulkan_resident.c`, 306 lines, fnv1a64=0x8f0ff5daa84ba144
+`vulkan/embed.py`, 55 lines, fnv1a64=0x685ad3505e8b37c1
+`tests/vulkan_resident.c`, 308 lines, fnv1a64=0x00fe695ab0187d3d
+`tests/vulkan_head.c`, 71 lines, fnv1a64=0xbfdc0eac3f2a4ced
 
 Excluded unless `LINFER_ENABLE_VULKAN` is defined, and idle unless
 `LINFER_RESIDENT=vulkan`. Trust the shaders, the GLSL compiler, the driver, the direct

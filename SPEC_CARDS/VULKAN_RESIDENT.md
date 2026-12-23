@@ -60,7 +60,9 @@ apart from the low four, plus one rounded-up norm per row and group for the part
 leave out (1.5 % more bytes). Greedy decoding needs the best token, not all logits. The GPU scores
 every row from the high bits and bounds the error by Cauchy-Schwarz. It then scores exactly only the rows
 whose upper bound reaches the exact score of the best coarse row. The result is the greedy
-token of the full product, the lowest index among equals. How many rows remain depends on the
+token of the full product, the lowest index among equals. NaN never wins, and a row or threshold
+that is not finite excludes nothing. The slack for rounding is relative to the sum of the absolute
+terms, so it also holds for large and cancelling scores. How many rows remain depends on the
 input, so that pass is an indirect dispatch whose size the GPU writes. A request for logits runs the full
 product. Drafts use the high bits of the first 65,536 rows without a correction: a draft may be
 wrong, the verified text may not.
@@ -89,7 +91,8 @@ needs a large contiguous page table, and searching for one stalls every process.
   format, shape, alignment and file span is checked before the driver is loaded.
 - Experts have 2 or 3 bits, one width for all 40 layers. The drafter's experts may have another
   width; then 32 slots of the cache are reserved for them. Hyper-connection `up` matrices have 4 or 8
-  bits. Everything below 8 bits must be stored in the Hadamard-64 basis, 8-bit matrices must not.
+  bits. The token embedding has 4 bits and may be stored in the Hadamard-64 basis or not. Every other
+  matrix below 8 bits must be stored in that basis, 8-bit matrices must not.
 - 2,048 positions, one session per process, one request at a time, greedy decoding only.
 - Vulkan 1.3 with integer dot products, 22 storage buffers per stage, workgroups of 512 x 1 and
   8 x 32, and a compute queue in queue family 0. All of it is checked. Linux with `io_uring`, direct reads and memory pressure counters.
@@ -107,4 +110,6 @@ on the cache size, on prefetch or on rejected drafts.
 malformed containers, wrong shapes, direct reads, reads that never finish, eviction, routing with NaN
 logits, step positions, refused requests, driver errors, a lost device and every guard rule. It checks
 the weight and destination span of each matrix product. It executes no shader.
-Shader evidence needs a Vulkan device and is recorded with each change.
+`tests/vulkan_head.sh DRIVER` needs a Vulkan device: it compares the two-stage head with the full product
+on random and crafted matrices with NaN, infinities, ties and large terms that cancel.
+Other shader evidence is recorded with each change.

@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-SHA256 = "a1e994ebaf41d8c1c4e4dfcbed740ab1b6d3b5af9203f7309c0fbf8806b858e7"
+SHA256 = "02d348def315efdd6ba10a8ac902ddd879d068e097bd6a4b6894e074cebb9f79"
 # The order is the order of VKernel in resident.h, followed by gemm[bits][segments][tokens],
 # split[all, high nibbles][segments][tokens] and hscan[tokens].
 KERNELS = ["quant", "hnorm", "siluq", "hmix", "swiglu", "inject", "delta", "kv", "attn", "expert2", "expert3", "moeout",

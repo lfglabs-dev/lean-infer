@@ -282,7 +282,7 @@ static inline int v_layers(LinferVulkan *r) { // every shape the kernels rely on
         }
         y->st.n = n * 4;
     }
-    VTensor *e = v_find(r, "tok_embd", ""); if (!r->err[0] && (!e || e->fmt != 2 || e->rows != VVOCAB || e->cols != VH)) v_fail(r, "tensor tok_embd: need %dx%d at 4 bits", VVOCAB, VH); else if (e) { r->emb = e->off; r->emb_had = e->had; }
+    VTensor *e = v_find(r, "tok_embd", ""); if (!r->err[0] && (!e || e->fmt != 2 || (e->had && e->had != 64) || e->rows != VVOCAB || e->cols != VH)) v_fail(r, "tensor tok_embd: need %dx%d at 4 bits, rotated by 64 or not at all", VVOCAB, VH); else if (e) { r->emb = e->off; r->emb_had = e->had; }
     r->head = v_mat(r, "lm_head", "", 8, VVOCAB, VH); r->fin = v_hyper(r, "hc_mix", "", 0); r->mix = v_hyper(r, "mtp.mix", "", 0); r->fce = v_mat(r, "mtp.fc_emb", "", 4, VH, VH); r->fch = v_mat(r, "mtp.fc_hid", "", 4, VH, VH); r->nemb = v_vec(r, "mtp.n_emb", "", VH); r->nhid = v_vec(r, "mtp.n_hid", "", VHW);
     r->pk = v_mat(r, "b.1.ple.k_proj", "", 4, VHW, VH); r->pv = v_mat(r, "b.1.ple.v_proj", "", 4, VH, VH); r->pnk = v_vec(r, "b.1.ple.n_key", "", VHW); r->pnq = v_vec(r, "b.1.ple.n_qry", "", VHW); r->pnc = v_vec(r, "b.1.ple.n_cnv", "", VHW); r->pcw = v_vec(r, "b.1.ple.conv", "", 4 * VHW);
     const uint64_t m = VCHUNK; uint64_t *s = &r->sused, *h = &r->hused; v_take(s, 64); v_take(h, 64); // host words 0-2: position, pending updates, flush
@@ -323,11 +323,11 @@ static inline uint8_t *v_slot(const LinferVulkan *r, int s, uint32_t *sel) { // 
     sel[0] = own ? VBANKS - 1 : i / per; const uint64_t at = (uint64_t)(own ? i : i % per) * n; sel[1] = (uint32_t)(at / 8); return r->E[sel[0]].p + at;
 }
 // Split tile of an 8-bit matrix: high nibbles (2048 bytes), scales (128), per row the norm of the dropped nibbles in units of 60/255,
-// rounded up (64), low nibbles (2048). A scan reads the first half only; the nibbles are in the order of a 4-bit tile.
+// rounded up in integers (64), low nibbles (2048). A scan reads the first half only; the nibbles are in the order of a 4-bit tile.
 static inline void v_split(const uint8_t *o, uint8_t *d) { // o: from v_unplane
     memset(d, 0, VST); memcpy(d + 2048, o + 4096, 128);
     for (int r = 0; r < 64; ++r) { int e = 0; for (int p = 0; p < 64; ++p) { const int v = o[r * 64 + p], i = 32 * (p >> 5) + 8 * (p & 3) + (p >> 2 & 7), s = 4 * (i & 1), y = 2 * (v & 15) - 15; d[r * 32 + i / 2] |= (uint8_t)((v >> 4) << s); d[2240 + r * 32 + i / 2] |= (uint8_t)((v & 15) << s); e += y * y; }
-        const int u = (int)ceil(sqrt(e * .25) * 1.0001 * (255. / 60)); d[2176 + r] = (uint8_t)(u > 255 ? 255 : u); }
+        int u = 0; while (u * u * 14400 < e * 65025) ++u; d[2176 + r] = (uint8_t)u; } // (60u / 255)^2 >= e / 4; e <= 64 * 225 needs exactly 255
 }
 static inline uint8_t *v_tile(const LinferVulkan *r, const VTensor *t, uint64_t i) { // address of split tile i; pieces hold whole tile rows
     const uint64_t G = (uint64_t)t->cols / 64, tr = G * VST, at = (uint64_t)t->w * 16; uint64_t row = i / G, c = at / VPIECE, o = at % VPIECE; const uint64_t per = (VPIECE - o) / tr;
