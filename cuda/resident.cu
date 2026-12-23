@@ -282,27 +282,36 @@ enum { PS = 8 * 260 };
 __global__ void k_hdown(const float *hy, const float *w, Mat down, Mat inj, float *nr, float *part) {
     __shared__ float ss[256], sh[4][64]; __shared__ QShared S[4]; __shared__ QA qa[16];
     int c = blockIdx.x & 7, rt = blockIdx.x >> 3, m = blockIdx.y, s = c >> 1, half = c & 1, t = threadIdx.x;
-    float v[8], z = 0.f;
+    const Mat &a = rt < 4 ? down : inj;
+    const int r = t & 63, sg = t >> 6, row = (rt < 4 ? rt * 64 : 0) + r, tw = 512 * a.bits; const bool on = row < a.rows;
+    float v[8], n[8], z = 0.f;
     const float *src = hy + ((size_t)m * HC + s) * H + 8 * t, *ww = w + s * H + 8 * t;
+    // Everything this thread reads is requested before the first barrier, so it waits for memory about once.
+    Grp wg[4]; uint16_t ws[4];
+    if (on) UNROLL for (int k = 0; k < 4; ++k) {
+        const uint8_t *b = a.w + ((size_t)(row >> 6) * a.groups + c * 16 + sg + 4 * k) * (tw + 128);
+        if (a.bits == 4) group_load<4>(wg[k], b, r); else group_load<8>(wg[k], b, r);
+        ws[k] = ((const uint16_t *)(b + tw))[r];
+    }
+    UNROLL for (int i = 0; i < 8; ++i) n[i] = ww[i];
     UNROLL for (int i = 0; i < 8; ++i) { v[i] = src[i]; z += v[i] * v[i]; }
     ss[t] = z;
     __syncthreads();
     for (int l = 128; l; l >>= 1) { if (t < l) ss[t] += ss[t + l]; __syncthreads(); }
     float inv = 1.f / sqrtf(ss[0] / (float)H + 1e-6f);
     int gg = t >> 3; bool mine = (gg >> 4) == half;
-    UNROLL for (int i = 0; i < 8; ++i) { v[i] = v[i] * inv * (1.f + ww[i]); if (!rt && mine) nr[((size_t)m * HC + s) * H + 8 * t + i] = v[i]; }
+    UNROLL for (int i = 0; i < 8; ++i) { v[i] = v[i] * inv * (1.f + n[i]); if (!rt && mine) nr[((size_t)m * HC + s) * H + 8 * t + i] = v[i]; }
     quant_group(v, t & 7, gg & 7, S[gg >> 3].mx, S[gg >> 3].q, &qa[gg & 15], mine);
     __syncthreads();
-    const Mat &a = rt < 4 ? down : inj;
-    int r = t & 63, sg = t >> 6, row = (rt < 4 ? rt * 64 : 0) + r; float y[TB]; y[0] = 0.f;
-    if (row < a.rows) for (int g = sg; g < 16; g += 4) {
-        const int tw = 512 * a.bits; const uint8_t *b = a.w + ((size_t)(row >> 6) * a.groups + c * 16 + g) * (tw + 128);
-        int acc = 0; const int mi = 0; if (a.bits == 4) group_dot<4, 1>(b, r, qa + g, &mi, &acc); else group_dot<8, 1>(b, r, qa + g, &mi, &acc);
-        y[0] += f16(((const uint16_t *)(b + tw))[r]) * qa[g].xs * ((float)acc + a.off * (float)qa[g].sum);
+    float y = 0.f;
+    if (on) UNROLL for (int k = 0; k < 4; ++k) {
+        const QA &x = qa[sg + 4 * k]; int acc = 0; const int mi = 0;
+        if (a.bits == 4) group_acc<4, 1>(wg[k], &x, &mi, &acc); else group_acc<8, 1>(wg[k], &x, &mi, &acc);
+        y += f16(ws[k]) * x.xs * ((float)acc + a.off * (float)x.sum);
     }
-    sh[sg][r] = y[0];
+    sh[sg][r] = y;
     __syncthreads();
-    if (!sg && row < a.rows) part[(size_t)m * PS + c * 260 + rt * 64 + r] = sh[0][r] + sh[1][r] + sh[2][r] + sh[3][r];
+    if (!sg && on) part[(size_t)m * PS + c * 260 + rt * 64 + r] = sh[0][r] + sh[1][r] + sh[2][r] + sh[3][r];
 }
 // k_hup: block = (output group, token), 256 threads = 4 streams x 64 rows. Finishes down, applies silu,
 // up, sigmoid gate and stream mean, then quantizes the group plain and rotated. A 4-bit up is stored rotated.
@@ -310,6 +319,9 @@ template <int UB> __global__ void k_hup(const float *part, const float *nr, Mat 
     __shared__ float f[256], a4[4][64]; __shared__ QShared S; __shared__ QA qa[4];
     int g = blockIdx.x, m = blockIdx.y, t = threadIdx.x, s = t >> 6, r = t & 63;
     const float *p = part + (size_t)m * PS;
+    const int uw = 512 * UB; const uint8_t *ub = up.w + ((size_t)(s * (H / 64) + g) * up.groups) * (uw + 128);
+    Grp wg[4]; uint16_t ws[4]; const float nv = nr[((size_t)m * HC + s) * H + g * 64 + r]; // requested first, as in k_hdown
+    UNROLL for (int k = 0; k < 4; ++k) { group_load<UB>(wg[k], ub + k * (uw + 128), r); ws[k] = ((const uint16_t *)(ub + k * (uw + 128) + uw))[r]; }
     float x = 0.f;
     UNROLL for (int c = 0; c < 8; ++c) x += p[c * 260 + t];
     f[t] = x;
@@ -320,9 +332,9 @@ template <int UB> __global__ void k_hup(const float *part, const float *nr, Mat 
     if (UB == 4) rotate(v, t & 7, (t >> 3) & 3, S.f, on);
     quant_group(v, t & 7, (t >> 3) & 3, S.mx, S.q, &qa[(t >> 3) & 3], on);
     __syncthreads();
-    float y[TB]; y[0] = 0.f;
-    const int mi = 0; row_sum<UB, 1>(up.w, up.groups, up.off, s * H + g * 64 + r, 0, 1, qa, &mi, y);
-    a4[s][r] = sigm(y[0]) * nr[((size_t)m * HC + s) * H + g * 64 + r];
+    float y = 0.f;
+    UNROLL for (int k = 0; k < 4; ++k) { int acc = 0; const int mi = 0; group_acc<UB, 1>(wg[k], qa + k, &mi, &acc); y = fmaf(f16(ws[k]) * qa[k].xs, fmaf(up.off, (float)qa[k].sum, (float)acc), y); }
+    a4[s][r] = sigm(y) * nv;
     __syncthreads();
     on = t < 8;
     UNROLL for (int i = 0; i < 8; ++i) v[i] = on ? (a4[0][8 * t + i] + a4[1][8 * t + i] + a4[2][8 * t + i] + a4[3][8 * t + i]) * (1.f / HC) : 0.f;
