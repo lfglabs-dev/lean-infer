@@ -25,6 +25,7 @@ __device__ __forceinline__ float4 make_float4(float a, float b, float c, float d
 __device__ __forceinline__ int atomicAdd(int *p, int v) { return __nvvm_atom_add_gen_i(p, v); }
 // exp by 2^j * 2^f, |f| <= 1/2 after an exact two-step reduction
 __device__ __forceinline__ float expf(float x) {
+    x = x < -104.f ? -104.f : x > 89.4f ? 89.4f : x; // past both ends the result is 0 or infinity; NaN stays
     float j = __builtin_rintf(x * 1.44269504f); j = fminf(fmaxf(j, -150.f), 129.f);
     float r = fmaf(j, -0.693147182f, x); r = fmaf(j, 1.90465421e-9f, r);
     float p = fmaf(fmaf(fmaf(fmaf(fmaf(1.38888889e-3f, r, 8.33333333e-3f), r, 4.16666667e-2f), r, 1.66666667e-1f), r, .5f), r, 1.f); p = fmaf(p, r, 1.f);
