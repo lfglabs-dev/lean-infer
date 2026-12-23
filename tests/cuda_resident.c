@@ -1,6 +1,7 @@
 /* The host state machine of cuda/resident.h against a scripted driver: no GPU, no model.
    Covers container bounds, step positions, rejected drafts, staging reuse, sticky errors and parallel chats (cuda/share.h). */
 #include "../cuda/share.h"
+#include <math.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s [%s]\n", __FILE__, __LINE__, #x, r ? r->err : ""); exit(1); } } while (0)
 static LinferResident *r;
@@ -23,9 +24,10 @@ static int m_in_async(Dev d, const void *s, size_t n, void *q) {
 }
 static int m_out_async(void *d, Dev s, size_t n, void *q) { (void)s; (void)q; if (!echo) { memcpy(d, reply, n); return 0; }
     const int k = (nsent - 1) & 4095, m = (int)(n / 4);
-    if (m == 2 * sent_n[k]) { for (int i = 0; i < m / 2; ++i) { const int32_t t = sent[k][i]; const float p = t % 7 ? .95f : .3f; ((int32_t *)d)[i] = t + (t % 5 ? 1 : 2); memcpy((int32_t *)d + m / 2 + i, &p, 4); } ++passes; return 0; } /* drafts: every fifth is wrong */ for (int i = 0; i < m; ++i) ((int32_t *)d)[i] = sent[k][sent_n[k] - m + i] + 1;
+    if (m == 2 * sent_n[k]) { for (int i = 0; i < m / 2; ++i) { const int32_t t = sent[k][i]; const float p = t == 777 ? NAN : t % 7 ? .95f : .1f; ((int32_t *)d)[i] = t + (t % 5 ? 1 : 2); memcpy((int32_t *)d + m / 2 + i, &p, 4); } ++passes; return 0; } /* drafts: every fifth is wrong */ for (int i = 0; i < m; ++i) ((int32_t *)d)[i] = sent[k][sent_n[k] - m + i] + 1;
     return 0; }
-static int m_copy(Dev a, Dev b, size_t n, void *q) { (void)a; (void)b; (void)n; (void)q; return fail_copy; }
+static Dev moved[4096][2]; static int nmoved;
+static int m_copy(Dev a, Dev b, size_t n, void *q) { (void)n; (void)q; moved[nmoved & 4095][0] = a; moved[nmoved++ & 4095][1] = b; return fail_copy; }
 static int m_launch(void *f, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned g, unsigned h, void *s, void **p, void **x) {
     (void)f; (void)a; (void)e; (void)g; (void)h; (void)s; (void)x;
     CHECK(b && c && d && p); ++launches; return fail_launch;
@@ -132,11 +134,18 @@ static void parallel(void) {
     const uint64_t x2 = (uint64_t)t0 * 3 ^ (uint64_t)h * 5; CHECK(r->slot[nsl].rows[3] == (int64_t)(x2 % 100 + 3000)); /* Engram row from the chat's own history */
     for (int i = 0; i < 20; ++i) CHECK(step(&share, slot, &t, 1) == 1 && row[0].s.flush == (i == 13) && row[0].s.pos == 39 + i);
     r->chat[slot].pos = RMAXPOS - 3; CHECK(s_step(&share, slot, t, 4, &q) == EINVAL && strstr(r->bad, "2048") && !s_step(&share, slot, t, 3, &q) && s_step(&share, slot, t, 1, &q) == EINVAL && strstr(r->bad, "open")); CHECK(!s_drop(&share, slot) && s_drop(&share, slot) == EINVAL && !s_crowded(&share)); s_unlock(&share);
-    /* drafts: the drafter gets the accepted tokens it has not seen, then the anchor; two chats with chains of different lengths share a step */
+    /* drafts: the drafter gets the accepted tokens it has not seen, then the anchor */
     int32_t two[2], a[2]; s_lock(&share); for (int i = 0; i < 2; ++i) { s_take(&share); for (int k = 0; k < 20; ++k) p[k] = 101 + 100 * i + k; CHECK(!linfer_resident_prefill(r, p, 20, 1, a + i) && !s_move(&share, two + i) && r->chat[two[i]].hid == 1); }
     for (int i = 0; i < 2; ++i) { s_drop(&share, two[1 - i]); int all = 0; while (all < 40) { const int left = r->chat[two[i]].hid, k0 = nsent; const int k = step(&share, two[i], a + i, 8); all += k; CHECK(r->chat[two[i]].hid == k && row[0].n == nrow && row[nrow - 1].i == nrow - 1 && row[nrow - 1].s.pos == row[0].s.pos + nrow - 1);
             CHECK(sent_n[k0 & 4095] == (left > 1 ? left - 1 : 1)); if (left > 1) CHECK(sent[(k0 + 1) & 4095][0] == sent[k0 & 4095][left - 2] + 1); }
         CHECK(all >= 40); r->chat[two[1 - i]].used = 1; }
+    /* both in one step: chat 0 stops at its first draft, the other row moves up in the drafter's states and goes on; NaN also stops a chain */
+    for (int nan = 0; nan < 2; ++nan) { r->pmhy = 1 << 30; r->chid = 1ull << 40; nmoved = 0; const int first = nsent;
+        RAsk w[2] = { { .slot = two[0], .width = 8, .tok = { nan ? 777 : 7 * 31 } }, { .slot = two[1], .width = 5, .tok = { 7 * 31 + 1 } } }; const int p0 = r->chat[two[0]].pos, p1 = r->chat[two[1]].pos, fill = r->chat[two[0]].hid + r->chat[two[1]].hid - 2;
+        CHECK(!linfer_resident_shared(r, 2, w) && w[0].n == 1 && w[0].drafted == 1 && w[1].n == 5 && w[1].drafted == 4 && nsent - first == 5 + (fill > 0));
+        int up = 0; for (int i = 0; i < nmoved; ++i) up += moved[i][0] == r->pmhy && moved[i][1] == r->pmhy + RHW * 4; CHECK(up == 1);
+        CHECK(nrow == 6 && row[0].slot == two[0] && row[0].n == 1 && row[0].s.pos == p0 && row[1].slot == two[1] && row[1].n == 5 && row[5].i == 4 && row[5].n == 0 && row[5].s.pos == p1 + 4 && w[1].next[4] == w[1].tok[4] + 1);
+        CHECK(!linfer_resident_keep(r, two[0], 1) && !linfer_resident_keep(r, two[1], 2) && r->chat[two[1]].hid == 2 && r->chat[two[1]].t[0] == w[1].tok[1]); }
     CHECK(longest > 3); s_drop(&share, two[0]); s_drop(&share, two[1]); for (int i = 0; i < 20; ++i) p[i] = 10 + i;
     s_unlock(&share);
     pthread_t th[THREADS]; for (intptr_t i = 0; i < THREADS; ++i) CHECK(!pthread_create(th + i, NULL, client, (void *)i));

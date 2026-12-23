@@ -80,7 +80,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 `c/linfer_backend_gpu.h`, 691 lines, fnv1a64=0x732a9545c8daaf36
 `LeanInfer/Host/OdirectFfi.lean`, 173 lines, fnv1a64=0x40b93d4f344c9870
 
-- **Does:** Thirty-eight Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
+- **Does:** Thirty-nine Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
   `linfer_odirect_size`, `linfer_odirect_pread`, `linfer_odirect_pwrite`, `linfer_odirect_close`,
   `linfer_cdsp_open`, `linfer_cdsp_probe`, `linfer_cdsp_gemv`, `linfer_cdsp_close`,
   `linfer_bank_open`, `linfer_bank_close`, `linfer_bank_read_f32`, `linfer_bank_embed_row`,
@@ -332,9 +332,9 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 ## Optional GPU-resident Qwen4 engine
 
 `cuda/resident.cu`, 865 lines, fnv1a64=0x0d1acae2b274bebc
-`cuda/resident.h`, 549 lines, fnv1a64=0x42da567cd4fd059f
+`cuda/resident.h`, 549 lines, fnv1a64=0x3d896f2560cf0b6b
 `cuda/share.h`, 60 lines, fnv1a64=0x010e312190a7dad7
-`tests/cuda_resident.c`, 204 lines, fnv1a64=0xbc1d72ff77f52562
+`tests/cuda_resident.c`, 213 lines, fnv1a64=0x08e482851aeb56c6
 `tests/cuda_head.c`, 99 lines, fnv1a64=0x02daa88a4edf33a6
 `tests/cuda_attention.c`, 41 lines, fnv1a64=0xb465abd81ae62525
 `tests/cuda_experts.c`, 42 lines, fnv1a64=0xfd54e2c53bbe73a4

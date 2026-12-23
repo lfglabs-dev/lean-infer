@@ -54,7 +54,8 @@ slot with its own caches and states, about 200 MB. The slots are allocated at th
 - A shared step runs the next token of every chat in a slot. With up to 8 chats it also runs
   drafts: the drafter extends all chains together, one token per pass. The probability that a
   chain is right must reach `0.2 + 0.05 n` with `n` chats for a draft to join, and 1.3 times that
-  for the chain to grow on. Lean accepts drafts with `verifyMtpDraft`, as for a single chat.
+  for the chain to grow on. After a step with more than 8 chats, those chats stay without drafts
+  until they end. Lean accepts drafts with `verifyMtpDraft`, as for a single chat.
 - Rejected rows leave no trace: positions and pending updates count only accepted tokens, and the
   rings of older convolution inputs are long enough that no row replaces one still in use.
 - A shared step starts when every chat in a slot has asked for its next token.

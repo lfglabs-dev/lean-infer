@@ -500,8 +500,8 @@ static inline void r_drafts(LinferResident *r, int n, RAsk *a) {
         for (int j = 0; j < m; ++j) { const RAsk *q = a + who[j]; t[j] = q->tok[q->n - 1]; w[j] = (RRow){ { r->chat[q->slot].pos + q->n - 2, 0, 0 }, q->slot, 0, 1 }; }
         r_rows(r, t, w, m); r_same(r, G_PDRAFT, m, r_pdraft); RC(cuMemcpyDtoHAsync_v2(r->out, r->amax, 8 * m, r->s)); RC(cuStreamSynchronize(r->s)); if (r->err[0]) return;
         int k = 0; for (int j = 0; j < m; ++j) { RAsk *q = a + who[j]; float x; memcpy(&x, r->out + m + j, 4); x *= p[j]; ++q->drafted;
-            if (x < keep) continue;
-            q->tok[q->n++] = r->out[j]; if (q->n >= q->width || x < more) continue;
+            if (!(x >= keep)) continue; // also NaN
+            q->tok[q->n++] = r->out[j]; if (q->n >= q->width || !(x >= more)) continue;
             if (k < j) COPY(HROW(r->pmhy, k), HROW(r->pmhy, j), RHW);
             who[k] = who[j]; p[k++] = x; }
         m = k;
