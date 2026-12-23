@@ -38,8 +38,9 @@ its weights.
   each verified position.
 - **Greedy token without full logits.** A scan of the high four bits gives every row a
   logit estimate and an upper bound on its error (Cauchy-Schwarz over the dropped bits).
-  Rows that could still win are recomputed from all eight bits. The result equals the
-  argmax of the full output matrix.
+  Rows that could still win are recomputed from all eight bits. The bound includes float
+  rounding, and a row with a NaN or infinite estimate is always recomputed. The result equals
+  the argmax of the full output matrix.
 
 ## Limits
 
@@ -60,4 +61,7 @@ other kernels with a different order of sums, so the chunk size can change a las
 `tests/cuda_resident.sh` runs the host logic under ASan and UBSan against a scripted
 driver: malformed containers, positions, rejected drafts, staging reuse, refused requests
 and sticky driver errors.
-It executes no kernel. Kernel evidence needs a GPU and is recorded with each change.
+It executes no kernel. `tests/cuda_head.sh` needs a GPU: it compares the two-stage output head
+with the argmax of the full product on 202 random and crafted cases (NaN and infinite scales
+and activations, huge scores, ties, large terms that cancel). CI does not run it. Other kernel evidence is
+recorded with each change.
