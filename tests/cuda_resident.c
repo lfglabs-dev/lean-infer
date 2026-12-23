@@ -65,6 +65,7 @@ static int table(int edit) { /* one bank, one 64x64 4-bit tensor (2176 bytes) at
         case 12: put(t + 72, 0, 4); break;         /* loads, but no matrix: rotation missing */
         case 13: put(t + 68, 0, 2); break;         /* 2-bit tile, as experts may be stored */
         case 14: put(t + 68, 7, 2); break;         /* loads, but no matrix: unknown format */
+        case 15: put(t + 68, 1, 2); break;         /* 3-bit tile, as dense projections may be stored */
         default: break;
     }
     char path[] = "build-resident-XXXXXX"; int fd = mkstemp(path); CHECK(fd >= 0 && write(fd, f, sizeof f) == (ssize_t)sizeof f); close(fd);
@@ -74,11 +75,14 @@ static int table(int edit) { /* one bank, one 64x64 4-bit tensor (2176 bytes) at
         RMat m = r_mat(r, "x", "", bits, 64, 64); bad = r->err[0] != 0;
         if (!bad) { CHECK(m.w == r->G + 4096 && m.bits == bits && m.off == (bits == 2 ? -1.5f : -8.f)); r_mat(r, "x", "", 8, 64, 64); CHECK(r->err[0]); }
     }
+    if (edit == 0 || edit == 13 || edit == 15) { /* dense projections: 3 or 4 bits, nothing else */
+        r->err[0] = 0; RMat m = r_dense(r, "x", "", 64, 64); CHECK(edit == 13 ? r->err[0] && !m.w : !r->err[0] && m.w == r->G + 4096 && m.bits == (edit ? 3 : 4) && m.off == (edit ? -4.f : -8.f));
+    }
     free((void *)(uintptr_t)r->G); return bad;
 }
 
 int main(void) {
-    CHECK(!table(0) && !table(13)); for (int i = 1; i <= 14; ++i) CHECK(i == 13 || table(i));
+    CHECK(!table(0) && !table(13)); for (int i = 1; i <= 15; ++i) CHECK(i == 13 || table(i)); /* 15: refused where 3 bits are not an option */
 
     int32_t p[150], next[RSTEP], d; float q; for (int i = 0; i < 150; ++i) p[i] = 10 + i;
     fresh(); reply[0] = 500;
