@@ -3,7 +3,7 @@
 // GPU-resident Qwen4-35B-A3B + Engram + MTP on one CUDA device, through the driver API.
 // Contract: SPEC_CARDS/CUDA_RESIDENT.md. Kernels: cuda/resident.cu, built and embedded by cuda/embed.py.
 // All weights, caches and recurrent states live on the device; a step is one replayed graph.
-// One session per thread at a time. Any error is sticky: the session must be closed.
+// One session per process, one call at a time. A refused request leaves the session usable; a failed driver call ends it.
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -16,26 +16,33 @@
 #include <unistd.h>
 #include <linfer_resident_ptx.h>
 
-enum { RH = 2048, RHC = 4, RHW = 8192, RNE = 256, RTK = 8, REI = 512, RLAYERS = 40, RVOCAB = 248320, RCHUNK = 64, RSTEP = 8,
-       RMAXPOS = 2048, RPEND = 16, RPU = 260, RPART = 8 * 8 * 260, RHCT = 2240, RDRAFT = 65536, RSLOTS = 32, RPAD = 248044, RQA = 144 };
+enum { RH = 2048, RHC = 4, RHW = 8192, RNE = 256, RTK = 8, REI = 512, RLAYERS = 40, RVOCAB = 248320, RCHUNK = 128, RSTEP = 8,
+       RMAXPOS = 2048, RPEND = 16, RPU = 260, RHCT = 2240, RDRAFT = 65536, RSLOTS = 32, RPAD = 248044, RQA = 144,
+       RGN = 16, RGW = RGN + 2, RGI = RNE + RCHUNK * RTK / RGN, // work items of a prompt chunk: kern GN, GW, GI
+       RCHATS = 64, RSPEND = RPEND + RSTEP, RPART = RCHATS * 8 * 260 }; // RPART: partial sums of k_hdown for a step of up to RCHATS rows, kern PS each. RSPEND: kern SPEND
 typedef uint64_t Dev; // device address
 typedef struct { Dev w; int32_t rows, groups, bits; float off; } RMat;            // kern: Mat
 typedef struct { RMat m; Dev q; int32_t qstride; Dev y; int32_t ystride; Dev ring; } RJob; // kern: Job
 typedef struct { int32_t n, M, first[5]; RJob j[4]; } RJobs;                       // kern: Jobs
 typedef struct { int32_t pos, np, flush; } RStep;                                  // kern: Step
-_Static_assert(sizeof(RMat) == 24 && sizeof(RJob) == 64 && sizeof(RJobs) == 288 && sizeof(RStep) == 12, "kernel ABI");
+typedef struct { RStep s; int32_t slot; } RRow;                                    // kern: Row
+_Static_assert(sizeof(RMat) == 24 && sizeof(RJob) == 64 && sizeof(RJobs) == 288 && sizeof(RStep) == 12 && sizeof(RRow) == 16, "kernel ABI");
 
 #define RKERNELS(X) \
     X(quant, "_Z7k_quantPKfiiP2QAS2_") X(hnorm, "_Z7k_hnormPKfS0_iiPfP2QAiPK4Step") X(hdown, "_Z7k_hdownPKfS0_3MatS1_PfS2_") \
-    X(silu, "_Z12k_silu_quantPKfP2QA") X(hmix, "_Z6k_hmixPKfS0_PfP2QAS3_") \
-    X(hup, "_Z5k_hupPKfS0_3MatiPfP2QAS4_") X(inject, "_Z8k_injectPfPKfS1_i") X(deltanet, "_Z10k_deltanetPKfS0_S0_S0_S0_S0_S0_S0_PfS1_PK4StepiS1_i") \
-    X(kv, "_Z4k_kvPKfS0_S0_PfS1_PK4StepPK6float2") X(attn, "_Z6k_attnPKfS0_S0_S0_PfPK4StepiPK6float2") X(route, "_Z7k_routePKfPiPf") \
+    X(silu, "_Z12k_silu_quantPKfP2QAi") X(hmix, "_Z6k_hmixPKfS0_PfP2QAS3_") \
+    X(hup4, "_Z5k_hupILi4EEvPKfS1_3MatiPfP2QAS5_") X(hup8, "_Z5k_hupILi8EEvPKfS1_3MatiPfP2QAS5_") X(inject, "_Z8k_injectPfPKfS1_i") X(deltanet, "_Z10k_deltanetILi0EEvPKfS1_S1_S1_S1_S1_S1_S1_PfS2_PK4StepiS2_iS2_") X(deltanetp, "_Z10k_deltanetILi1EEvPKfS1_S1_S1_S1_S1_S1_S1_PfS2_PK4StepiS2_iS2_") \
+    X(kv, "_Z4k_kvILi0EEvPKfS1_S1_PfS2_PK4StepPK6float2") X(kvp, "_Z4k_kvILi1EEvPKfS1_S1_PfS2_PK4StepPK6float2") \
+    X(attn, "_Z6k_attnILi0EEvPKfS1_S1_S1_PfPK4StepiPK6float2") X(attnp, "_Z6k_attnILi1EEvPKfS1_S1_S1_PfPK4StepiPK6float2") X(attnw, "_Z7k_attnwPKfS0_S0_S0_PfPK4StepPK6float2") X(route, "_Z7k_routePKfPiPf") \
     X(swiglu, "_Z8k_swigluPKfS0_iP2QA") X(moe_out, "_Z9k_moe_outPfPKfS1_S1_S1_S1_i") X(embed, "_Z7k_embedPKhPKiiPfi") \
-    X(engram, "_Z8k_engramPKhPKxP2QA") X(ple_gate, "_Z10k_ple_gatePKfS0_S0_Pf") X(ple_out, "_Z9k_ple_outPfPKfS1_S1_iPK4Step") \
+    X(engram, "_Z8k_engramPKhPKxP2QA") X(ple_gate, "_Z10k_ple_gatePKfS0_S0_Pf") X(ple_out, "_Z9k_ple_outILi0EEvPfPKfS2_S2_iPK4StepS0_") X(ple_outp, "_Z9k_ple_outILi1EEvPfPKfS2_S2_iPK4StepS0_") \
     X(argmax, "_Z8k_argmaxPKfiPiPf") X(bcast, "_Z11k_bcast_addPfPKfi") X(head4, "_Z7k_head4PKhPh") X(headc, "_Z7k_headcPKhPh") \
     X(hthr, "_Z6k_hthrPKfPKii3MatPK2QAPfPi") X(hlist, "_Z7k_hlistPKfS0_iiPiS1_") X(hpick, "_Z7k_hpickPKfPKiiPi") \
-    X(gu, "_Z8k_expertILi3ELi4EEvPKhmiifPKiPK2QAiPf") X(ex, "_Z8k_expertILi3ELi2EEvPKhmiifPKiPK2QAiPf") \
-    X(repack3, "_Z8k_repackILi3EEvPh") X(repack4, "_Z8k_repackILi4EEvPh") X(repack8, "_Z8k_repackILi8EEvPh")
+    X(gu2, "_Z8k_expertILi2ELi4EEvPKhmiifPKiPK2QAiPf") X(ex2, "_Z8k_expertILi2ELi2EEvPKhmiifPKiPK2QAiPf") \
+    X(gu3, "_Z8k_expertILi3ELi4EEvPKhmiifPKiPK2QAiPf") X(ex3, "_Z8k_expertILi3ELi2EEvPKhmiifPKiPK2QAiPf") \
+    X(items, "_Z7k_itemsPKiiPi") X(guw2, "_Z9k_expertwILi2ELi4EEvPKhmiifPKiPK2QAiPf") X(exw2, "_Z9k_expertwILi2ELi2EEvPKhmiifPKiPK2QAiPf") \
+    X(guw3, "_Z9k_expertwILi3ELi4EEvPKhmiifPKiPK2QAiPf") X(exw3, "_Z9k_expertwILi3ELi2EEvPKhmiifPKiPK2QAiPf") \
+    X(repack2, "_Z8k_repackILi2EEvPh") X(repack3, "_Z8k_repackILi3EEvPh") X(repack4, "_Z8k_repackILi4EEvPh") X(repack8, "_Z8k_repackILi8EEvPh")
 enum {
 #define X(id, name) RK_##id,
     RKERNELS(X)
@@ -53,13 +60,13 @@ enum {
     X(cuStreamCreate, (void **, unsigned)) X(cuStreamSynchronize, (void *)) X(cuStreamBeginCapture_v2, (void *, int)) X(cuStreamEndCapture, (void *, void **)) \
     X(cuGraphInstantiateWithFlags, (void **, void *, unsigned)) X(cuGraphDestroy, (void *)) X(cuGraphLaunch, (void *, void *))
 
-typedef struct { char name[64]; int fmt, rows, cols; Dev d; uint64_t bytes; } RTensor;
+typedef struct { char name[64]; int bits, had, rows, cols; Dev d; uint64_t bytes; } RTensor;
 typedef struct { Dev norm; RMat down, up, inj; int has; } RHyper;
-typedef struct { RHyper a, m; int sa; RMat qkv, z, da, db, out, q, k, v, o, gate, shg, shu, shd, shw, gu, ex; Dev cw, alog, dtb, dn, qn, kn, cv, rec, pend, K, V; } RLayer;
-typedef struct { int32_t tok[RCHUNK]; int64_t rows[RCHUNK * 16]; RStep st; } RSlot; // pinned staging
+typedef struct { RHyper a, m; int sa; RMat qkv, z, da, db, out, q, k, v, o, gate, shg, shu, shd, shw, gu, ex; Dev cw, alog, dtb, dn, qn, kn, cv, rec, pend, K, V, ccv, crec, cpend, cK, cV; } RLayer; // c...: one part per parallel chat
+typedef struct { int32_t tok[RCHUNK]; int64_t rows[RCHUNK * 16]; RStep st; RRow row[RCHATS]; } RSlot; // pinned staging
 
 typedef struct LinferResident {
-    void *lib, *ctx, *mod, *s, *k[RK_COUNT], *gemm[4][4], *scan[4], *exact[4];
+    void *lib, *ctx, *mod, *s, *k[RK_COUNT], *gemm[4][6], *scan[4], *exact[4];
 #define X(name, args) int (*name) args;
     RDRIVER(X)
 #undef X
@@ -68,13 +75,15 @@ typedef struct LinferResident {
     RTensor *t; int nt; RLayer l[RLAYERS], mt; RHyper fin, mix; RMat head, head4, pk, pv, fce, fch;
     Dev G, E, emb, headc, pnk, pnq, pnc, pcw, nemb, nhid, st, rope, part;
     Dev hy, nr, dn, up, inj, bufA, bufZ, b32a, b32b, br, att, exg, exo, shg, shu, sho, shw, rl, lg, wt, gv, kp, vp, qnm, knm, plecv, mhy, emb1, embp;
-    Dev qn4, qs, qp, qr, qe, qsh, qo, qh, sel, tok, amax, rows, ub, ba, bv, bi, thr, cnt, list;
+    Dev qn4, qs, qp, qr, qe, qsh, qo, qh, sel, tok, amax, rows, ub, ba, bv, bi, thr, cnt, list, items;
     RSlot *slot; int32_t *out; unsigned nslot;
     uint64_t mult[3], vs[16], vo[16], launches;
     int32_t hist[RMAXPOS]; int len;       // tokens whose state is committed
     int verified, pbase, npend;           // tokens of the open step; pending recurrent updates
     int hpos, hoff, hcount, chain, mtpos; // hidden states usable by the drafter: position, row, count; next chained entry; MTP cache length
-    struct { int kind, M, a, b; void *x; } g[64]; int ng;
+    struct { int used, pos, np; int32_t last[2]; } chat[RCHATS]; int chats, par; Dev crow, cplecv; // parallel chats: last tokens (newest first), slots allocated, set while a shared step is launched
+    void (*between)(void *); void *between_arg; // called between the chunks of a prompt
+    struct { int kind, M, a, b; void *x; } g[128]; int ng;
 } LinferResident;
 
 __attribute__((format(printf, 2, 3))) static inline int RF(LinferResident *r, const char *f, ...) { va_list a; va_start(a, f); vsnprintf(r->err, sizeof r->err, f, a); va_end(a); return EIO; }
@@ -94,28 +103,32 @@ static inline RTensor *r_find(LinferResident *r, const char *a, const char *b) {
 }
 static inline Dev r_vec(LinferResident *r, const char *a, const char *b, int n) {
     RTensor *t = r_find(r, a, b); if (r->err[0]) return 0;
-    if (!t || t->fmt != 6 || t->bytes < 4ull * n) { RF(r, "tensor %s%s: need %d float32", a, b, n); return 0; }
+    if (!t || t->bits != 32 || t->bytes < 4ull * n) { RF(r, "tensor %s%s: need %d float32", a, b, n); return 0; }
     return t->d;
 }
-static inline RMat r_mat(LinferResident *r, const char *a, const char *b, int bits, int rows, int cols) {
-    static const float off[9] = { [3] = -4.f, [4] = -8.f, [8] = -128.f }; RTensor *t = r_find(r, a, b); RMat z = { 0, rows, cols / 64, bits, off[bits] };
+static inline RMat r_mat_in(LinferResident *r, const char *a, const char *b, int bits, int had, int rows, int cols) { // had 64: rows are stored in the Hadamard-64 basis, 0: as they are
+    static const float off[9] = { [2] = -1.5f, [3] = -4.f, [4] = -8.f, [8] = -128.f }; RTensor *t = r_find(r, a, b); RMat z = { 0, rows, cols / 64, bits, off[bits] };
     if (r->err[0]) return z;
-    if (!t || t->fmt != (bits == 3 ? 1 : bits == 4 ? 2 : 3) || t->rows != rows || t->cols != cols) { RF(r, "tensor %s%s: need %dx%d at %d bits", a, b, rows, cols, bits); return z; }
+    if (!t || t->bits != bits || t->had != had || t->rows != rows || t->cols != cols) { RF(r, "tensor %s%s: need %dx%d at %d bits, %srotated", a, b, rows, cols, bits, had ? "" : "un"); return z; }
     z.w = t->d; return z;
 }
+static inline RMat r_mat(LinferResident *r, const char *a, const char *b, int bits, int rows, int cols) { return r_mat_in(r, a, b, bits, bits < 8 ? 64 : 0, rows, cols); }
+static inline int r_bits(LinferResident *r, const char *a, const char *b, int alt, int bits) { RTensor *t = r_find(r, a, b); return t && t->bits == alt ? alt : bits; } // alt if stored so, else the usual width
+static inline RMat r_dense(LinferResident *r, const char *a, const char *b, int rows, int cols) { return r_mat(r, a, b, r_bits(r, a, b, 3, 4), rows, cols); }
 static inline RHyper r_hyper(LinferResident *r, const char *p, const char *s, int inj) {
     char b[64]; snprintf(b, sizeof b, "%s%s", p, s);
-    RHyper h = { r_vec(r, b, ".norm", RHW), r_mat(r, b, ".down", 8, 256, RHW), r_mat(r, b, ".up", 8, RHW, 256), { 0, 0, 0, 0, 0 }, inj };
+    RHyper h = { r_vec(r, b, ".norm", RHW), r_mat_in(r, b, ".down", r_bits(r, b, ".down", 4, 8), 0, 256, RHW), r_mat(r, b, ".up", r_bits(r, b, ".up", 4, 8), RHW, 256), { 0, 0, 0, 0, 0 }, inj };
     if (inj) h.inj = r_mat(r, b, ".inj", 8, RHC, RHW);
     return h;
 }
 static inline void r_moe_weights(LinferResident *r, RLayer *y, const char *b) {
     y->gate = r_mat(r, b, ".moe.gate", 8, RNE, RH); y->shw = r_mat(r, b, ".moe.sh_w", 8, 1, RH);
-    y->shg = r_mat(r, b, ".moe.sh_g", 4, REI, RH); y->shu = r_mat(r, b, ".moe.sh_u", 4, REI, RH); y->shd = r_mat(r, b, ".moe.sh_d", 4, RH, REI);
-    y->gu = r_mat(r, b, ".moe.exp_gu", 3, RNE * 2 * REI, RH); y->ex = r_mat(r, b, ".moe.exp_dn", 3, RNE * RH, REI);
+    y->shg = r_dense(r, b, ".moe.sh_g", REI, RH); y->shu = r_dense(r, b, ".moe.sh_u", REI, RH); y->shd = r_dense(r, b, ".moe.sh_d", RH, REI);
+    const int e = r_bits(r, b, ".moe.exp_gu", 2, 3); // one width per layer
+    y->gu = r_mat(r, b, ".moe.exp_gu", e, RNE * 2 * REI, RH); y->ex = r_mat(r, b, ".moe.exp_dn", e, RNE * RH, REI);
 }
 static inline void r_attn_weights(LinferResident *r, RLayer *y, const char *b) {
-    y->sa = 1; y->q = r_mat(r, b, ".sa.q", 4, RHW, RH); y->k = r_mat(r, b, ".sa.k", 4, 512, RH); y->v = r_mat(r, b, ".sa.v", 4, 512, RH); y->o = r_mat(r, b, ".sa.o", 4, RH, 4096);
+    y->sa = 1; y->q = r_dense(r, b, ".sa.q", RHW, RH); y->k = r_dense(r, b, ".sa.k", 512, RH); y->v = r_dense(r, b, ".sa.v", 512, RH); y->o = r_dense(r, b, ".sa.o", RH, 4096);
     y->qn = r_vec(r, b, ".sa.qn", 256); y->kn = r_vec(r, b, ".sa.kn", 256); y->K = r_new(r, RMAXPOS * 512 * 4); y->V = r_new(r, RMAXPOS * 512 * 4);
 }
 
@@ -146,11 +159,11 @@ static inline void r_table(LinferResident *r, const char *path) { // tensor reco
     r->t = calloc(nt, sizeof *r->t); if (!r->t) RF(r, "out of memory");
     for (uint32_t i = 0; i < nt && !r->err[0]; ++i) {
         const uint8_t *p = h + 64 + 32 * nb + 128 * i; RTensor *t = r->t + i; uint64_t off = r_u64(p + 88), len = r_u64(p + 96), bo = 0; uint32_t bank = r_u32(p + 84), k = 0; uint16_t f;
-        memcpy(t->name, p, 64); t->name[63] = 0; memcpy(&f, p + 68, 2); t->fmt = f; t->rows = r_u32(p + 76); t->cols = r_u32(p + 80); t->bytes = len;
+        memcpy(t->name, p, 64); t->name[63] = 0; memcpy(&f, p + 68, 2); t->bits = f == 0 ? 2 : f == 1 ? 3 : f == 2 ? 4 : f == 3 ? 8 : f == 6 ? 32 : 0; t->had = r_u32(p + 72); t->rows = r_u32(p + 76); t->cols = r_u32(p + 80); t->bytes = len;
         for (; k < nb; ++k) if (r_u32(h + 64 + 32 * k) == bank) { bo = r_u64(h + 64 + 32 * k + 16); break; }
         if (k == nb || bo > size || off > size - bo || len > size - bo - off || t->rows <= 0 || t->cols <= 0) { RF(r, "tensor %s: bad span", t->name); break; }
-        t->d = r->G + bo + off; int bits = t->fmt == 1 ? 3 : t->fmt == 2 ? 4 : t->fmt == 3 ? 8 : 0;
-        if ((t->d & 15) || (bits && r_tile_count(t) * (512 * bits + 128) > len)) { RF(r, "tensor %s: short or unaligned", t->name); break; }
+        t->d = r->G + bo + off;
+        if ((t->d & 15) || (t->bits && t->bits <= 8 && r_tile_count(t) * (512 * t->bits + 128) > len)) { RF(r, "tensor %s: short or unaligned", t->name); break; }
         r->nt = i + 1;
     }
     free(h);
@@ -175,6 +188,17 @@ static inline int linfer_resident_reset(LinferResident *r) {
     RC(cuMemsetD8_v2(r->plecv, 0, 9 * RHW * 4)); return r_leave(r);
 }
 
+static inline void r_kernels(LinferResident *r) {
+    RC(cuModuleLoadData(&r->mod, linfer_resident_ptx));
+#define X(id, name) if (!r->err[0]) RC(cuModuleGetFunction(&r->k[RK_##id], r->mod, name));
+    RKERNELS(X)
+#undef X
+    for (int i = 0; i < 4 && !r->err[0]; ++i) { // kernels compiled for 1, 2, 4 or 8 tokens, products also for 16 and 32, except that 512 threads leave too few registers
+        char n[64]; for (int j = 0; j < (i < 3 ? 6 : 4) && !r->err[0]; ++j) { snprintf(n, sizeof n, "_Z6k_gemmILi%dELi%dEEv4Jobs", 1 << i, 1 << j); RC(cuModuleGetFunction(&r->gemm[i][j], r->mod, n)); }
+        snprintf(n, sizeof n, "_Z7k_hscanILi%dEEvPKhiPK2QAiPfS5_Pii", 1 << i); if (!r->err[0]) RC(cuModuleGetFunction(&r->scan[i], r->mod, n));
+        snprintf(n, sizeof n, "_Z8k_hexactILi%dEEv3MatPK2QAiPKiS5_iPfPi", 1 << i); if (!r->err[0]) RC(cuModuleGetFunction(&r->exact[i], r->mod, n));
+    }
+}
 // `rope`: RMAXPOS + 64 rows of 32 (cos, sin) pairs, computed by the caller. On error *out still holds the message.
 static inline int linfer_resident_open(LinferResident **out, const char *model, const char *engram, const float *rope) {
     LinferResident *r = *out = calloc(1, sizeof *r); int dev; if (!r) return ENOMEM;
@@ -183,15 +207,7 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
     RDRIVER(X)
 #undef X
     RC(cuInit(0)); if (!r->err[0]) RC(cuDeviceGet(&dev, 0)); if (!r->err[0]) RC(cuCtxCreate_v2(&r->ctx, 0, dev)); if (r->err[0]) return EIO;
-    RC(cuModuleLoadData(&r->mod, linfer_resident_ptx)); if (r->err[0]) return r_leave(r);
-#define X(id, name) if (!r->err[0]) RC(cuModuleGetFunction(&r->k[RK_##id], r->mod, name));
-    RKERNELS(X)
-#undef X
-    for (int i = 0; i < 4 && !r->err[0]; ++i) { // kernels compiled for 1, 2, 4 or 8 tokens
-        char n[64]; for (int j = 0; j < 4 && !r->err[0]; ++j) { snprintf(n, sizeof n, "_Z6k_gemmILi%dELi%dEEv4Jobs", 1 << i, 1 << j); RC(cuModuleGetFunction(&r->gemm[i][j], r->mod, n)); }
-        snprintf(n, sizeof n, "_Z7k_hscanILi%dEEvPKhiPK2QAiPfS5_Pii", 1 << i); if (!r->err[0]) RC(cuModuleGetFunction(&r->scan[i], r->mod, n));
-        snprintf(n, sizeof n, "_Z8k_hexactILi%dEEv3MatPK2QAiPKiS5_iPfPi", 1 << i); if (!r->err[0]) RC(cuModuleGetFunction(&r->exact[i], r->mod, n));
-    }
+    r_kernels(r);
     if (!r->err[0]) RC(cuStreamCreate(&r->s, 0));
     if (!r->err[0]) RC(cuMemHostAlloc((void **)&r->slot, 64 << 20, 0)); // staging for the load, then the step slots
     if (r->err[0]) return r_leave(r);
@@ -201,7 +217,7 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
     for (int i = 0; i < 3; ++i) r->mult[i] = 2 * (r_mix64(1234 + 0x9E3779B97F4A7C15ull * (i + 1)) % half) + 1;
     for (int h = 0; h < 16; ++h) { for (;;) { ++p; int ok = p % 2; for (uint64_t d = 3; ok && d * d <= p; d += 2) ok = p % d != 0; if (ok) break; } r->vs[h] = p; r->vo[h] = tot; tot += p; }
     if (!r->err[0] && es / 4096 < (tot + 59) / 60) RF(r, "Engram shard: %llu bytes, need %llu", (unsigned long long)es, (unsigned long long)((tot + 59) / 60 * 4096)); // 60 rows per page
-    RTensor *te = r_find(r, "tok_embd", ""); if (!r->err[0] && (!te || te->fmt != 2 || te->rows != RVOCAB || te->cols != RH)) RF(r, "tensor tok_embd: unexpected format"); r->emb = te ? te->d : 0;
+    RTensor *te = r_find(r, "tok_embd", ""); if (!r->err[0] && (!te || te->bits != 4 || te->had || te->rows != RVOCAB || te->cols != RH)) RF(r, "tensor tok_embd: unexpected format"); r->emb = te ? te->d : 0;
     r->head = r_mat(r, "lm_head", "", 8, RVOCAB, RH); r->head4 = r->head; r->head4.bits = 4; r->head4.off = -8.f + 7.5f / 16; r->head4.rows = RDRAFT;
     uint64_t ht = RDRAFT / 64 * (RH / 64), hf = RVOCAB / 64 * (RH / 64);
     r->head4.w = r_new(r, ht * 2176); r->headc = r_new(r, hf * RHCT);
@@ -210,7 +226,7 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
         RLayer *y = r->l + l; char b[32]; snprintf(b, sizeof b, "b.%d", l);
         y->a = r_hyper(r, b, ".ahc", 1); y->m = r_hyper(r, b, ".mhc", 1); r_moe_weights(r, y, b);
         if (r_find(r, b, ".sa.q")) { r_attn_weights(r, y, b); continue; }
-        y->qkv = r_mat(r, b, ".dn.qkv", 4, RHW, RH); y->z = r_mat(r, b, ".dn.z", 4, 4096, RH); y->da = r_mat(r, b, ".dn.a", 8, 32, RH); y->db = r_mat(r, b, ".dn.b", 8, 32, RH); y->out = r_mat(r, b, ".dn.out", 4, RH, 4096);
+        y->qkv = r_dense(r, b, ".dn.qkv", RHW, RH); y->z = r_dense(r, b, ".dn.z", 4096, RH); y->da = r_mat(r, b, ".dn.a", 8, 32, RH); y->db = r_mat(r, b, ".dn.b", 8, 32, RH); y->out = r_dense(r, b, ".dn.out", RH, 4096);
         y->cw = r_vec(r, b, ".dn.conv", 4 * RHW); y->alog = r_vec(r, b, ".dn.alog", 32); y->dtb = r_vec(r, b, ".dn.dtb", 32); y->dn = r_vec(r, b, ".dn.norm", 128);
         y->cv = r_new(r, (RMAXPOS + 3ull) * RHW * 4); y->rec = r_new(r, 32 * 128 * 128 * 4); y->pend = r_new(r, (RPEND + RSTEP) * 32 * RPU * 4);
     }
@@ -221,15 +237,15 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
     const size_t m = RCHUNK;
 #define N(x, n) r->x = r_new(r, m * (n) * 4)
     N(hy, RHW); N(nr, RHW); N(up, RHW); N(bufA, RHW); N(gv, RHW); N(kp, RHW); N(qnm, RHW); N(knm, RHW); N(mhy, RHW); N(emb1, RH); N(embp, RH); N(dn, 256); N(inj, 4); N(bufZ, 4096); N(att, 4096); N(b32a, 512); N(b32b, 512); N(br, RH); N(vp, RH);
-    N(exg, RTK * 1024); N(exo, RTK * RH); N(shg, REI); N(shu, REI); N(sho, RH); N(shw, 1); N(rl, RNE); N(wt, RTK); N(lg, RVOCAB / 8); N(sel, RTK); N(tok, 1); N(amax, 1); N(rows, 32); N(ub, RVOCAB / 8); N(ba, RVOCAB / 512); N(bv, RVOCAB / 512); N(bi, RVOCAB / 512); N(thr, 1); N(cnt, 1); N(list, RVOCAB / 64);
+    N(exg, RTK * 1024); N(exo, RTK * RH); N(shg, REI); N(shu, REI); N(sho, RH); N(shw, 1); N(rl, RNE); N(wt, RTK); N(lg, RVOCAB / 8); N(sel, RTK); N(tok, 1); N(amax, 1); N(rows, 32); N(ub, RVOCAB / 8); N(ba, RVOCAB / 512); N(bv, RVOCAB / 512); N(bi, RVOCAB / 512); N(thr, 1); N(cnt, 1); N(list, RVOCAB / 64); r->items = r_new(r, RGI * RGW * 4);
 #undef N
 #define N(x, n) r->x = r_new(r, m * (n) * RQA)
     N(qn4, 128); N(qs, 4); N(qp, 32); N(qr, 32); N(qh, 128); N(qe, RTK * 8); N(qsh, 8); N(qo, 64);
 #undef N
     // Every tensor and size has been checked. Interleave the tiles, then derive the two reduced output matrices.
-    for (int i = 0; i < r->nt && !r->err[0]; ++i) { RTensor *t = r->t + i; int bits = t->fmt == 1 ? 3 : t->fmt == 2 ? 4 : t->fmt == 3 ? 8 : 0;
-        if (!bits || !strcmp(t->name, "tok_embd")) continue;
-        r_tiles(r, bits == 3 ? RK_repack3 : bits == 4 ? RK_repack4 : RK_repack8, t->d, 512 * bits + 128, 0, 0, r_tile_count(t)); }
+    for (int i = 0; i < r->nt && !r->err[0]; ++i) { RTensor *t = r->t + i; const int bits = t->bits;
+        if (!bits || bits > 8 || !strcmp(t->name, "tok_embd")) continue;
+        r_tiles(r, bits == 2 ? RK_repack2 : bits == 3 ? RK_repack3 : bits == 4 ? RK_repack4 : RK_repack8, t->d, 512 * bits + 128, 0, 0, r_tile_count(t)); }
     if (!r->err[0]) { r_tiles(r, RK_head4, r->head.w, 4224, r->head4.w, 2176, ht); r_tiles(r, RK_headc, r->head.w, 4224, r->headc, RHCT, hf); }
     if (!r->err[0]) RC(cuStreamSynchronize(r->s));
     if (!r->err[0]) RC(cuMemcpyHtoD_v2(r->rope, rope, (RMAXPOS + 64) * 32 * 8));
@@ -238,75 +254,82 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
 }
 
 // --- one step ---------------------------------------------------------------------------------------
-static inline int r_width(int M) { return M <= 1 ? 0 : M <= 2 ? 1 : M <= 4 ? 2 : 3; } // log2 of the compiled token count
+static inline int r_width(int M) { return M <= 1 ? 0 : M <= 2 ? 1 : M <= 4 ? 2 : M <= 8 ? 3 : M <= 16 ? 4 : 5; } // log2 of the compiled token count
 static inline void r_launch(LinferResident *r, void *f, int gx, int gy, int th, void **a) { ++r->launches; if (!r->err[0]) RC(cuLaunchKernel(f, gx, gy, 1, th, 1, 1, 0, r->s, a, NULL)); }
 #define JOB(m, q, qs, y, ys) (RJob){ m, q, qs, y, ys, 0 }
 #define GEMM(M, seg, ...) do { RJob j_[] = { __VA_ARGS__ }; r_gemm(r, M, seg, sizeof j_ / sizeof *j_, j_); } while (0)
 static inline void r_gemm(LinferResident *r, int M, int seg, int n, const RJob *j) { // matrices that share activations
     RJobs J; memset(&J, 0, sizeof J); J.n = n; J.M = M;
     for (int i = 0; i < n; ++i) { J.j[i] = j[i]; J.first[i + 1] = J.first[i] + (j[i].m.rows + 63) / 64; }
-    int w = r_width(M); r_launch(r, r->gemm[__builtin_ctz(seg)][w], J.first[n], (M + (1 << w) - 1) >> w, 64 * seg, (void *[]){ &J });
+    int w = r_width(M); if (seg == 8 && w > 3) w = 3;
+    r_launch(r, r->gemm[__builtin_ctz(seg)][w], J.first[n], (M + (1 << w) - 1) >> w, 64 * seg, (void *[]){ &J });
 }
 static inline void r_hyper_step(LinferResident *r, const RHyper *h, int M, Dev hy, Dev inj, Dev plain, Dev rot) {
-    if (M <= RSTEP) {
+    if (M <= RSTEP || r->par) {
         GO(hdown, h->has ? 40 : 32, M, 256, A(hy), A(h->norm), (void *)&h->down, (void *)(h->has ? &h->inj : &h->down), A(r->nr), A(r->part));
-        GO(hup, 32, M, 256, A(r->part), A(r->nr), (void *)&h->up, I(h->has), A(inj), A(plain), A(rot ? rot : r->qr)); return;
+        r_launch(r, r->k[h->up.bits == 4 ? RK_hup4 : RK_hup8], 32, M, 256, (void *[]){ A(r->part), A(r->nr), (void *)&h->up, I(h->has), A(inj), A(plain), A(rot ? rot : r->qr) }); return;
     }
     GO(hnorm, M * RHC, 1, 256, A(hy), A(h->norm), I(M * RHC), I(RHC), A(r->nr), A(r->qn4), I(0), A(0));
     if (h->has) GEMM(M, 8, JOB(h->down, r->qn4, 128, r->dn, 256), JOB(h->inj, r->qn4, 128, inj, RHC)); else GEMM(M, 8, JOB(h->down, r->qn4, 128, r->dn, 256));
-    GO(silu, M, 1, 32, A(r->dn), A(r->qs));
+    GO(silu, M, 1, 32, A(r->dn), A(r->qs), I(h->up.bits == 4));
     GEMM(M, 1, JOB(h->up, r->qs, 4, r->up, RHW));
     GO(hmix, M, 1, 256, A(r->nr), A(r->up), A(0), A(plain), A(rot));
 }
-static inline void r_kv(LinferResident *r, const RLayer *y, int M) { GO(kv, M, 2, 256, A(r->b32a), A(r->b32b), A(y->kn), A(y->K), A(y->V), A(r->st), A(r->rope)); }
+static inline void r_kv(LinferResident *r, const RLayer *y, int M) { r_go(r, r->par ? RK_kvp : RK_kv, M, 2, 256, (void *[]){ A(r->b32a), A(r->b32b), A(y->kn), A(r->par ? y->cK : y->K), A(r->par ? y->cV : y->V), A(r->par ? r->crow : r->st), A(r->rope) }); }
 static inline void r_attend(LinferResident *r, const RLayer *y, int M, int off) { // off: token index of the only query (keys are cached already)
     Dev q = r->qr + (uint64_t)off * 32 * RQA;
     if (off) GEMM(M, 4, JOB(y->q, q, 32, r->bufA, RHW));
     else { GEMM(M, 4, JOB(y->q, q, 32, r->bufA, RHW), JOB(y->k, q, 32, r->b32a, 512), JOB(y->v, q, 32, r->b32b, 512)); r_kv(r, y, M); }
-    GO(attn, 16, M, 256, A(r->bufA), A(y->qn), A(y->K), A(y->V), A(r->att), A(r->st), I(off), A(r->rope));
+    if (r->par) GO(attnp, 16, M, 256, A(r->bufA), A(y->qn), A(y->cK), A(y->cV), A(r->att), A(r->crow), I(0), A(r->rope));
+    else if (M > RSTEP) GO(attnw, 4, M, 256, A(r->bufA), A(y->qn), A(y->K), A(y->V), A(r->att), A(r->st), A(r->rope));
+    else GO(attn, 16, M, 256, A(r->bufA), A(y->qn), A(y->K), A(y->V), A(r->att), A(r->st), I(off), A(r->rope));
     GO(quant, 8, M, 64, A(r->att), I(4096), I(64), A(0), A(r->qo));
     GEMM(M, 8, JOB(y->o, r->qo, 64, r->br, RH));
 }
 static inline void r_moe(LinferResident *r, const RLayer *y, int M, Dev hy, Dev inj) {
-    const float off = -4.f; const uint64_t gup = 2 * REI / 64 * 32 * 1664, exp = RH / 64 * 8 * 1664;
+    const int two = y->gu.bits == 2; const uint64_t tile = 512 * y->gu.bits + 128, gup = 2 * REI / 64 * 32 * tile, exp = RH / 64 * 8 * tile;
     GEMM(M, 4, JOB(y->shg, r->qr, 32, r->shg, REI), JOB(y->shu, r->qr, 32, r->shu, REI), JOB(y->gate, r->qp, 32, r->rl, RNE), JOB(y->shw, r->qp, 32, r->shw, 1));
     GO(route, M, 1, 256, A(r->rl), A(r->sel), A(r->wt));
     GO(swiglu, M, 1, 64, A(r->shg), A(r->shu), I(REI), A(r->qsh));
-    GO(gu, 2 * REI / 64, M * RTK, 256, A(y->gu.w), SZ(gup), I(2 * REI), I(32), FL(off), A(r->sel), A(r->qr), I(0), A(r->exg));
+    const int wide = M > RSTEP, n = wide ? RGI : M * RTK; const Dev hits = wide ? r->items : r->sel; // a prompt chunk reads each expert once per 16 hits
+    if (wide) GO(items, 1, 1, 512, A(r->sel), I(M), A(r->items));
+    r_launch(r, r->k[wide ? (two ? RK_guw2 : RK_guw3) : two ? RK_gu2 : RK_gu3], 2 * REI / 64, n, wide ? 128 : 256, (void *[]){ A(y->gu.w), SZ(gup), I(2 * REI), I(32), FL(y->gu.off), A(hits), A(r->qr), I(0), A(r->exg) });
     GO(swiglu, M * RTK, 1, 64, A(r->exg), A(r->exg + REI * 4), I(2 * REI), A(r->qe));
-    GO(ex, RH / 64, M * RTK, 128, A(y->ex.w), SZ(exp), I(RH), I(8), FL(off), A(r->sel), A(r->qe), I(1), A(r->exo));
+    r_launch(r, r->k[wide ? (two ? RK_exw2 : RK_exw3) : two ? RK_ex2 : RK_ex3], RH / 64, n, wide ? 64 : 128, (void *[]){ A(y->ex.w), SZ(exp), I(RH), I(8), FL(y->ex.off), A(hits), A(r->qe), I(1), A(r->exo) });
     GEMM(M, 2, JOB(y->shd, r->qsh, 8, r->sho, RH));
     GO(moe_out, M * RH / 256, 1, 256, A(hy), A(inj), A(r->sho), A(r->shw), A(r->exo), A(r->wt), I(M));
 }
-static inline void r_head(LinferResident *r, int n, int logits) {
-    if (logits || n > RSTEP) { GEMM(n, 4, JOB(r->head, r->qp, 32, r->lg, RVOCAB)); GO(argmax, n, 1, 512, A(r->lg), I(RVOCAB), A(r->amax), A(0)); return; }
+static inline void r_head8(LinferResident *r, int n, int logits, Dev qp, Dev amax) {
+    if (logits) { GEMM(n, 4, JOB(r->head, qp, 32, r->lg, RVOCAB)); GO(argmax, n, 1, 512, A(r->lg), I(RVOCAB), A(amax), A(0)); return; }
     const int nb = RVOCAB / 64, w = r_width(n); // same argmax from half the bits, an error bound and an exact pass over the rows it cannot exclude
-    r_launch(r, r->scan[w], nb, 1, 256, (void *[]){ A(r->headc), I(r->head.groups), A(r->qp), I(n), A(r->ub), A(r->ba), A(r->bi), I(nb) });
-    GO(hthr, n, 1, 256, A(r->ba), A(r->bi), I(nb), (void *)&r->head, A(r->qp), A(r->thr), A(r->cnt));
+    r_launch(r, r->scan[w], nb, 1, 256, (void *[]){ A(r->headc), I(r->head.groups), A(qp), I(n), A(r->ub), A(r->ba), A(r->bi), I(nb) });
+    GO(hthr, n, 1, 256, A(r->ba), A(r->bi), I(nb), (void *)&r->head, A(qp), A(r->thr), A(r->cnt));
     GO(hlist, (RVOCAB + 255) / 256, 1, 256, A(r->ub), A(r->thr), I(n), I(RVOCAB), A(r->list), A(r->cnt));
-    r_launch(r, r->exact[w], nb, 1, 256, (void *[]){ (void *)&r->head, A(r->qp), I(n), A(r->list), A(r->cnt), I(nb), A(r->bv), A(r->bi) });
-    GO(hpick, n, 1, 256, A(r->bv), A(r->bi), I(nb), A(r->amax));
+    r_launch(r, r->exact[w], nb, 1, 256, (void *[]){ (void *)&r->head, A(qp), I(n), A(r->list), A(r->cnt), I(nb), A(r->bv), A(r->bi) });
+    GO(hpick, n, 1, 256, A(r->bv), A(r->bi), I(nb), A(amax));
 }
+static inline void r_head(LinferResident *r, int n, int logits) { for (int i = 0; i < n; i += RSTEP) r_head8(r, n - i < RSTEP ? n - i : RSTEP, logits, r->qp + (uint64_t)i * 32 * RQA, r->amax + i * 4); } // more than RSTEP only without logits
 static inline void r_backbone(LinferResident *r, int M, int n, int logits) { // the last n of M tokens reach the output head
     GO(embed, (M * RH + 255) / 256, 1, 256, A(r->emb), A(r->tok), I(M), A(r->hy), I(RHC));
     for (int l = 0; l < RLAYERS; ++l) {
         const RLayer *y = r->l + l;
         if (l == 1) { // Engram memory
-            Dev c = r->plecv + 9ull * RHW * 4;
+            const Dev c = r->par ? r->knm : r->plecv + 9ull * RHW * 4; // knm is free after the gate
             GO(engram, M, 1, 256, A(r->E), A(r->rows), A(r->qr));
             GEMM(M, 4, JOB(r->pk, r->qr, 32, r->kp, RHW), JOB(r->pv, r->qr, 32, r->vp, RH));
             GO(hnorm, M * RHC, 1, 256, A(r->kp), A(r->pnk), I(M * RHC), I(RHC), A(r->knm), A(0), I(0), A(0));
             GO(hnorm, M * RHC, 1, 256, A(r->hy), A(r->pnq), I(M * RHC), I(RHC), A(r->qnm), A(0), I(0), A(0));
             GO(ple_gate, M * RHC, 1, 256, A(r->knm), A(r->qnm), A(r->vp), A(r->gv));
-            GO(hnorm, M * RHC, 1, 256, A(r->gv), A(r->pnc), I(M * RHC), I(RHC), A(c), A(0), I(0), A(r->st));
-            GO(ple_out, M * RHW / 256, 1, 256, A(r->hy), A(r->gv), A(c), A(r->pcw), I(M), A(r->st));
+            GO(hnorm, M * RHC, 1, 256, A(r->gv), A(r->pnc), I(M * RHC), I(RHC), A(c), A(0), I(0), A(r->par ? 0 : r->st));
+            r_go(r, r->par ? RK_ple_outp : RK_ple_out, M * RHW / 256, 1, 256, (void *[]){ A(r->hy), A(r->gv), A(c), A(r->pcw), I(M), A(r->par ? r->crow : r->st), A(r->cplecv) });
         }
         r_hyper_step(r, &y->a, M, r->hy, r->inj, r->qp, r->qr);
         if (y->sa) r_attend(r, y, M, 0);
         else {
-            RJob qkv = JOB(y->qkv, r->qr, 32, y->cv + 3ull * RHW * 4, RHW); qkv.ring = r->st;
+            const Dev c = r->par ? r->bufA : y->cv + 3ull * RHW * 4; RJob qkv = JOB(y->qkv, r->qr, 32, c, RHW); qkv.ring = r->par ? 0 : r->st;
             GEMM(M, 4, qkv, JOB(y->z, r->qr, 32, r->bufZ, 4096), JOB(y->da, r->qp, 32, r->b32a, 32), JOB(y->db, r->qp, 32, r->b32b, 32));
-            GO(deltanet, 32, 1, 512, A(y->cv + 3ull * RHW * 4), A(y->cw), A(r->b32a), A(r->b32b), A(r->bufZ), A(y->alog), A(y->dtb), A(y->dn), A(y->rec), A(y->pend), A(r->st), I(M <= RSTEP), A(r->att), I(M));
+            if (r->par) GO(deltanetp, 32, M, 512, A(c), A(y->cw), A(r->b32a), A(r->b32b), A(r->bufZ), A(y->alog), A(y->dtb), A(y->dn), A(y->crec), A(y->cpend), A(r->crow), I(1), A(r->att), I(1), A(y->ccv));
+            else GO(deltanet, 32, 1, 512, A(c), A(y->cw), A(r->b32a), A(r->b32b), A(r->bufZ), A(y->alog), A(y->dtb), A(y->dn), A(y->rec), A(y->pend), A(r->st), I(M <= RSTEP), A(r->att), I(M), A(0));
             GO(quant, 8, M, 64, A(r->att), I(4096), I(64), A(0), A(r->qo));
             GEMM(M, 8, JOB(y->out, r->qo, 64, r->br, RH));
         }
@@ -341,11 +364,11 @@ static inline RSlot *r_stage(LinferResident *r, const int32_t *tok, int M, RStep
     RSlot *h = r->slot + r->nslot++; memcpy(h->tok, tok, 4 * M); h->st = st;
     RC(cuMemcpyHtoDAsync_v2(r->tok, h->tok, 4 * M, r->s)); RC(cuMemcpyHtoDAsync_v2(r->st, &h->st, sizeof h->st, r->s)); return h;
 }
-enum { G_STEP, G_DRAFT, G_CHAIN };
+enum { G_STEP, G_DRAFT, G_CHAIN, G_PAR };
 // Replay the graph of (kind, M, a); record it on first use.
 static inline int r_replay(LinferResident *r, int kind, int M, int *record) {
     *record = 0; for (int i = 0; i < r->ng; ++i) if (r->g[i].kind == kind && r->g[i].M == M) { RC(cuGraphLaunch(r->g[i].x, r->s)); return 1; }
-    if (r->ng < 64) { RC(cuStreamBeginCapture_v2(r->s, 2)); *record = 1; }
+    if (r->ng < 128) { RC(cuStreamBeginCapture_v2(r->s, 2)); *record = 1; }
     return 0;
 }
 static inline void r_recorded(LinferResident *r, int kind, int M) {
@@ -354,14 +377,16 @@ static inline void r_recorded(LinferResident *r, int kind, int M) {
     RC(cuGraphInstantiateWithFlags(&x, g, 0)); RC(cuGraphDestroy(g)); if (r->err[0]) return;
     r->g[r->ng].kind = kind; r->g[r->ng].M = M; r->g[r->ng++].x = x; RC(cuGraphLaunch(x, r->s));
 }
+static inline void r_ngrams(const LinferResident *r, int64_t *o, int32_t t, int32_t a, int32_t b) { // Engram rows of the 2-gram and 3-gram (b, a, t); an end-of-document token cuts the history
+    uint64_t s2 = a == RPAD || b == RPAD ? RPAD : b, x = (uint64_t)t * r->mult[0] ^ (uint64_t)a * r->mult[1];
+    for (int k = 0; k < 8; ++k) o[k] = x % r->vs[k] + r->vo[k];
+    x ^= s2 * r->mult[2]; for (int k = 8; k < 16; ++k) o[k] = x % r->vs[k] + r->vo[k];
+}
 static inline void r_run(LinferResident *r, const int32_t *tok, int M, int all, int logits) { // backbone over M tokens at position len
     const int flush = r->npend >= RPEND, pos = r->len; RSlot *h = r_stage(r, tok, M, (RStep){ pos, r->npend, flush });
     memcpy(r->hist + pos, tok, 4 * M); r->pbase = flush || M > RSTEP ? 0 : r->npend; r->verified = M;
-    for (int i = 0; i < M; ++i) { // Engram rows of the 2-gram and 3-gram ending here; an end-of-document token cuts the history
-        const int p = pos + i, a = p > 0 ? r->hist[p - 1] : RPAD, b = p > 1 ? r->hist[p - 2] : RPAD; int64_t *o = h->rows + 16 * i;
-        uint64_t s2 = a == RPAD || b == RPAD ? RPAD : b, x = (uint64_t)r->hist[p] * r->mult[0] ^ (uint64_t)a * r->mult[1];
-        for (int k = 0; k < 8; ++k) o[k] = x % r->vs[k] + r->vo[k];
-        x ^= s2 * r->mult[2]; for (int k = 8; k < 16; ++k) o[k] = x % r->vs[k] + r->vo[k];
+    for (int i = 0; i < M; ++i) {
+        const int p = pos + i; r_ngrams(r, h->rows + 16 * i, r->hist[p], p > 0 ? r->hist[p - 1] : RPAD, p > 1 ? r->hist[p - 2] : RPAD);
     }
     RC(cuMemcpyHtoDAsync_v2(r->rows, h->rows, 128 * M, r->s));
     int rec = 0; if (all && !logits && r_replay(r, G_STEP, M, &rec)) return;
@@ -386,6 +411,7 @@ static inline int linfer_resident_prefill(LinferResident *r, const int32_t *tok,
         r_run(r, tok + p, M, 0, 0); RC(cuMemcpyDtoHAsync_v2(r->out, r->amax, 4, r->s));
         r->len += M; r->npend = M > RSTEP ? 0 : r->pbase + M; r->verified = 0; r->hpos = p + M - 1; r->hoff = M - 1; r->hcount = 1; r->chain = 0;
         if (mtp && k) { r_stage(r, tok + p + 1, k, (RStep){ p, 0, 0 }); r_mtp(r, r->hy, k, 0); r->mtpos = p + k; }
+        if (r->between && p + M < n) { RC(cuStreamSynchronize(r->s)); if (!r->err[0]) r->between(r->between_arg); }
     }
     RC(cuStreamSynchronize(r->s)); *next = r->out[0]; return r_leave(r);
 }
@@ -417,6 +443,52 @@ static inline int linfer_resident_accept(LinferResident *r, int n) {
     if (r->err[0]) return EIO;
     if (n < 1 || n > r->verified) return EINVAL;
     r->hpos = r->len; r->hoff = 0; r->hcount = n; r->chain = 0; r->len += n; r->npend = r->pbase + n; r->verified = 0; return 0;
+}
+// --- parallel chats: each has a slot with its own state; a shared step runs the next token of several of them --------
+static inline int linfer_resident_chats(LinferResident *r, int n) { // allocate n slots, about 175 MB each
+    if (n < 1 || n > RCHATS || r->chats) return EINVAL;
+    if (r_enter(r)) return EIO;
+    const size_t c = (size_t)n * 4;
+    for (int l = 0; l < RLAYERS; ++l) { RLayer *y = r->l + l;
+        if (y->sa) { y->cK = r_new(r, c * RMAXPOS * 512); y->cV = r_new(r, c * RMAXPOS * 512); }
+        else { y->ccv = r_new(r, c * 4 * RHW); y->crec = r_new(r, c * 32 * 128 * 128); y->cpend = r_new(r, c * RSPEND * 32 * RPU); } }
+    r->cplecv = r_new(r, c * 16 * RHW); r->crow = r_new(r, RCHATS * sizeof(RRow)); if (r_leave(r)) return EIO;
+    r->chats = n; return 0;
+}
+// Copy the session, which must have no open step, into a free slot. The session itself stays as it is.
+static inline int linfer_resident_move(LinferResident *r, int slot) {
+    r->bad = r->verified ? "a step is still open" : !r->len ? "the session is empty" : NULL;
+    if (r->bad || slot < 0 || slot >= r->chats || r->chat[slot].used) return EINVAL;
+    if (r_enter(r)) return EIO;
+    const uint64_t o = (uint64_t)slot * 4; const int n = r->len;
+    #define COPY(to, from, floats) RC(cuMemcpyDtoDAsync_v2(to, from, (uint64_t)(floats) * 4, r->s))
+    for (int l = 0; l < RLAYERS; ++l) { const RLayer *y = r->l + l;
+        if (y->sa) { COPY(y->cK + o * RMAXPOS * 512, y->K, n * 512); COPY(y->cV + o * RMAXPOS * 512, y->V, n * 512); continue; }
+        COPY(y->crec + o * 32 * 128 * 128, y->rec, 32 * 128 * 128); if (r->npend) COPY(y->cpend + o * RSPEND * 32 * RPU, y->pend, r->npend * 32 * RPU);
+        for (int p = n - 3; p < n; ++p) COPY(y->ccv + (o * 4 + (p & 3) * 4) * RHW, y->cv + (p + 3ull) * RHW * 4, RHW); }
+    for (int p = n - 9; p < n; ++p) COPY(r->cplecv + (o * 16 + (p & 15) * 4) * RHW, r->plecv + (p + 9ull) * RHW * 4, RHW);
+    #undef COPY
+    if (r->err[0]) return r_leave(r); // the slot stays free
+    r->chat[slot].used = 1; r->chat[slot].pos = n; r->chat[slot].np = r->npend; r->chat[slot].last[0] = r->hist[n - 1]; r->chat[slot].last[1] = n > 1 ? r->hist[n - 2] : RPAD;
+    return r_leave(r);
+}
+static inline int linfer_resident_drop(LinferResident *r, int slot) { if (slot < 0 || slot >= r->chats || !r->chat[slot].used) return EINVAL; r->chat[slot].used = 0; return 0; }
+// Run token tok[i] of chat slot[i] for n different chats; next[i] is the greedy token after it. The session is not touched.
+static inline int linfer_resident_shared(LinferResident *r, int n, const int32_t *slot, const int32_t *tok, int32_t *next) {
+    uint64_t seen = 0; r->bad = NULL; if (n < 1 || n > r->chats) return EINVAL;
+    for (int i = 0; i < n; ++i) {
+        if (slot[i] < 0 || slot[i] >= r->chats || !r->chat[slot[i]].used || seen >> slot[i] & 1) return EINVAL;
+        seen |= 1ull << slot[i]; if (tok[i] < 0 || tok[i] >= RVOCAB) r->bad = "token out of range"; if (r->chat[slot[i]].pos >= RMAXPOS) r->bad = "context limit of 2048 tokens";
+    }
+    if (r->bad) return EINVAL;
+    if (r_enter(r)) return EIO;
+    RSlot *h = r_stage(r, tok, n, (RStep){ 0, 0, 0 });
+    for (int i = 0; i < n; ++i) { __typeof__(r->chat[0]) *c = r->chat + slot[i]; const int flush = c->np >= RPEND;
+        h->row[i] = (RRow){ { c->pos, c->np, flush }, slot[i] }; r_ngrams(r, h->rows + 16 * i, tok[i], c->last[0], c->last[1]);
+        c->np = (flush ? 0 : c->np) + 1; c->last[1] = c->last[0]; c->last[0] = tok[i]; ++c->pos; }
+    RC(cuMemcpyHtoDAsync_v2(r->rows, h->rows, 128 * n, r->s)); RC(cuMemcpyHtoDAsync_v2(r->crow, h->row, n * sizeof(RRow), r->s));
+    int rec = 0; r->par = 1; if (!r_replay(r, G_PAR, n, &rec)) { r_backbone(r, n, n, 0); if (rec) r_recorded(r, G_PAR, n); } r->par = 0;
+    RC(cuMemcpyDtoHAsync_v2(r->out, r->amax, 4 * n, r->s)); RC(cuStreamSynchronize(r->s)); memcpy(next, r->out, 4 * n); return r_leave(r);
 }
 #undef A
 #undef I

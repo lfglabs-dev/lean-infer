@@ -3093,7 +3093,7 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
 
 /* GPU-resident sessions (SPEC_CARDS/CUDA_RESIDENT.md, SPEC_CARDS/VULKAN_RESIDENT.md): at most one per process. */
 #ifdef LINFER_ENABLE_CUDA
-#include "../cuda/resident.h"
+#include "../cuda/share.h"
 #endif
 #ifdef LINFER_ENABLE_VULKAN
 #include "../vulkan/resident.h"
@@ -3128,15 +3128,26 @@ RESIDENT_OPS(cuda, LinferResident, linfer_resident)
 _Static_assert((int)VSTEP == (int)RESIDENT_STEP && (int)VVOCAB == (int)RESIDENT_VOCAB && (VMAXPOS + 64) * 32 * 8 == (int)RESIDENT_ROPE, "session limits");
 RESIDENT_OPS(vulkan, LinferVulkan, linfer_vulkan)
 #endif
+#ifdef LINFER_ENABLE_CUDA
+static RShare g_share = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER }; /* its lock guards sessions of every backend */
+static void resident_lock(void) { s_lock(&g_share); }
+static void resident_unlock(void) { s_unlock(&g_share); }
+#else
 static pthread_mutex_t g_resident_mu = PTHREAD_MUTEX_INITIALIZER;
+static void resident_lock(void) { pthread_mutex_lock(&g_resident_mu); }
+static void resident_unlock(void) { pthread_mutex_unlock(&g_resident_mu); }
+#endif
 static const ResidentOps *g_resident_ops; /* set while a session is open */
 static void *g_resident;
+#ifdef LINFER_ENABLE_CUDA
+static RShare *resident_share(void) { return g_resident && g_resident_ops == &cuda_ops ? &g_share : NULL; } /* only CUDA sessions decode several chats */
+#endif
 
 static lean_obj_res resident_done(int rc, lean_object *value) { /* called with the lock held; consumes value */
     char msg[256], why[176] = "no open session";
     if (rc && g_resident) g_resident_ops->why(g_resident, why, sizeof why);
     if (rc) snprintf(msg, sizeof msg, "%s: %s (errno %d)", g_resident ? g_resident_ops->name : "resident", why, rc);
-    pthread_mutex_unlock(&g_resident_mu);
+    resident_unlock();
     if (!rc) return lean_io_result_mk_ok(value);
     lean_dec(value);
     return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
@@ -3172,9 +3183,9 @@ static int resident_start(const ResidentOps **ops, void **s, const char **why, c
 LEAN_EXPORT lean_obj_res linfer_resident_session_open(b_lean_obj_arg model, b_lean_obj_arg engram, b_lean_obj_arg rope) {
     if (strlen(lean_string_cstr(model)) + 1 != lean_string_size(model) || strlen(lean_string_cstr(engram)) + 1 != lean_string_size(engram))
         return linfer_err("resident open: NUL in path", EINVAL);
-    pthread_mutex_lock(&g_resident_mu);
+    resident_lock();
     if (g_resident || lean_sarray_size(rope) != RESIDENT_ROPE) {
-        pthread_mutex_unlock(&g_resident_mu);
+        resident_unlock();
         return linfer_err("resident session already open or bad rotary table", EINVAL);
     }
     const ResidentOps *ops = NULL;
@@ -3183,26 +3194,33 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_open(b_lean_obj_arg model, b_le
     int rc = resident_start(&ops, &s, &why, lean_string_cstr(model), lean_string_cstr(engram), (const float *)lean_sarray_cptr(rope));
     if (!rc) {
         g_resident_ops = ops; g_resident = s;
+#ifdef LINFER_ENABLE_CUDA
+        if (resident_share()) { g_share.r = s; g_share.r->between = s_between; g_share.r->between_arg = &g_share; }
+#endif
         return resident_done(0, lean_box(0));
     }
     char msg[256], own[176]; /* a failed session never becomes visible to other calls */
     if (s) ops->why(s, own, sizeof own);
     snprintf(msg, sizeof msg, "%s: %s (errno %d)", ops ? ops->name : "resident", s ? own : ops ? "out of memory" : why, rc);
     if (s) ops->close(s);
-    pthread_mutex_unlock(&g_resident_mu);
+    resident_unlock();
     return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
 }
 LEAN_EXPORT lean_obj_res linfer_resident_session_close(uint32_t tag) {
     (void)tag;
-    pthread_mutex_lock(&g_resident_mu);
+    resident_lock();
+#ifdef LINFER_ENABLE_CUDA
+    if (resident_share() && (g_share.held || g_share.waiting || s_chats(&g_share))) { resident_unlock(); return linfer_err("resident close: in use", EBUSY); }
+    g_share.r = NULL;
+#endif
     int rc = g_resident ? g_resident_ops->close(g_resident) : 0;
     g_resident = NULL;
-    pthread_mutex_unlock(&g_resident_mu);
+    resident_unlock();
     return rc ? linfer_err("resident close", rc) : lean_io_result_mk_ok(lean_box(0));
 }
 LEAN_EXPORT lean_obj_res linfer_resident_session_prefill(b_lean_obj_arg tokens, uint32_t mtp) {
     int32_t next = 0;
-    pthread_mutex_lock(&g_resident_mu);
+    resident_lock();
     if (g_resident) g_resident_ops->clear(g_resident);
     size_t n = lean_sarray_size(tokens) / 4;
     int rc = !g_resident || !n || n > INT_MAX || lean_sarray_size(tokens) % 4 ? EINVAL
@@ -3213,7 +3231,7 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_draft(uint32_t token) { /* low 
     int32_t next = 0;
     float prob = 0.f;
     uint32_t bits;
-    pthread_mutex_lock(&g_resident_mu);
+    resident_lock();
     if (g_resident) g_resident_ops->clear(g_resident);
     int rc = g_resident ? g_resident_ops->draft(g_resident, (int32_t)token, &next, &prob) : EINVAL;
     memcpy(&bits, &prob, 4);
@@ -3221,7 +3239,7 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_draft(uint32_t token) { /* low 
 }
 LEAN_EXPORT lean_obj_res linfer_resident_session_verify(b_lean_obj_arg tokens, uint32_t logits) { /* n UInt32 tokens, then n rows of logits if asked */
     size_t n = lean_sarray_size(tokens) / 4;
-    pthread_mutex_lock(&g_resident_mu);
+    resident_lock();
     if (g_resident) g_resident_ops->clear(g_resident);
     if (!g_resident || !n || n > RESIDENT_STEP || lean_sarray_size(tokens) % 4) return resident_done(EINVAL, lean_box(0));
     size_t bytes = 4 * n + (logits ? 4ull * n * RESIDENT_VOCAB : 0);
@@ -3231,11 +3249,32 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_verify(b_lean_obj_arg tokens, u
     return resident_done(rc, out);
 }
 LEAN_EXPORT lean_obj_res linfer_resident_session_accept(uint32_t n) {
-    pthread_mutex_lock(&g_resident_mu);
+    resident_lock();
     if (g_resident) g_resident_ops->clear(g_resident);
     int rc = g_resident && n <= RESIDENT_STEP ? g_resident_ops->accept(g_resident, (int)n) : EINVAL;
     return resident_done(rc, lean_box(0));
 }
+/* Parallel chats: see cuda/share.h. Other backends run one request at a time, so taking and releasing their session does nothing. */
+#ifdef LINFER_ENABLE_CUDA
+#define SHARED(call, alone) (resident_share() ? (call) : (alone))
+#else
+#define SHARED(call, alone) (alone)
+#endif
+#define RESIDENT_CHAT(name, params, type, call, box) \
+    LEAN_EXPORT lean_obj_res name params { \
+        type out = 0; \
+        resident_lock(); \
+        if (g_resident) g_resident_ops->clear(g_resident); \
+        const int rc = g_resident ? (call) : EINVAL; \
+        return resident_done(rc, box); \
+    }
+RESIDENT_CHAT(linfer_resident_session_chats, (uint32_t n), int, ((void)n, SHARED(n <= RCHATS ? linfer_resident_chats(g_share.r, (int)n) : EINVAL, ENOTSUP)), ((void)out, lean_box(0)))
+RESIDENT_CHAT(linfer_resident_session_take, (uint32_t tag), int, ((void)tag, SHARED((s_take(&g_share), 0), 0)), ((void)out, lean_box(0)))
+RESIDENT_CHAT(linfer_resident_session_release, (uint32_t tag), int, ((void)tag, SHARED((s_release(&g_share), 0), 0)), ((void)out, lean_box(0)))
+RESIDENT_CHAT(linfer_resident_session_crowded, (uint32_t tag), int, ((void)tag, SHARED((out = s_crowded(&g_share), 0), 0)), lean_box_uint32((uint32_t)out))
+RESIDENT_CHAT(linfer_resident_session_move, (uint32_t tag), int32_t, ((void)tag, SHARED(s_move(&g_share, &out), ENOTSUP)), lean_box_uint32((uint32_t)out))
+RESIDENT_CHAT(linfer_resident_session_step, (uint32_t slot, uint32_t tok), int32_t, ((void)slot, (void)tok, SHARED(slot < RCHATS ? s_step(&g_share, (int)slot, (int32_t)tok, &out) : EINVAL, ENOTSUP)), lean_box_uint32((uint32_t)out))
+RESIDENT_CHAT(linfer_resident_session_drop, (uint32_t slot), int, ((void)slot, SHARED(slot < RCHATS ? s_drop(&g_share, (int)slot) : EINVAL, ENOTSUP)), ((void)out, lean_box(0)))
 #else
 static lean_obj_res resident_absent(void) { return linfer_err("built without a resident engine (-KlinferCuda=1, -KlinferVulkan=1)", ENOTSUP); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_open(b_lean_obj_arg model, b_lean_obj_arg engram, b_lean_obj_arg rope) { (void)model; (void)engram; (void)rope; return resident_absent(); }
@@ -3244,4 +3283,11 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_prefill(b_lean_obj_arg tokens, 
 LEAN_EXPORT lean_obj_res linfer_resident_session_draft(uint32_t token) { (void)token; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_verify(b_lean_obj_arg tokens, uint32_t logits) { (void)tokens; (void)logits; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_accept(uint32_t n) { (void)n; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_resident_session_chats(uint32_t n) { (void)n; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_resident_session_take(uint32_t n) { (void)n; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_resident_session_release(uint32_t n) { (void)n; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_resident_session_crowded(uint32_t n) { (void)n; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_resident_session_move(uint32_t n) { (void)n; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_resident_session_drop(uint32_t n) { (void)n; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_resident_session_step(uint32_t slot, uint32_t tok) { (void)slot; (void)tok; return resident_absent(); }
 #endif
