@@ -30,7 +30,7 @@ _Static_assert(sizeof(RMat) == 24 && sizeof(RJob) == 64 && sizeof(RJobs) == 288 
     X(quant, "_Z7k_quantPKfiiP2QAS2_") X(hnorm, "_Z7k_hnormPKfS0_iiPfP2QAiPK4Step") X(hdown, "_Z7k_hdownPKfS0_3MatS1_PfS2_") \
     X(silu, "_Z12k_silu_quantPKfP2QAi") X(hmix, "_Z6k_hmixPKfS0_PfP2QAS3_") \
     X(hup4, "_Z5k_hupILi4EEvPKfS1_3MatiPfP2QAS5_") X(hup8, "_Z5k_hupILi8EEvPKfS1_3MatiPfP2QAS5_") X(inject, "_Z8k_injectPfPKfS1_i") X(deltanet, "_Z10k_deltanetPKfS0_S0_S0_S0_S0_S0_S0_PfS1_PK4StepiS1_i") \
-    X(kv, "_Z4k_kvPKfS0_S0_PfS1_PK4StepPK6float2") X(attn, "_Z6k_attnPKfS0_S0_S0_PfPK4StepiPK6float2") X(route, "_Z7k_routePKfPiPf") \
+    X(kv, "_Z4k_kvPKfS0_S0_PfS1_PK4StepPK6float2") X(attn, "_Z6k_attnPKfS0_S0_S0_PfPK4StepiPK6float2") X(attnw, "_Z7k_attnwPKfS0_S0_S0_PfPK4StepPK6float2") X(route, "_Z7k_routePKfPiPf") \
     X(swiglu, "_Z8k_swigluPKfS0_iP2QA") X(moe_out, "_Z9k_moe_outPfPKfS1_S1_S1_S1_i") X(embed, "_Z7k_embedPKhPKiiPfi") \
     X(engram, "_Z8k_engramPKhPKxP2QA") X(ple_gate, "_Z10k_ple_gatePKfS0_S0_Pf") X(ple_out, "_Z9k_ple_outPfPKfS1_S1_iPK4Step") \
     X(argmax, "_Z8k_argmaxPKfiPiPf") X(bcast, "_Z11k_bcast_addPfPKfi") X(head4, "_Z7k_head4PKhPh") X(headc, "_Z7k_headcPKhPh") \
@@ -275,7 +275,8 @@ static inline void r_attend(LinferResident *r, const RLayer *y, int M, int off) 
     Dev q = r->qr + (uint64_t)off * 32 * RQA;
     if (off) GEMM(M, 4, JOB(y->q, q, 32, r->bufA, RHW));
     else { GEMM(M, 4, JOB(y->q, q, 32, r->bufA, RHW), JOB(y->k, q, 32, r->b32a, 512), JOB(y->v, q, 32, r->b32b, 512)); r_kv(r, y, M); }
-    GO(attn, 16, M, 256, A(r->bufA), A(y->qn), A(y->K), A(y->V), A(r->att), A(r->st), I(off), A(r->rope));
+    if (M > RSTEP) GO(attnw, 4, M, 256, A(r->bufA), A(y->qn), A(y->K), A(y->V), A(r->att), A(r->st), A(r->rope));
+    else GO(attn, 16, M, 256, A(r->bufA), A(y->qn), A(y->K), A(y->V), A(r->att), A(r->st), I(off), A(r->rope));
     GO(quant, 8, M, 64, A(r->att), I(4096), I(64), A(0), A(r->qo));
     GEMM(M, 8, JOB(y->o, r->qo, 64, r->br, RH));
 }

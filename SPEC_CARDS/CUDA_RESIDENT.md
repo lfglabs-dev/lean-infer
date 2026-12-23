@@ -64,5 +64,7 @@ driver: malformed containers, positions, rejected drafts, staging reuse, refused
 and sticky driver errors.
 It executes no kernel. `tests/cuda_head.sh` needs a GPU: it compares the two-stage output head
 with the argmax of the full product on 202 random and crafted cases (NaN and infinite scales
-and activations, huge scores, ties, large terms that cancel). CI does not run it. Other kernel evidence is
-recorded with each change.
+and activations, huge scores, ties, large terms that cancel). `tests/cuda_attention.sh` also needs a
+GPU: it checks that the attention kernel of prompt chunks (four query heads per block) gives the
+same bits as the usual one in 144 cases. CI runs neither. Other kernel evidence is recorded with
+each change.
