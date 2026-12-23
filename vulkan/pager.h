@@ -16,11 +16,12 @@ typedef struct {
     int fd, inflight, queued, dead, stuck; char err[96]; // first error; no further read is started. dead: the kernel refuses calls; stuck: and it kept reads that never finished
     void *map; size_t map_size, sqe_size; struct io_uring_sqe *sqe; struct io_uring_cqe *cqe;
     uint32_t *sq_tail, *sq_mask, *sq_array, *cq_head, *cq_tail, *cq_mask;
-    int nslot, *slot_of, *key_of, *next, *prev, *busy; uint64_t *pin, epoch; long hits, misses; uint64_t bytes; // cache; busy: reads outstanding
+    int nslot, extra, key2, *slot_of, *key_of, *next, *prev, *busy; uint64_t *pin, epoch; long hits, misses; uint64_t bytes; // cache; busy: reads outstanding
 } VPager;
 
-static inline int v_pager_open(VPager *p, int keys, int nslot) {
-    memset(p, 0, sizeof *p); struct io_uring_params q; memset(&q, 0, sizeof q); p->nslot = nslot;
+// `nslot` slots for the keys below key2 and `extra` slots, numbered after them, for the others: two lists that never exchange slots. Without extra slots there is one list.
+static inline int v_pager_open(VPager *p, int keys, int nslot, int key2, int extra) {
+    memset(p, 0, sizeof *p); struct io_uring_params q; memset(&q, 0, sizeof q); p->nslot = nslot; p->extra = extra; p->key2 = extra ? key2 : keys; const int all = nslot + extra;
     p->fd = (int)syscall(__NR_io_uring_setup, VRING_READS, &q);
     if (p->fd < 0) { snprintf(p->err, sizeof p->err, "io_uring: %s", strerror(errno)); return EIO; }
     size_t s = q.sq_off.array + q.sq_entries * 4, c = q.cq_off.cqes + q.cq_entries * sizeof(struct io_uring_cqe);
@@ -28,12 +29,13 @@ static inline int v_pager_open(VPager *p, int keys, int nslot) {
     p->map_size = s > c ? s : c; p->sqe_size = q.sq_entries * sizeof(struct io_uring_sqe);
     uint8_t *m = mmap(NULL, p->map_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, p->fd, IORING_OFF_SQ_RING); p->map = m == MAP_FAILED ? NULL : m;
     void *e = mmap(NULL, p->sqe_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, p->fd, IORING_OFF_SQES); p->sqe = e == MAP_FAILED ? NULL : e;
-    p->slot_of = malloc(keys * sizeof(int)); p->key_of = malloc(nslot * sizeof(int)); p->next = malloc((nslot + 1) * sizeof(int)); p->prev = malloc((nslot + 1) * sizeof(int)); p->busy = calloc(nslot, sizeof(int)); p->pin = calloc(nslot, 8);
+    p->slot_of = malloc(keys * sizeof(int)); p->key_of = malloc(all * sizeof(int)); p->next = malloc((all + 2) * sizeof(int)); p->prev = malloc((all + 2) * sizeof(int)); p->busy = calloc(all, sizeof(int)); p->pin = calloc(all, 8);
     if (!p->map || !p->sqe || !p->slot_of || !p->key_of || !p->next || !p->prev || !p->busy || !p->pin) { snprintf(p->err, sizeof p->err, "out of memory"); return EIO; }
     p->sq_tail = (void *)(m + q.sq_off.tail); p->sq_mask = (void *)(m + q.sq_off.ring_mask); p->sq_array = (void *)(m + q.sq_off.array);
     p->cq_head = (void *)(m + q.cq_off.head); p->cq_tail = (void *)(m + q.cq_off.tail); p->cq_mask = (void *)(m + q.cq_off.ring_mask); p->cqe = (void *)(m + q.cq_off.cqes);
-    memset(p->slot_of, -1, keys * sizeof(int)); memset(p->key_of, -1, nslot * sizeof(int));
-    for (int i = 0; i <= nslot; ++i) { p->next[i] = (i + 1) % (nslot + 1); p->prev[i] = (i + nslot) % (nslot + 1); } // node nslot is the list head
+    memset(p->slot_of, -1, keys * sizeof(int)); memset(p->key_of, -1, all * sizeof(int));
+    for (int l = 0; l < 2; ++l) { const int h = all + l; p->next[h] = p->prev[h] = h; } // nodes all and all + 1 are the list heads
+    for (int s = 0; s < all; ++s) { const int h = all + (s >= nslot); p->next[s] = h; p->prev[s] = p->prev[h]; p->next[p->prev[h]] = s; p->prev[h] = s; }
     return 0;
 }
 static inline void v_pager_close(VPager *p) {
@@ -79,15 +81,16 @@ static inline void v_drain(VPager *p) {
     for (int t = 0; p->inflight > 0 && !p->stuck; ++t) { if (t == VDRAIN_MS) p->stuck = 1; else usleep(1000); v_reap(p); }
 }
 static inline void v_front(VPager *p, int s) {
-    p->prev[p->next[s]] = p->prev[s]; p->next[p->prev[s]] = p->next[s]; int h = p->nslot;
+    p->prev[p->next[s]] = p->prev[s]; p->next[p->prev[s]] = p->next[s]; const int h = p->nslot + p->extra + (s >= p->nslot);
     p->next[s] = p->next[h]; p->prev[s] = h; p->prev[p->next[h]] = s; p->next[h] = s;
 }
 // Slot of `key`, pinned until the next epoch. *miss: the caller must queue the reads that fill it. -1 when every slot is pinned.
 static inline int v_lookup(VPager *p, int key, int *miss) {
     int s = p->slot_of[key]; *miss = s < 0;
     if (s >= 0) ++p->hits; else {
-        for (s = p->prev[p->nslot]; s != p->nslot && (p->pin[s] == p->epoch || p->busy[s]);) s = p->prev[s];
-        if (s == p->nslot) return -1;
+        const int h = p->nslot + p->extra + (key >= p->key2);
+        for (s = p->prev[h]; s != h && (p->pin[s] == p->epoch || p->busy[s]);) s = p->prev[s];
+        if (s == h) return -1;
         if (p->key_of[s] >= 0) p->slot_of[p->key_of[s]] = -1;
         p->key_of[s] = key; p->slot_of[key] = s; ++p->misses;
     }

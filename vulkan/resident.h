@@ -16,13 +16,13 @@
 #include "pager.h"
 
 enum { VH = 2048, VHC = 4, VHW = 8192, VNE = 256, VTK = 8, VEI = 512, VLAYERS = 40, VVOCAB = 248320, VCHUNK = 32, VSTEP = 8, VMAXPOS = 2048, VRING = 64, VPEND = 16, VPU = 260,
-       VDRAFT = 65536, VPAD = 248044, VGU = 851968, VDN = 425984, VEX = VGU + VDN, // one expert: gate and up, then down
-       VSLOTS = 105, VBANKS = 16,              // experts per buffer (under 128 MiB), buffers
+       VDRAFT = 65536, VPAD = 248044,
+       VBANKS = 16, VBANK = 1 << 27, VDRAFTX = 32, // expert buffers, their largest size, slots of the drafter's experts when their width differs
        VPIECE = 496 * 135168, VPIECES = 32,    // dense weights: buffers of 496 tile rows of the output matrix
        VEROW = 69632, VEBUF = VEROW + 4096,    // one tile row of the embedding, read with its page misalignment
        VTIMEOUT_MS = 60000, VMIN_MIB = 384, VMAX_MIB = 2047, VPROGS = 48 };
 #define VNONE (~0u)
-enum VKernel { VP_QUANT, VP_HNORM, VP_SILUQ, VP_HMIX, VP_SWIGLU, VP_INJECT, VP_DELTA, VP_KV, VP_ATTN, VP_EXPERT, VP_MOEOUT, VP_LOADH, VP_PLEGATE, VP_PLEOUT, VP_BCAST, VP_ARGMAX, VP_COPY, VP_GEMM, VP_KERNELS = VP_GEMM + 30 };
+enum VKernel { VP_QUANT, VP_HNORM, VP_SILUQ, VP_HMIX, VP_SWIGLU, VP_INJECT, VP_DELTA, VP_KV, VP_ATTN, VP_EXPERT2, VP_EXPERT3, VP_MOEOUT, VP_LOADH, VP_PLEGATE, VP_PLEOUT, VP_BCAST, VP_ARGMAX, VP_COPY, VP_GEMM, VP_KERNELS = VP_GEMM + 30 };
 _Static_assert(sizeof linfer_resident_spv / sizeof *linfer_resident_spv == VP_KERNELS, "vulkan/embed.py order");
 
 #define VDEVICE(X) X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceFeatures2) X(vkEnumerateDeviceExtensionProperties) \
@@ -36,7 +36,7 @@ typedef struct { VkBuffer b; uint8_t *p; uint64_t n; } VBuf;
 typedef struct { char name[65]; int fmt, had, rows, cols; uint64_t off, bytes; uint32_t w; } VTensor; // w: place among the dense weights, in 16-byte units
 typedef struct { uint32_t w; int rows, groups, bits; } VMat;
 typedef struct { uint32_t norm; VMat down, up, inj; int has; } VHyper;
-typedef struct { VHyper a, m; int sa; VMat qkv, z, da, db, out, q, k, v, o, gate, shg, shu, shd, shw; uint32_t cw, alog, dtb, dn, qn, kn; uint64_t gu, ex;
+typedef struct { VHyper a, m; int sa; VMat qkv, z, da, db, out, q, k, v, o, gate, shg, shu, shd, shw; uint32_t cw, alog, dtb, dn, qn, kn; int xb; uint64_t gu, ex;
                  VBuf st; VkDescriptorSet set; uint32_t K, V, cv, rec, pend; } VLayer; // st: what the layer keeps between steps
 typedef struct { int key, n; VkCommandBuffer c[VLAYERS + 1]; } VProg;
 enum { VO_BUFFER, VO_MEMORY, VO_SETS, VO_LAYOUT, VO_PIPELINE, VO_POOL, VO_COMMANDS, VO_FENCE, VO_EVENT };
@@ -210,10 +210,10 @@ static inline int v_table(LinferVulkan *r, uint64_t size) { // tensor records of
     r->t = calloc(nt + 1, sizeof *r->t); if (!r->t) v_fail(r, "out of memory");
     for (uint32_t i = 0; i < nt && !r->err[0]; ++i) {
         const uint8_t *p = h + 64 + 32 * nb + 128 * i; VTensor *t = r->t + i; uint64_t off = v_u64(p + 88), len = v_u64(p + 96), bo = 0; uint32_t bank = v_u32(p + 84), k = 0; uint16_t f;
-        memcpy(t->name, p, 64); memcpy(&f, p + 68, 2); t->fmt = f; t->had = v_u32(p + 72) != 0; t->rows = (int32_t)v_u32(p + 76); t->cols = (int32_t)v_u32(p + 80); t->w = VNONE;
+        memcpy(t->name, p, 64); memcpy(&f, p + 68, 2); t->fmt = f; t->had = (int)v_u32(p + 72); t->rows = (int32_t)v_u32(p + 76); t->cols = (int32_t)v_u32(p + 80); t->w = VNONE;
         for (; k < nb; ++k) if (v_u32(h + 64 + 32 * k) == bank) { bo = v_u64(h + 64 + 32 * k + 16); break; }
         if (k == nb || bo > end || off > end - bo || len > end - bo - off || t->rows <= 0 || t->cols <= 0) { v_fail(r, "tensor %s: bad span", t->name); break; }
-        t->off = bo + off; int bits = t->fmt == 1 ? 3 : t->fmt == 2 ? 4 : t->fmt == 3 ? 8 : 0; t->bytes = bits ? v_tiles(t) * (512 * bits + 128) : len;
+        t->off = bo + off; static const int width[4] = { 2, 3, 4, 8 }; const int bits = t->fmt < 4 ? width[t->fmt] : 0; t->bytes = bits ? v_tiles(t) * (512 * bits + 128) : len;
         if ((t->off & 15) || t->bytes > len || (!bits && t->fmt != 6)) { v_fail(r, "tensor %s: short, unaligned or of unknown format", t->name); break; }
         r->nt = (int)i + 1;
     }
@@ -228,25 +228,26 @@ static inline uint32_t v_vec(LinferVulkan *r, const char *a, const char *b, int 
     if (!t || t->fmt != 6 || t->bytes < 4ull * n || t->w == VNONE) { v_fail(r, "tensor %s%s: need %d float32", a, b, n); return 0; }
     return t->w * 4;
 }
+static inline int v_width(LinferVulkan *r, const char *a, const char *b, int fmt, int bits, int usual) { const VTensor *t = v_find(r, a, b); return t && t->fmt == fmt ? bits : usual; }
 static inline VMat v_mat(LinferVulkan *r, const char *a, const char *b, int bits, int rows, int cols) {
     VTensor *t = v_find(r, a, b); VMat z = { 0, rows, cols / 64, bits }; if (r->err[0]) return z;
-    if (!t || t->fmt != (bits == 4 ? 2 : 3) || t->rows != rows || t->cols != cols || t->w == VNONE) { v_fail(r, "tensor %s%s: need %dx%d at %d bits", a, b, rows, cols, bits); return z; }
+    if (!t || t->fmt != (bits == 4 ? 2 : 3) || t->had != (bits == 4 ? 64 : 0) || t->rows != rows || t->cols != cols || t->w == VNONE) { v_fail(r, "tensor %s%s: need %dx%d at %d bits, %srotated", a, b, rows, cols, bits, bits == 4 ? "" : "un"); return z; }
     z.w = t->w; return z;
 }
-static inline uint64_t v_expert(LinferVulkan *r, const char *b, const char *part, int rows, int cols) { // file offset of 256 experts at 3 bits
+static inline uint64_t v_expert(LinferVulkan *r, const char *b, const char *part, int bits, int rows, int cols) { // file offset of 256 experts
     VTensor *t = v_find(r, b, part); if (r->err[0]) return 0;
-    if (!t || t->fmt != 1 || t->rows != VNE * rows || t->cols != cols || (t->off & 4095)) { v_fail(r, "tensor %s%s: need %dx%d at 3 bits on a page boundary", b, part, VNE * rows, cols); return 0; }
+    if (!t || t->fmt != bits - 2 || t->had != 64 || t->rows != VNE * rows || t->cols != cols || (t->off & 4095)) { v_fail(r, "tensor %s%s: need %dx%d at %d bits, rotated, on a page boundary", b, part, VNE * rows, cols, bits); return 0; }
     return t->off;
 }
 static inline VHyper v_hyper(LinferVulkan *r, const char *p, const char *s, int inj) {
-    char b[64]; snprintf(b, sizeof b, "%s%s", p, s); VHyper h = { v_vec(r, b, ".norm", VHW), v_mat(r, b, ".down", 8, 256, VHW), v_mat(r, b, ".up", 8, VHW, 256), { 0, 0, 0, 0 }, inj };
+    char b[64]; snprintf(b, sizeof b, "%s%s", p, s); VHyper h = { v_vec(r, b, ".norm", VHW), v_mat(r, b, ".down", 8, 256, VHW), v_mat(r, b, ".up", v_width(r, b, ".up", 2, 4, 8), VHW, 256), { 0, 0, 0, 0 }, inj };
     if (inj) h.inj = v_mat(r, b, ".inj", 8, VHC, VHW);
     return h;
 }
 // Assign places: vectors in piece 0, then matrices, each inside one piece, then the output matrix, which starts a piece and is cut between tile rows.
 static inline int v_place(LinferVulkan *r) {
     for (int pass = 0; pass < 3 && !r->err[0]; ++pass) for (int i = 0; i < r->nt && !r->err[0]; ++i) {
-        VTensor *t = r->t + i; if (t->fmt == 1 || !strcmp(t->name, "tok_embd") || pass != (t->fmt == 6 ? 0 : t->bytes > VPIECE ? 2 : 1)) continue;
+        VTensor *t = r->t + i; if (t->fmt < 2 || !strcmp(t->name, "tok_embd") || pass != (t->fmt == 6 ? 0 : t->bytes > VPIECE ? 2 : 1)) continue;
         uint64_t n = (t->bytes + 255) & ~255ull; int c = 0;
         if (pass == 2) { if (t->fmt != 3 || t->cols != VH) return v_fail(r, "tensor %s: too large", t->name); while (c < VPIECES && r->wused[c]) ++c; } else while (c < VPIECES && r->wused[c] + n > VPIECE) ++c;
         if (c >= VPIECES || (!pass && c) || (uint64_t)c * VPIECE + n > (uint64_t)VPIECES * VPIECE) return v_fail(r, "tensor %s: no room", t->name);
@@ -259,7 +260,8 @@ static inline int v_layers(LinferVulkan *r) { // every shape the kernels rely on
     for (int l = 0; l <= VLAYERS && !r->err[0]; ++l) {
         VLayer *y = r->l + l; char b[32]; uint64_t n = 0; if (l < VLAYERS) snprintf(b, sizeof b, "b.%d", l); else strcpy(b, "mtp.l");
         y->a = v_hyper(r, b, ".ahc", 1); y->m = v_hyper(r, b, ".mhc", 1); y->gate = v_mat(r, b, ".moe.gate", 8, VNE, VH); y->shw = v_mat(r, b, ".moe.sh_w", 8, 1, VH);
-        y->shg = v_mat(r, b, ".moe.sh_g", 4, VEI, VH); y->shu = v_mat(r, b, ".moe.sh_u", 4, VEI, VH); y->shd = v_mat(r, b, ".moe.sh_d", 4, VH, VEI); y->gu = v_expert(r, b, ".moe.exp_gu", 2 * VEI, VH); y->ex = v_expert(r, b, ".moe.exp_dn", VH, VEI);
+        y->shg = v_mat(r, b, ".moe.sh_g", 4, VEI, VH); y->shu = v_mat(r, b, ".moe.sh_u", 4, VEI, VH); y->shd = v_mat(r, b, ".moe.sh_d", 4, VH, VEI); y->xb = v_width(r, b, ".moe.exp_gu", 0, 2, 3); y->gu = v_expert(r, b, ".moe.exp_gu", y->xb, 2 * VEI, VH); y->ex = v_expert(r, b, ".moe.exp_dn", y->xb, VH, VEI);
+        if (!r->err[0] && l < VLAYERS && y->xb != r->l[0].xb) v_fail(r, "layer %d: experts at %d bits, layer 0 at %d", l, y->xb, r->l[0].xb);
         if ((y->sa = l == VLAYERS || v_find(r, b, ".sa.q"))) {
             y->q = v_mat(r, b, ".sa.q", 4, VHW, VH); y->k = v_mat(r, b, ".sa.k", 4, 512, VH); y->v = v_mat(r, b, ".sa.v", 4, 512, VH); y->o = v_mat(r, b, ".sa.o", 4, VH, 4096); y->qn = v_vec(r, b, ".sa.qn", 256); y->kn = v_vec(r, b, ".sa.kn", 256);
             y->K = v_take(&n, VMAXPOS * 512); y->V = v_take(&n, VMAXPOS * 512);
@@ -297,6 +299,17 @@ static inline void v_unplane(const uint8_t *tile, uint8_t *out) { // HQ8 bit pla
             for (int k = 0; k < 8; ++k) o[4 * (k + 8 * (by >> 2)) + (by & 3)] = (uint8_t)(x >> (8 * k)); } }
     memcpy(out + 4096, tile + 4096, 128);
 }
+static inline uint32_t v_gu(int bits) { return 512u * (512 * (uint32_t)bits + 128); } // bytes of one expert's gate and up; down is half of it
+static inline uint32_t v_xsize(int bits) { return v_gu(bits) / 2 * 3; }
+// Slots for a cache of `mib` MiB. Experts of the drafter with another width than the backbone's get VDRAFTX slots of their own in the last buffer.
+static inline void v_slots(const LinferVulkan *r, int mib, int *slots, int *extra) {
+    const uint32_t a = v_xsize(r->l[0].xb), b = v_xsize(r->l[VLAYERS].xb); *extra = a == b ? 0 : VDRAFTX;
+    const uint64_t n = (((uint64_t)mib << 20) - (uint64_t)*extra * b) / a, top = (uint64_t)(VBANKS - !!*extra) * (VBANK / a); *slots = (int)(n < top ? n : top);
+}
+static inline uint8_t *v_slot(const LinferVulkan *r, int s, uint32_t *sel) { // address of a slot; sel: buffer and offset in 8-byte units
+    const int own = s >= r->io.nslot; const uint32_t n = v_xsize(r->l[own ? VLAYERS : 0].xb), per = VBANK / n, i = (uint32_t)(own ? s - r->io.nslot : s);
+    sel[0] = own ? VBANKS - 1 : i / per; const uint64_t at = (uint64_t)(own ? i : i % per) * n; sel[1] = (uint32_t)(at / 8); return r->E[sel[0]].p + at;
+}
 static inline void *v_loader(void *p) { // several threads share next_tensor
     enum { CAP = 4224 * 1984 }; LinferVulkan *r = p; uint8_t *b, o[4224]; int bad = posix_memalign((void **)&b, 4096, CAP + 8192); if (bad) b = NULL;
     while (!bad && !__atomic_load_n(&r->load_failed, __ATOMIC_RELAXED) && !__atomic_load_n(&r->stop, __ATOMIC_ACQUIRE)) {
@@ -314,7 +327,8 @@ static inline void *v_loader(void *p) { // several threads share next_tensor
 static inline int v_buffers(LinferVulkan *r) { // allocate, bind; the experts' slots come last
     r->S = v_buffer(r, r->sused * 4, 0); r->Hb = v_buffer(r, r->hused * 4, 1); for (int l = 0; l <= VLAYERS && !r->err[0]; ++l) { VLayer *y = r->l + l; y->st = v_buffer(r, y->st.n, 0); v_bind(r, y->set, 0, 0, y->st); v_bind(r, y->set, 1, 0, y->st); if (y->st.p) memset(y->st.p, 0, y->st.n); }
     for (int c = 0; c < VPIECES && !r->err[0]; ++c) if (r->wused[c]) r->W[c] = v_buffer(r, r->wused[c], 0);
-    for (int c = 0; c < VBANKS && !r->err[0]; ++c) { int k = r->io.nslot - c * VSLOTS; r->E[c] = k > 0 ? v_buffer(r, (uint64_t)(k > VSLOTS ? VSLOTS : k) * VEX, 0) : r->E[0]; }
+    const uint32_t xn = v_xsize(r->l[0].xb); const int per = VBANK / xn;
+    for (int c = 0; c < VBANKS && !r->err[0]; ++c) { const int k = r->io.nslot - c * per; r->E[c] = k > 0 ? v_buffer(r, (uint64_t)(k > per ? per : k) * xn, 0) : c == VBANKS - 1 && r->io.extra ? v_buffer(r, (uint64_t)r->io.extra * v_xsize(r->l[VLAYERS].xb), 0) : r->E[0]; }
     if (r->err[0]) return EIO;
     memset(r->S.p, 0, r->S.n); memset(r->Hb.p, 0, r->Hb.n); r->hf = (float *)(void *)r->Hb.p; r->hi = (uint32_t *)(void *)r->Hb.p;
     for (int i = 0; i < VPIECES; ++i) { v_bind(r, r->ws[i], 0, 0, r->W[r->wused[i] ? i : 0]); for (int c = 0; c < VBANKS; ++c) v_bind(r, r->ws[i], 1, c, r->E[c]); v_bind(r, r->ws[i], 2, 0, r->S); v_bind(r, r->ws[i], 3, 0, r->Hb); v_bind(r, r->ws[i], 4, 0, r->S); }
@@ -348,7 +362,7 @@ static inline void v_gemm(LinferVulkan *r, VMat m, int seg, uint32_t q, uint32_t
 static inline void v_hyper_step(LinferVulkan *r, const VHyper *w, int M, uint32_t y, uint32_t inj, uint32_t plain, uint32_t rot) {
     GO(HNORM, M * VHC, 1, y, w->norm, VHC, r->nr, r->qn4 / 4, 0, 0); BAR();
     GEMM(w->down, 8, r->qn4, 128, r->dn, 256); if (w->has) GEMM(w->inj, 8, r->qn4, 128, inj, VHC);
-    BAR(); GO(SILUQ, M, 1, r->dn, r->qs / 4); BAR(); GEMM(w->up, 1, r->qs, 4, r->up, VHW); BAR();
+    BAR(); GO(SILUQ, M, 1, r->dn, r->qs / 4, w->up.bits == 4); BAR(); GEMM(w->up, 1, r->qs, 4, r->up, VHW); BAR();
     GO(HMIX, M, 1, r->nr, r->up, plain / 4, rot == VNONE ? VNONE : rot / 4); BAR();
 }
 static inline void v_keys(LinferVulkan *r, const VLayer *y, int M) { v_state(r, y); GO(KV, M, 2, r->b32a, r->b32b, y->kn, y->K, y->V, r->h_trig); BAR(); }
@@ -361,9 +375,10 @@ static inline void v_gate(LinferVulkan *r, const VLayer *y, int M) { // router l
     v_gemm(r, y->gate, 4, r->qpl, 32, r->h_rl, VNE, M, V_TO_HOST); GEMM(y->shw, 4, r->qpl, 32, r->shw, 1); v_barrier(r, 1); if (!r->err[0]) r->vkCmdSetEvent(r->cb, r->ev, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     GEMM(y->shg, 4, r->qr, 32, r->shg, VEI); GEMM(y->shu, 4, r->qr, 32, r->shu, VEI); BAR(); GO(SWIGLU, M, 1, r->shg, r->shu, VEI, r->qsh / 4); BAR(); GEMM(y->shd, 1, r->qsh, 8, r->sho, VH); BAR();
 }
-static inline void v_experts(LinferVulkan *r, int M, uint32_t y) {
-    GO(EXPERT, 2 * VEI / 64, M * VTK, 2 * VEI, 32, r->qr / 4, 0, r->exg, r->h_sel, 0); BAR(); GO(SWIGLU, M * VTK, 1, r->exg, r->exg + VEI, 2 * VEI, r->qe / 4); BAR();
-    GO(EXPERT, VH / 64, M * VTK, VH, 8, r->qe / 4, 1, r->exo, r->h_sel, VGU / 8); BAR(); GO(MOEOUT, M * VH / 64, 1, y, r->inj, r->sho, r->shw, r->exo, r->h_wt, (uint32_t)M); BAR();
+static inline void v_experts(LinferVulkan *r, int bits, int M, uint32_t y) {
+    const uint32_t gu[] = { 2 * VEI, 32, r->qr / 4, 0, r->exg, r->h_sel, 0 }, dn[] = { VH, 8, r->qe / 4, 1, r->exo, r->h_sel, v_gu(bits) / 8 }; const int k = bits == 2 ? VP_EXPERT2 : VP_EXPERT3;
+    v_weights(r, 0); v_dispatch(r, k, 2 * VEI / 64, M * VTK, 7, gu); BAR(); GO(SWIGLU, M * VTK, 1, r->exg, r->exg + VEI, 2 * VEI, r->qe / 4); BAR();
+    v_dispatch(r, k, VH / 64, M * VTK, 7, dn); BAR(); GO(MOEOUT, M * VH / 64, 1, y, r->inj, r->sho, r->shw, r->exo, r->h_wt, (uint32_t)M); BAR();
 }
 static inline void v_layer(LinferVulkan *r, int l, int M) { // up to the router logits
     const VLayer *y = r->l + l;
@@ -418,11 +433,10 @@ static inline void v_top8(const float *x, int *ix, float *w) {
 }
 static inline void v_route(LinferVulkan *r, int l, int M) { // choose the experts, read the missing ones, tell the GPU where they are
     if (r->err[0]) return;
-    ++r->io.epoch;
+    ++r->io.epoch; const uint32_t gu = v_gu(r->l[l].xb);
     for (int m = 0; m < M; ++m) { int ix[VTK]; v_top8(r->hf + r->h_rl + m * VNE, ix, r->hf + r->h_wt + m * VTK);
         for (int k = 0; k < VTK; ++k) { int miss, s = v_lookup(&r->io, l * VNE + ix[k], &miss); if (s < 0) { v_fail(r, "expert cache is too small"); return; }
-            uint8_t *d = r->E[s / VSLOTS].p + (size_t)(s % VSLOTS) * VEX; if (miss) { v_read(&r->io, r->mfd, r->l[l].gu + (uint64_t)ix[k] * VGU, d, VGU, s); v_read(&r->io, r->mfd, r->l[l].ex + (uint64_t)ix[k] * VDN, d + VGU, VDN, s); }
-            uint32_t *o = r->hi + r->h_sel + 2 * (m * VTK + k); o[0] = (uint32_t)(s / VSLOTS); o[1] = (uint32_t)((uint64_t)(s % VSLOTS) * VEX / 8); } }
+            uint8_t *d = v_slot(r, s, r->hi + r->h_sel + 2 * (m * VTK + k)); if (miss) { v_read(&r->io, r->mfd, r->l[l].gu + (uint64_t)ix[k] * gu, d, gu, s); v_read(&r->io, r->mfd, r->l[l].ex + (uint64_t)ix[k] * (gu / 2), d + gu, gu / 2, s); } } }
     v_drain(&r->io); v_io(r);
 }
 static inline float v_half(uint16_t h) { // binary16 to float
@@ -458,7 +472,7 @@ static inline void v_run(LinferVulkan *r, const int32_t *tok, int M, int all) { 
     VProg *p = v_program(r, V_FORWARD | M | n << 8 | (ahead ? V_AHEAD : 0), M == VCHUNK || M <= VSTEP, &fresh);
     for (int l = 0; fresh && l <= VLAYERS && !r->err[0]; ++l) {
         v_begin(r, p); if (l && ahead) v_wait_go(r, l - 1);
-        if (!l) { GO(LOADH, M * VH / 64, 1, r->h_emb, r->hy, (uint32_t)M, VHC); BAR(); } else v_experts(r, M, r->hy);
+        if (!l) { GO(LOADH, M * VH / 64, 1, r->h_emb, r->hy, (uint32_t)M, VHC); BAR(); } else v_experts(r, r->l[l - 1].xb, M, r->hy);
         if (l < VLAYERS) v_layer(r, l, M); else v_logits(r, &r->fin, n, r->hy + (uint32_t)(M - n) * VHW, VVOCAB, 0);
         v_end(r); }
     if (ahead) { // on any error v_release sets every event before it waits for the queue
@@ -481,7 +495,7 @@ static inline void v_mtp(LinferVulkan *r, const int32_t *tok, int row, int M, in
         GEMM(r->fce, 1, r->qr, 32, r->embp, VH); v_gemm(r, r->fch, 1, r->qh, 32, r->mhy, VH, M * VHC, V_TO_S); BAR(); GO(BCAST, M * VH / 64, 1, r->mhy, r->embp, (uint32_t)M); BAR();
         v_hyper_step(r, &y->a, M, r->mhy, r->inj, r->qpl, r->qr); GEMM(y->k, 1, r->qr, 32, r->b32a, 512); GEMM(y->v, 1, r->qr, 32, r->b32b, 512); BAR(); v_keys(r, y, M);
         if (draft) { v_attend(r, y, 1, r->qr + (uint32_t)o * 32 * 36, o, 0); GO(INJECT, VH / 256, 1, sy, r->br, sj, 1); BAR(); v_hyper_step(r, &y->m, 1, sy, r->inj, r->qpl, r->qr); v_gate(r, y, 1); }
-        v_end(r); if (draft) { v_begin(r, p); v_experts(r, 1, sy); v_logits(r, &r->mix, 1, sy, VDRAFT, 1); if (o) GO(COPY, VHW / 64, 1, sy, r->mhy, VHW); v_end(r); }
+        v_end(r); if (draft) { v_begin(r, p); v_experts(r, y->xb, 1, sy); v_logits(r, &r->mix, 1, sy, VDRAFT, 1); if (o) GO(COPY, VHW / 64, 1, sy, r->mhy, VHW); v_end(r); }
     }
     if (r->err[0]) return;
     v_submit(r, p->c[0], !draft); if (draft) { v_wait_router(r); v_route(r, VLAYERS, 1); if (!r->err[0]) v_submit(r, p->c[1], 1); }
@@ -565,7 +579,7 @@ static inline int linfer_vulkan_open(LinferVulkan **out, const char *model, cons
     PFN_vkGetInstanceProcAddr gi; *(void **)&gi = dlsym(r->lib, "vkGetInstanceProcAddr"); if (!gi) *(void **)&gi = dlsym(r->lib, "vk_icdGetInstanceProcAddr");
     if (!gi) v_fail(r, "not a Vulkan library"); else v_device(r, gi);
     if (!r->err[0] && r->guarded && (why = v_make_room(&r->guard, (long)(need >> 20) + 100))) v_fail(r, "%s", why);
-    if (!r->err[0] && v_pager_open(&r->io, (VLAYERS + 1) * VNE, (int)(((uint64_t)cache_mib << 20) / VEX))) v_io(r);
+    int slots, extra; v_slots(r, cache_mib, &slots, &extra); if (!r->err[0] && v_pager_open(&r->io, (VLAYERS + 1) * VNE, slots, VLAYERS * VNE, extra)) v_io(r);
     if (!r->err[0] && posix_memalign((void **)&r->pages, 4096, (size_t)VCHUNK * (VEBUF + 16 * 4096))) { r->pages = NULL; v_fail(r, "out of memory"); }
     if (!r->err[0] && !v_buffers(r)) {
         pthread_t th[4]; int n = 0; while (n < 4 && !pthread_create(&th[n], NULL, v_loader, r)) ++n;

@@ -121,9 +121,9 @@ void main(){ uint t=gl_LocalInvocationIndex, st=gl_WorkGroupID.x; float z=0.; ui
   [[unroll]] for(uint i=0u;i<8u;i++){v[i]=v[i]*inv*(1.+wf[ww+i]); if(o!=~0u) s[o+i]=v[i];}
   if(p[4]!=~0u){ if(p[5]!=0u) rotate(gl_LocalInvocationID.y,gl_LocalInvocationID.x); quantize(gl_LocalInvocationID.y,gl_LocalInvocationID.x,p[4]+(st*32u+gl_LocalInvocationID.y)*9u,true);} }
 #endif
-#ifdef K_SILUQ  // p: x(256 per token), q
+#ifdef K_SILUQ  // p: x(256 per token), q, rot
 void main(){ uint t=gl_LocalInvocationID.x,g=gl_LocalInvocationID.y,m=gl_WorkGroupID.x;
-  [[unroll]] for(uint i=0u;i<8u;i++){float a=s[p[0]+m*256u+g*64u+8u*t+i]*.25; v[i]=a*sigm(a);} quantize(g,t,p[1]+(m*4u+g)*9u,true); }
+  [[unroll]] for(uint i=0u;i<8u;i++){float a=s[p[0]+m*256u+g*64u+8u*t+i]*.25; v[i]=a*sigm(a);} if(p[2]!=0u) rotate(g,t); quantize(g,t,p[1]+(m*4u+g)*9u,true); }
 #endif
 #ifdef K_HMIX   // p: nr, up, plain(~0), rot(~0)
 void main(){ uint t=gl_LocalInvocationID.x,g=gl_LocalInvocationID.y,m=gl_WorkGroupID.x;
@@ -189,14 +189,15 @@ void main(){ uint hq=gl_WorkGroupID.x,m=gl_WorkGroupID.y,i=gl_LocalInvocationID.
   float inv=1./ss[0],acc=0.; for(uint b=0u;b<L;b++) acc+=sc[b]*ls[p[3]+(b*2u+hk)*256u+i]; s[p[4]+(m*16u+hq)*256u+i]=acc*inv*sigm(s[qr+256u+i]); }
 #endif
 
-#ifdef K_EXPERT // HQ3 expert tiles. p: rows, groups, q, per_hit, y, sel(host: chunk, uvec2 offset per hit), part offset(uvec2), hit0
+#ifdef K_EXPERT // expert tiles of XB = 2 or 3 bit planes. p: rows, groups, q, per_hit, y, sel(host: chunk, uvec2 offset per hit), part offset(uvec2), hit0
+const uint XT=64u*XB+16u; const float XO=XB==2u?-1.5:-4.; // tile in uvec2, offset of the codes
 layout(local_size_x=64,local_size_y=SEG) in; shared float sh[SEG][64];
-void main(){ uint r=gl_LocalInvocationID.x,seg=gl_LocalInvocationID.y,hit=gl_WorkGroupID.y,G=p[1],row=gl_WorkGroupID.x*64u+r; uint cb=hu[p[5]+2u*hit], t=hu[p[5]+2u*hit+1u]+p[6]+(gl_WorkGroupID.x*G+seg)*208u; float acc=0.;
+void main(){ uint r=gl_LocalInvocationID.x,seg=gl_LocalInvocationID.y,hit=gl_WorkGroupID.y,G=p[1],row=gl_WorkGroupID.x*64u+r; uint cb=hu[p[5]+2u*hit], t=hu[p[5]+2u*hit+1u]+p[6]+(gl_WorkGroupID.x*G+seg)*XT; float acc=0.;
   uint q=p[2]+(p[3]!=0u?hit:hit>>3)*G*9u+seg*9u; const uvec4 K0=uvec4(0,1,2,3),K1=uvec4(4,5,6,7),B=uvec4(0x01010101u);
-  for(uint g=seg;g<G;g+=SEG,t+=208u*SEG,q+=9u*SEG){ uvec2 a=ex[cb].e[t+3u*r],b=ex[cb].e[t+3u*r+1u],c=ex[cb].e[t+3u*r+2u]; uvec2 sw=ex[cb].e[t+192u+(r>>2)]; vec2 hf=unpackHalf2x16(sw[(r>>1)&1u]); float k=(r&1u)==0u?hf.x:hf.y; int d=0;
+  for(uint g=seg;g<G;g+=SEG,t+=XT*SEG,q+=9u*SEG){ uvec2 a=ex[cb].e[t+XB*r],b=ex[cb].e[t+XB*r+1u],c=XB==3u?ex[cb].e[t+XB*r+2u]:uvec2(0u); uvec2 sw=ex[cb].e[t+64u*XB+(r>>2)]; vec2 hf=unpackHalf2x16(sw[(r>>1)&1u]); float k=(r&1u)==0u?hf.x:hf.y; int d=0;
     [[unroll]] for(uint z=0u;z<2u;z++){uvec4 A=uvec4(a[z]),C=uvec4(b[z]),D=uvec4(c[z]);
       d+=d4(((A>>K0)&B)|(((C>>K0)&B)<<1)|(((D>>K0)&B)<<2),rv[q+2u*z]); d+=d4(((A>>K1)&B)|(((C>>K1)&B)<<1)|(((D>>K1)&B)<<2),rv[q+2u*z+1u]);}
-    uvec4 y=rv[q+8u]; acc=fma(k*uintBitsToFloat(y.x),fma(-4.,float(int(y.y)),float(d)),acc); }
+    uvec4 y=rv[q+8u]; acc=fma(k*uintBitsToFloat(y.x),fma(XO,float(int(y.y)),float(d)),acc); }
   sh[seg][r]=acc; barrier(); if(seg==0u){float a=0.; [[unroll]] for(uint i=0u;i<SEG;i++) a+=sh[i][r]; s[p[4]+hit*p[0]+row]=a;} }
 #endif
 #ifdef K_MOEOUT // p: hy, inj, sh, gate, ex, wt(host), M

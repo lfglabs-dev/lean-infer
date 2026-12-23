@@ -68,6 +68,9 @@ needs a large contiguous page table, and searching for one stalls every process.
 
 - One model shape: Qwen4-35B-A3B with the 20B Engram and one MTP layer. Every tensor's name,
   format, shape, alignment and file span is checked before the driver is loaded.
+- Experts have 2 or 3 bits, one width for all 40 layers. The drafter's experts may have another
+  width; then 32 slots of the cache are reserved for them. Hyper-connection `up` matrices have 4 or 8
+  bits. Everything below 8 bits must be stored in the Hadamard-64 basis, 8-bit matrices must not.
 - 2,048 positions, one session per process, one request at a time, greedy decoding only.
 - Vulkan 1.3 with integer dot products, 22 storage buffers per stage, workgroups of 512 x 1 and
   8 x 32, and a compute queue in queue family 0. All of it is checked. Linux with `io_uring`, direct reads and memory pressure counters.

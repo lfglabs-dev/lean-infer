@@ -7,11 +7,11 @@ import subprocess
 import sys
 import tempfile
 
-SHA256 = "fd83ba7fbead85dbb223555bacad277d82b8d6a129f32ca8a13988f299bc6dd7"
+SHA256 = "ba44e9562b7832051b9c6344713c8d70ebe2a358bfcd07f5d7cdcf536266afdb"
 # The order is the order of VKernel in resident.h, followed by gemm[bits][segments][tokens].
-KERNELS = ["quant", "hnorm", "siluq", "hmix", "swiglu", "inject", "delta", "kv", "attn", "expert", "moeout",
+KERNELS = ["quant", "hnorm", "siluq", "hmix", "swiglu", "inject", "delta", "kv", "attn", "expert2", "expert3", "moeout",
            "loadh", "plegate", "pleout", "bcast", "argmax", "copy"]
-MODULES = [(k, [f"-DK_{k.upper()}"] + (["-DSEG=4"] if k == "expert" else [])) for k in KERNELS]
+MODULES = [(k, ["-DK_EXPERT", "-DSEG=4", f"-DXB={k[6:]}u"] if k.startswith("expert") else [f"-DK_{k.upper()}"]) for k in KERNELS]
 MODULES += [(f"gemm_{b}_{s}_{n}", ["-DK_GEMM", f"-DBITS={b}", f"-DSEG={s}", f"-DNT={n}"])
             for b in (4, 8) for s in (1, 4, 8) for n in (1, 2, 3, 4, 8)]
 
