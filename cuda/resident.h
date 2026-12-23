@@ -108,6 +108,7 @@ static inline RMat r_mat(LinferResident *r, const char *a, const char *b, int bi
     z.w = t->d; return z;
 }
 static inline int r_bits(LinferResident *r, const char *a, const char *b, int alt, int bits) { RTensor *t = r_find(r, a, b); return t && t->bits == alt ? alt : bits; } // alt if stored so, else the usual width
+static inline RMat r_dense(LinferResident *r, const char *a, const char *b, int rows, int cols) { return r_mat(r, a, b, r_bits(r, a, b, 3, 4), rows, cols); }
 static inline RHyper r_hyper(LinferResident *r, const char *p, const char *s, int inj) {
     char b[64]; snprintf(b, sizeof b, "%s%s", p, s);
     RHyper h = { r_vec(r, b, ".norm", RHW), r_mat(r, b, ".down", 8, 256, RHW), r_mat(r, b, ".up", r_bits(r, b, ".up", 4, 8), RHW, 256), { 0, 0, 0, 0, 0 }, inj };
@@ -116,12 +117,12 @@ static inline RHyper r_hyper(LinferResident *r, const char *p, const char *s, in
 }
 static inline void r_moe_weights(LinferResident *r, RLayer *y, const char *b) {
     y->gate = r_mat(r, b, ".moe.gate", 8, RNE, RH); y->shw = r_mat(r, b, ".moe.sh_w", 8, 1, RH);
-    y->shg = r_mat(r, b, ".moe.sh_g", 4, REI, RH); y->shu = r_mat(r, b, ".moe.sh_u", 4, REI, RH); y->shd = r_mat(r, b, ".moe.sh_d", 4, RH, REI);
+    y->shg = r_dense(r, b, ".moe.sh_g", REI, RH); y->shu = r_dense(r, b, ".moe.sh_u", REI, RH); y->shd = r_dense(r, b, ".moe.sh_d", RH, REI);
     const int e = r_bits(r, b, ".moe.exp_gu", 2, 3); // one width per layer
     y->gu = r_mat(r, b, ".moe.exp_gu", e, RNE * 2 * REI, RH); y->ex = r_mat(r, b, ".moe.exp_dn", e, RNE * RH, REI);
 }
 static inline void r_attn_weights(LinferResident *r, RLayer *y, const char *b) {
-    y->sa = 1; y->q = r_mat(r, b, ".sa.q", 4, RHW, RH); y->k = r_mat(r, b, ".sa.k", 4, 512, RH); y->v = r_mat(r, b, ".sa.v", 4, 512, RH); y->o = r_mat(r, b, ".sa.o", 4, RH, 4096);
+    y->sa = 1; y->q = r_dense(r, b, ".sa.q", RHW, RH); y->k = r_dense(r, b, ".sa.k", 512, RH); y->v = r_dense(r, b, ".sa.v", 512, RH); y->o = r_dense(r, b, ".sa.o", RH, 4096);
     y->qn = r_vec(r, b, ".sa.qn", 256); y->kn = r_vec(r, b, ".sa.kn", 256); y->K = r_new(r, RMAXPOS * 512 * 4); y->V = r_new(r, RMAXPOS * 512 * 4);
 }
 
@@ -219,7 +220,7 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
         RLayer *y = r->l + l; char b[32]; snprintf(b, sizeof b, "b.%d", l);
         y->a = r_hyper(r, b, ".ahc", 1); y->m = r_hyper(r, b, ".mhc", 1); r_moe_weights(r, y, b);
         if (r_find(r, b, ".sa.q")) { r_attn_weights(r, y, b); continue; }
-        y->qkv = r_mat(r, b, ".dn.qkv", 4, RHW, RH); y->z = r_mat(r, b, ".dn.z", 4, 4096, RH); y->da = r_mat(r, b, ".dn.a", 8, 32, RH); y->db = r_mat(r, b, ".dn.b", 8, 32, RH); y->out = r_mat(r, b, ".dn.out", 4, RH, 4096);
+        y->qkv = r_dense(r, b, ".dn.qkv", RHW, RH); y->z = r_dense(r, b, ".dn.z", 4096, RH); y->da = r_mat(r, b, ".dn.a", 8, 32, RH); y->db = r_mat(r, b, ".dn.b", 8, 32, RH); y->out = r_dense(r, b, ".dn.out", RH, 4096);
         y->cw = r_vec(r, b, ".dn.conv", 4 * RHW); y->alog = r_vec(r, b, ".dn.alog", 32); y->dtb = r_vec(r, b, ".dn.dtb", 32); y->dn = r_vec(r, b, ".dn.norm", 128);
         y->cv = r_new(r, (RMAXPOS + 3ull) * RHW * 4); y->rec = r_new(r, 32 * 128 * 128 * 4); y->pend = r_new(r, (RPEND + RSTEP) * 32 * RPU * 4);
     }
