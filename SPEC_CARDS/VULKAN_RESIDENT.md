@@ -17,6 +17,7 @@ the host shim, and the `LINFER_RESIDENT` switch. The session logic in Lean is sh
 | `LINFER_VULKAN_CACHE_MIB` | expert cache, 384 to 2047, default 1024 |
 | `LINFER_VULKAN_DRIVER` | loader or driver library, default `libvulkan.so.1`. The first device it reports is used |
 | `LINFER_VULKAN_QUEUE_AHEAD` | `1` turns on queue-ahead, below. Default `0` |
+| `LINFER_VULKAN_PREFETCH` | `1` reads experts before they are asked for, below. Default `0` |
 
 There is no fallback to the CPU. A failed driver call, a failed read or a memory stop ends
 the session: the first cause is kept, reported by every later call, and the GPU memory is
@@ -46,6 +47,26 @@ pending command buffer waits for. It is therefore off by default and refused on 
 Mesa's Adreno driver, which implements the wait as a memory poll. If the process
 is killed in the middle of a step, the GPU waits until the kernel driver resets it.
 
+**Prefetch** guesses experts in verify steps, not in prompts or drafts. From layer 1 on, the state
+that enters layer `l` also goes through the router paths of layers `l` and `l + 1`, with the
+high four bits of their `mhc.down` matrices. Per token, the best eight of the first guess and
+the best six of the second are read while the CPU waits for the real router logits, two experts at
+a time. A guess only decides what is in the cache: the experts that run are always
+chosen by the exact router, and a layer waits for all of its own. Wrong guesses cost flash reads
+and may evict an expert that is needed later.
+
+**Output head.** The 8-bit output matrix is stored with the high four bits of its weights
+apart from the low four, plus one rounded-up norm per row and group for the part that the high bits
+leave out (1.5 % more bytes). Greedy decoding needs the best token, not all logits. The GPU scores
+every row from the high bits and bounds the error by Cauchy-Schwarz. It then scores exactly only the rows
+whose upper bound reaches the exact score of the best coarse row. The result is the greedy
+token of the full product, the lowest index among equals. NaN never wins, and a row or threshold
+that is not finite excludes nothing. The slack for rounding is relative to the sum of the absolute
+terms, so it also holds for large and cancelling scores. How many rows remain depends on the
+input, so that pass is an indirect dispatch whose size the GPU writes. A request for logits runs the full
+product. Drafts use the high bits of the first 65,536 rows without a correction: a draft may be
+wrong, the verified text may not.
+
 Prompts run in chunks of 32 tokens. Convolution inputs live in rings of 64 positions,
 recurrent updates of up to 16 tokens wait in a list, so a rejected draft leaves no trace.
 
@@ -68,6 +89,10 @@ needs a large contiguous page table, and searching for one stalls every process.
 
 - One model shape: Qwen4-35B-A3B with the 20B Engram and one MTP layer. Every tensor's name,
   format, shape, alignment and file span is checked before the driver is loaded.
+- Experts have 2 or 3 bits, one width for all 40 layers. The drafter's experts may have another
+  width; then 32 slots of the cache are reserved for them. Hyper-connection `up` matrices have 4 or 8
+  bits. The token embedding has 4 bits and may be stored in the Hadamard-64 basis or not. Every other
+  matrix below 8 bits must be stored in that basis, 8-bit matrices must not.
 - 2,048 positions, one session per process, one request at a time (`--parallel` is refused), greedy decoding only.
 - Vulkan 1.3 with integer dot products, 22 storage buffers per stage, workgroups of 512 x 1 and
   8 x 32, and a compute queue in queue family 0. All of it is checked. Linux with `io_uring`, direct reads and memory pressure counters.
@@ -75,13 +100,16 @@ needs a large contiguous page table, and searching for one stalls every process.
 
 ## Evidence boundary
 
-The shaders, the GLSL compiler, the driver and the address arithmetic are trusted. No
-Lean theorem covers them. The output is **not bit-identical to the CPU or CUDA
+The shaders, the GLSL compiler, the driver and the address arithmetic are trusted. The error
+bound of the output head and its margin for rounding are part of the shaders. No
+Lean theorem covers any of this. The output is **not bit-identical to the CPU or CUDA
 engine**: rounding differs. Within this engine, the text must not depend on the draft width,
-on the cache size or on rejected drafts.
+on the cache size, on prefetch or on rejected drafts.
 
 `tests/vulkan_resident.sh` runs the host side under ASan and UBSan against a scripted driver:
 malformed containers, wrong shapes, direct reads, reads that never finish, eviction, routing with NaN
 logits, step positions, refused requests, driver errors, a lost device and every guard rule. It checks
 the weight and destination span of each matrix product. It executes no shader.
-Shader evidence needs a Vulkan device and is recorded with each change.
+`tests/vulkan_head.sh DRIVER` needs a Vulkan device: it compares the two-stage head with the full product
+on random and crafted matrices with NaN, infinities, ties and large terms that cancel.
+Other shader evidence is recorded with each change.

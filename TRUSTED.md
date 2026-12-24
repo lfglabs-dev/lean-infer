@@ -28,7 +28,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Hexagon v79 CDSP FastRPC Skeleton & Closed 8-Leaf Micro-Kernels
 
-`c/linfer_cdsp_skel.c`, 1159 lines, fnv1a64=0x07ff1406499edcff
+`c/linfer_cdsp_skel.c`, 1301 lines, fnv1a64=0x9637c14abd7e6396
 `c/hexagon_skel.lds`, 25 lines, fnv1a64=0x91fb632686a07ea4
 
 - **Does:** Freestanding Hexagon v79 (`hexagon-unknown-none-elf`, `-mcpu=hexagonv79 -mhvx -mhvx-length=128b`)
@@ -37,8 +37,12 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   `linfer_hvx_swiglu_fwht`, `linfer_hvx_hc_weighted_accum`, `linfer_hmx_deltanet_chunk`,
   `linfer_hvx_qsa_block4_flash`), linked directly with the Lean-emitted `moe.o`, `deltanet.o`, and
   `qsa.o` object files using `c/hexagon_skel.lds` (classic 3-PHDR `PT_LOAD`/`PT_DYNAMIC` QuRT ELF
-  layout, zero Qualcomm Hexagon SDK headers or libraries, zero `GLOBAL UND` dynamic symbols). It issues no HMX
-  instructions: clang 18 and 21 offer no HMX option, so the `linfer_hmx_*` entry points run HVX or scalar code. Exposes
+  layout, zero Qualcomm Hexagon SDK headers or libraries, zero `GLOBAL UND` dynamic symbols). Because upstream
+  LLVM 18–23 omits `-mhmx`, the default `linfer_hmx_*` entry points run HVX/scalar code, while Method 5
+  (`hmx_v79_fp16_crouton_reversed` / `hmx_v79_probe_and_bench`) issues **reversed** Hexagon v79 FP16 HMX
+  32×32 crouton `.word` opcodes (`0x9203c3fe`, `0xa6e0c013`, `0x920e49e2`, `0x920de9ef`, `0xa6ece804`)
+  strictly gated behind QuRT `compute_resource_acquire` (`hmx=1`) and `compute_resource_hmx_lock` (see
+  `SPEC_CARDS/WAVE3_CDSP_SKEL.md`). Exposes
   `linfer_cdsp_skel_handle_invoke` with Method 0 (DCVS_v3 BURST vote + persistent 5+1=6-HVX-thread
   pool startup + 8 MB VTCM probe + HVX unit count + dry-run link probe of the Lean-emitted
   MoE/DeltaNet/QSA graphs), Method 1 (bounds-checked 6-HVX-thread `HQ8`/`HQ4`/`HQ3_HAD`/`HQ2_HAD`
@@ -70,7 +74,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 3302 lines, fnv1a64=0xb38d625bb4d2b6f6
+`c/linfer_host_shim.c`, 3303 lines, fnv1a64=0x3e755cdde285b6c5
 `c/linfer_backend.h`, 149 lines, fnv1a64=0x29eb174e7e2fc9fe
 `c/linfer_backend_cpu.h`, 28 lines, fnv1a64=0xabdc863058bf8cf9
 `c/linfer_backend_cdsp.h`, 30 lines, fnv1a64=0xf96c68f0c1e0ac3f
@@ -348,12 +352,13 @@ before any launch. Lean decides which drafts are accepted. See
 
 ## Optional resident Vulkan session
 
-`vulkan/resident.comp`, 233 lines, fnv1a64=0xc91547fc739ed1ae
-`vulkan/resident.h`, 587 lines, fnv1a64=0xc0bfdc1b129f04b7
-`vulkan/pager.h`, 141 lines, fnv1a64=0xd77b5df15663c81d
+`vulkan/resident.comp`, 309 lines, fnv1a64=0x4cdaf1084577c2c0
+`vulkan/resident.h`, 689 lines, fnv1a64=0x162a109b3fb65cf4
+`vulkan/pager.h`, 152 lines, fnv1a64=0xe945275f0f065395
 `vulkan/guard.h`, 80 lines, fnv1a64=0xc212826ae0db5db0
-`vulkan/embed.py`, 51 lines, fnv1a64=0x1e86af73d22a4fe7
-`tests/vulkan_resident.c`, 276 lines, fnv1a64=0x5421eefa1e7f7cdc
+`vulkan/embed.py`, 55 lines, fnv1a64=0xf058e200bfa809fe
+`tests/vulkan_resident.c`, 321 lines, fnv1a64=0xdb2b8159b35b0109
+`tests/vulkan_head.c`, 82 lines, fnv1a64=0x390b13ef344e9423
 
 Excluded unless `LINFER_ENABLE_VULKAN` is defined, and idle unless
 `LINFER_RESIDENT=vulkan`. Trust the shaders, the GLSL compiler, the driver, the direct

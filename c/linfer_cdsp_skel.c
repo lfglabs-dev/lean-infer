@@ -46,6 +46,21 @@ extern uint64_t qurt_sysclock_get_hw_ticks(void) __attribute__((weak));
 extern void *memcpy(void *dst, const void *src, size_t n) __attribute__((weak));
 extern float sqrtf(float x) __attribute__((weak));
 
+/* Reversed Hexagon v79 QuRT HMX compute_resource manager weak imports
+   (reversed from libggml-htp-v79.so & /vendor/dsp/cdsp/fastrpc_shell_unsigned_3). */
+extern int compute_resource_attr_init(void *attr) __attribute__((weak));
+extern int compute_resource_attr_init_v2(void *attr, unsigned int ver, unsigned int sz) __attribute__((weak));
+extern int compute_resource_attr_set_serialize(void *attr, int en) __attribute__((weak));
+extern int compute_resource_attr_set_cache_mode(void *attr, int mode) __attribute__((weak));
+extern int compute_resource_attr_set_vtcm_param_v2(void *attr, unsigned int sz,
+                                                   unsigned int min_sz, unsigned int page_sz) __attribute__((weak));
+extern int compute_resource_attr_set_hmx_param(void *attr, int en) __attribute__((weak));
+extern unsigned int compute_resource_acquire(void *attr, unsigned int timeout_us) __attribute__((weak));
+extern int compute_resource_attr_get_vtcm_ptr_v2(void *attr, void **vtcm_out, unsigned int *sz_out) __attribute__((weak));
+extern int compute_resource_release(unsigned int ctx) __attribute__((weak));
+extern int compute_resource_hmx_lock(unsigned int ctx) __attribute__((weak));
+extern int compute_resource_hmx_unlock(unsigned int ctx) __attribute__((weak));
+
 extern int32_t linfer_cdsp_moe_pingpong(void *vtcm, void *bank, void *norm_w, void *router_w);
 extern int32_t linfer_cdsp_deltanet_chunk(void *vtcm, void *w, void *parents);
 extern int32_t linfer_cdsp_qsa_block4_flash(void *vtcm, void *kv, void *cs, void *ab, void *mask);
@@ -140,6 +155,125 @@ static void cdsp_vote_burst(void) {
     if (sysmon_set_ddr_perf_mode) sysmon_set_ddr_perf_mode(req, 1);
     (void)HAP_power_set(&g_pwr_ctx, req);
     byte_zero(req, sizeof req); req[0] = 2u; req[0x08] = 1u; (void)HAP_power_set(&g_pwr_ctx, req);
+    /* [reversed] HAP_power_set request 0x0E (HAP_power_set_HMX) from libggml-htp-v79.so @ 0x4a4c */
+    if (compute_resource_hmx_lock && compute_resource_hmx_unlock) {
+        byte_zero(req, sizeof req);
+        req[0] = 0x0Eu; req[0x08] = 1u; req[0x09] = 1u; req[0x0A] = 1u; req[0x0E] = 2u;
+        (void)HAP_power_set(&g_pwr_ctx, req);
+    }
+}
+
+#ifdef __HEXAGON_ARCH__
+/*
+ * [reversed] Hexagon v79 FP16 HMX 32x32x(32*k_tiles) crouton multiply-accumulate.
+ * Reversed from libggml-htp-v79.so core_dot_chunk_fp16 @ 0x76a00:
+ *   0x9203c3fe : hmx.bias.ld(r3)         — 256B-aligned VTCM scale/bias (32x u32 0x00003c00 + 32x u32 0)
+ *   0xa6e0c013 : hmx.acc.clr.f16         — clear 32x32 FP16 accumulator
+ *   0x920e49e2 : hmx.act.ld.f16(r14, r9) — stream k_tiles (1..32) 2048B activation croutons, r9=(k_tiles<<11)-1
+ *   0x920de9ef : hmx.wgt.mac.f16(r13,r9) — stream k_tiles (1..32) 2048B weight croutons & MAC
+ *   0xa6ece804 : hmx.out.st.f16(r12, r8) — drain 2048B (32x32 FP16) output crouton to VTCM r12 (r8=0)
+ * Caller MUST hold compute_resource_hmx_lock(ctx) == 0.
+ */
+static __attribute__((noinline)) void hmx_v79_fp16_crouton_reversed(
+    const void *vtcm_scale256, const void *vtcm_act, const void *vtcm_wgt,
+    void *vtcm_out, uint32_t k_tiles) {
+    if (!k_tiles || k_tiles > 32u) return;
+    register uintptr_t r_cfg __asm__("r3")  = (uintptr_t)vtcm_scale256;
+    register uintptr_t r_act __asm__("r14") = (uintptr_t)vtcm_act;
+    register uintptr_t r_wgt __asm__("r13") = (uintptr_t)vtcm_wgt;
+    register uint32_t  r_len __asm__("r9")  = (k_tiles << 11) - 1u;
+    register uintptr_t r_out __asm__("r12") = (uintptr_t)vtcm_out;
+    register uint32_t  r_mod __asm__("r8")  = 0u;
+    __asm__ volatile(
+        ".word 0x9203c3fe\n\t"
+        ".word 0xa6e0c013\n\t"
+        ".word 0x920e49e2\n\t"
+        ".word 0x920de9ef\n\t"
+        ".word 0xa6ece804\n\t"
+        "syncht\n\t"
+        :
+        : "r"(r_cfg), "r"(r_act), "r"(r_wgt), "r"(r_len), "r"(r_out), "r"(r_mod)
+        : "memory"
+    );
+}
+#endif
+
+static int hmx_v79_probe_and_bench(uint32_t iters, uint32_t *out, size_t out_words) {
+    if (out_words < 12u) return -5;
+    for (size_t i = 0; i < 12u; i++) out[i] = 0u;
+    out[0] = 0x484D5837u; /* "HMX7" */
+    cdsp_vote_burst();
+    if (!compute_resource_acquire || !compute_resource_release ||
+        !compute_resource_attr_set_vtcm_param_v2 || !compute_resource_attr_set_hmx_param ||
+        !compute_resource_attr_get_vtcm_ptr_v2 ||
+        !compute_resource_hmx_lock || !compute_resource_hmx_unlock ||
+        (!compute_resource_attr_init_v2 && !compute_resource_attr_init)) {
+        out[1] = 0u;
+        return 0;
+    }
+    uint8_t attr[0x100] __attribute__((aligned(8)));
+    byte_zero(attr, sizeof attr);
+    int irc = compute_resource_attr_init_v2 ? compute_resource_attr_init_v2(attr, 0xA0u, 0x300u)
+                                            : compute_resource_attr_init(attr);
+    int src = compute_resource_attr_set_serialize ? compute_resource_attr_set_serialize(attr, 0) : 0;
+    /* cache_mode MUST remain 0: fastrpc_shell_unsigned_3 @ 0x8e178 skips binding
+       g_active_hmx_ctx_id (0x14e2c0) when attr[0x16] (cache_mode) != 0. */
+    const unsigned int req_vtcm = 256u << 10; /* 256 KiB VTCM slice */
+    int vrc = compute_resource_attr_set_vtcm_param_v2(attr, req_vtcm, req_vtcm, req_vtcm);
+    int hrc = compute_resource_attr_set_hmx_param(attr, 1);
+    if (irc != 0 || src != 0 || vrc != 0 || hrc != 0) {
+        out[1] = 1u;
+        out[2] = (uint32_t)(irc ? irc : src ? src : vrc ? vrc : hrc);
+        return -12;
+    }
+    unsigned int ctx = compute_resource_acquire(attr, 1000000u);
+    if (!ctx) { out[1] = 1u; out[2] = 0xDEAD0001u; return -12; }
+    void *vtcm = NULL;
+    unsigned int vtcm_sz = 0u;
+    int grc = compute_resource_attr_get_vtcm_ptr_v2(attr, &vtcm, &vtcm_sz);
+    if (grc != 0 || !vtcm || vtcm_sz < (160u << 10)) {
+        (void)compute_resource_release(ctx);
+        out[1] = 2u; out[2] = (uint32_t)grc; return -12;
+    }
+    int lrc = compute_resource_hmx_lock(ctx);
+    if (lrc != 0) {
+        (void)compute_resource_release(ctx);
+        out[1] = 3u; out[2] = (uint32_t)lrc; return -12;
+    }
+    uintptr_t base = ((uintptr_t)vtcm + 2047u) & ~(uintptr_t)2047u;
+    uint32_t *scale256 = (uint32_t *)base;
+    uint16_t *act = (uint16_t *)(base + 0x1000u);   /* 32 * 2048B = 64 KiB */
+    uint16_t *wgt = (uint16_t *)(base + 0x11000u);  /* 32 * 2048B = 64 KiB */
+    uint16_t *dst = (uint16_t *)(base + 0x21000u);  /* 2048B = 32x32 FP16 */
+    for (uint32_t i = 0; i < 32u; i++) { scale256[i] = 0x00003C00u; scale256[32u + i] = 0u; }
+    for (uint32_t i = 0; i < 32u * 1024u; i++) { act[i] = 0x3800u; wgt[i] = 0x3800u; } /* 0.5 * 0.5 * 1024 = 256.0 (0x5C00) */
+    for (uint32_t i = 0; i < 1024u; i++) dst[i] = 0u;
+    if (!iters) iters = 1024u;
+    if (iters > 65536u) iters = 65536u;
+    uint64_t t0 = qurt_sysclock_get_hw_ticks ? qurt_sysclock_get_hw_ticks() : 0u;
+#ifdef __HEXAGON_ARCH__
+    for (uint32_t it = 0; it < iters; it++)
+        hmx_v79_fp16_crouton_reversed(scale256, act, wgt, dst, 32u);
+#endif
+    uint64_t t1 = qurt_sysclock_get_hw_ticks ? qurt_sysclock_get_hw_ticks() : 0u;
+    int urc = compute_resource_hmx_unlock(ctx);
+    uint32_t exact_5c00 = 0u;
+    for (uint32_t i = 0; i < 1024u; i++) if (dst[i] == 0x5C00u) exact_5c00++;
+    uint32_t s0 = ((uint32_t)dst[0] << 16) | dst[1];
+    uint32_t s1 = ((uint32_t)dst[512] << 16) | dst[1023];
+    int rrc = compute_resource_release(ctx);
+    out[2] = exact_5c00; /* expected 1024 of 1024 elements == 256.0 (0x5C00) */
+    out[3] = iters;
+    out[4] = (uint32_t)((t1 - t0) & 0xFFFFFFFFu);
+    out[5] = (uint32_t)((t1 - t0) >> 32);
+    out[6] = s0;
+    out[7] = s1;
+    out[8] = vtcm_sz;
+    __atomic_add_fetch(&g_hmx_calls, iters, __ATOMIC_RELAXED);
+    if (urc != 0) { out[1] = 5u; out[9] = (uint32_t)urc; return -12; }
+    if (rrc != 0) { out[1] = 6u; out[9] = (uint32_t)rrc; return -13; }
+    out[1] = 4u; /* HMX acquired, locked, executed, unlocked, and released cleanly */
+    return 0;
 }
 
 static inline float fp16_fast(uint16_t h) {
@@ -1150,6 +1284,14 @@ int linfer_cdsp_skel_handle_invoke(uint64_t _h, uint32_t sc, remote_arg *pra) {
                                       (uint8_t *)pra[4].buf.pv, pra[4].buf.nLen);
         if (pra[3].buf.pv != pra[0].buf.pv) byte_copy(pra[3].buf.pv, db, sizeof(DoorbellState));
         return rc;
+    }
+    if (method == 5u) {
+        if (n_in != 1u || n_out != 1u || !pra || !pra[0].buf.pv || pra[0].buf.nLen < 4u ||
+            !pra[1].buf.pv || pra[1].buf.nLen < 12u * sizeof(uint32_t) ||
+            ((uintptr_t)pra[0].buf.pv & 3u) || ((uintptr_t)pra[1].buf.pv & 3u)) return -5;
+        uint32_t iters = ((const uint32_t *)pra[0].buf.pv)[0];
+        return hmx_v79_probe_and_bench(iters, (uint32_t *)pra[1].buf.pv,
+                                       pra[1].buf.nLen / sizeof(uint32_t));
     }
     return 0;
 }
