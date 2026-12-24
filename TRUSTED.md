@@ -28,7 +28,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Hexagon v79 CDSP FastRPC Skeleton & Closed 8-Leaf Micro-Kernels
 
-`c/linfer_cdsp_skel.c`, 1159 lines, fnv1a64=0x07ff1406499edcff
+`c/linfer_cdsp_skel.c`, 1292 lines, fnv1a64=0xcf5c45c38a5ac117
 `c/hexagon_skel.lds`, 25 lines, fnv1a64=0x91fb632686a07ea4
 
 - **Does:** Freestanding Hexagon v79 (`hexagon-unknown-none-elf`, `-mcpu=hexagonv79 -mhvx -mhvx-length=128b`)
@@ -37,8 +37,12 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   `linfer_hvx_swiglu_fwht`, `linfer_hvx_hc_weighted_accum`, `linfer_hmx_deltanet_chunk`,
   `linfer_hvx_qsa_block4_flash`), linked directly with the Lean-emitted `moe.o`, `deltanet.o`, and
   `qsa.o` object files using `c/hexagon_skel.lds` (classic 3-PHDR `PT_LOAD`/`PT_DYNAMIC` QuRT ELF
-  layout, zero Qualcomm Hexagon SDK headers or libraries, zero `GLOBAL UND` dynamic symbols). It issues no HMX
-  instructions: clang 18 and 21 offer no HMX option, so the `linfer_hmx_*` entry points run HVX or scalar code. Exposes
+  layout, zero Qualcomm Hexagon SDK headers or libraries, zero `GLOBAL UND` dynamic symbols). Because upstream
+  LLVM 18–23 omits `-mhmx`, the default `linfer_hmx_*` entry points run HVX/scalar code, while Method 5
+  (`hmx_v79_fp16_crouton_reversed` / `hmx_v79_probe_and_bench`) issues **reversed** Hexagon v79 FP16 HMX
+  32×32 crouton `.word` opcodes (`0x9203c3fe`, `0xa6e0c013`, `0x920e49e2`, `0x920de9ef`, `0xa6ece804`)
+  strictly gated behind QuRT `compute_resource_acquire` (`hmx=1`) and `compute_resource_hmx_lock` (see
+  `SPEC_CARDS/WAVE3_CDSP_SKEL.md`). Exposes
   `linfer_cdsp_skel_handle_invoke` with Method 0 (DCVS_v3 BURST vote + persistent 5+1=6-HVX-thread
   pool startup + 8 MB VTCM probe + HVX unit count + dry-run link probe of the Lean-emitted
   MoE/DeltaNet/QSA graphs), Method 1 (bounds-checked 6-HVX-thread `HQ8`/`HQ4`/`HQ3_HAD`/`HQ2_HAD`
@@ -349,7 +353,7 @@ before any launch. Lean decides which drafts are accepted. See
 ## Optional resident Vulkan session
 
 `vulkan/resident.comp`, 305 lines, fnv1a64=0x006d4ccbd19c14ae
-`vulkan/resident.h`, 673 lines, fnv1a64=0x25b2687a0257453c
+`vulkan/resident.h`, 682 lines, fnv1a64=0xa7755a9b4d89e850
 `vulkan/pager.h`, 103 lines, fnv1a64=0x22368527882d6536
 `vulkan/guard.h`, 80 lines, fnv1a64=0xc212826ae0db5db0
 `vulkan/embed.py`, 55 lines, fnv1a64=0x685ad3505e8b37c1

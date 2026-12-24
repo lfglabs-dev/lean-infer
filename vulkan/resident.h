@@ -54,7 +54,7 @@ typedef struct LinferVulkan {
     int ahead, held; VkEvent go[VLAYERS]; // queue-ahead (opt-in): layer l + 1 is submitted early and waits for go[l]; held: such layers may be waiting
     int guess, want[2 * VSTEP * VTK], nwant, iwant; // prefetch (opt-in): read experts that the next two layers probably need; the wanted ones, most urgent first
     VkCommandBuffer cb; VkDeviceSize indirect; int curw; const VLayer *curl; VProg prog[VPROGS], tmp; int nprog; long dispatches, submits;
-    VTensor *t; int nt, mfd, efd, next_tensor, load_failed; VBuf W[VPIECES], S, Hb, E[VBANKS]; uint64_t wused[VPIECES]; float *hf; uint32_t *hi; uint8_t *pages; uint64_t emb; int emb_had;
+    VTensor *t; int nt, mfd, efd, next_tensor, next_split, load_failed; VBuf W[VPIECES], S, Hb, E[VBANKS]; uint64_t wused[VPIECES]; float *hf; uint32_t *hi; uint8_t *pages; uint64_t emb; int emb_had;
     VPager io; uint64_t mult[3], vs[16], vo[16], erow[VCHUNK][16];
     VLayer l[VLAYERS + 1]; VHyper fin, mix; VMat head, pk, pv, fce, fch; uint32_t pnk, pnq, pnc, pcw, nemb, nhid;
     uint32_t hy, nr, dn, up, inj, bufA, bufZ, b32a, b32b, br, att, exg, exo, shg, shu, sho, shw, lg, gv, kp, vp, qnm, knm, plecv, mhy, emb1, embp, qn4, qs, qpl, qr, qe, qsh, qo, qh, hnrm, hbest, hwin, hthr, hlist, hargs; struct { uint32_t nr, qn, dn, qs, up, qp; } g[2]; // floats in S; g: router path of a guess
@@ -324,27 +324,36 @@ static inline uint8_t *v_slot(const LinferVulkan *r, int s, uint32_t *sel) { // 
 }
 // Split tile of an 8-bit matrix: high nibbles (2048 bytes), scales (128), per row the norm of the dropped nibbles in units of 60/255,
 // rounded up in integers (64), low nibbles (2048). A scan reads the first half only; the nibbles are in the order of a 4-bit tile.
-static inline void v_split(const uint8_t *o, uint8_t *d) { // o: from v_unplane
-    memset(d, 0, VST); memcpy(d + 2048, o + 4096, 128);
+static inline void v_split(const uint8_t *o, uint8_t *out) { // o: from v_unplane; stage in cached stack RAM before WC copy
+    uint8_t d[VST]; memset(d, 0, VST); memcpy(d + 2048, o + 4096, 128);
     for (int r = 0; r < 64; ++r) { int e = 0; for (int p = 0; p < 64; ++p) { const int v = o[r * 64 + p], i = 32 * (p >> 5) + 8 * (p & 3) + (p >> 2 & 7), s = 4 * (i & 1), y = 2 * (v & 15) - 15; d[r * 32 + i / 2] |= (uint8_t)((v >> 4) << s); d[2240 + r * 32 + i / 2] |= (uint8_t)((v & 15) << s); e += y * y; }
-        int u = 0; while (u * u * 14400 < e * 65025) ++u; d[2176 + r] = (uint8_t)u; } // (60u / 255)^2 >= e / 4; e <= 64 * 225 needs exactly 255
+        int lo = 0, hi = 255; while (lo < hi) { int m = (lo + hi) >> 1; if (m * m * 14400 < e * 65025) lo = m + 1; else hi = m; } d[2176 + r] = (uint8_t)lo; } // (60u / 255)^2 >= e / 4; e <= 64 * 225 needs exactly 255
+    memcpy(out, d, VST);
 }
 static inline uint8_t *v_tile(const LinferVulkan *r, const VTensor *t, uint64_t i) { // address of split tile i; pieces hold whole tile rows
     const uint64_t G = (uint64_t)t->cols / 64, tr = G * VST, at = (uint64_t)t->w * 16; uint64_t row = i / G, c = at / VPIECE, o = at % VPIECE; const uint64_t per = (VPIECE - o) / tr;
     if (row >= per) { row -= per; o = 0; c += 1 + row / (VPIECE / tr); row %= VPIECE / tr; } return r->W[c].p + o + row * tr + i % G * VST;
 }
-static inline void *v_loader(void *p) { // several threads share next_tensor
-    enum { CAP = 4224 * 1984 }; LinferVulkan *r = p; uint8_t *b, o[4224]; int bad = posix_memalign((void **)&b, 4096, CAP + 8192); if (bad) b = NULL;
+static inline void *v_loader(void *p) { // several threads share next_tensor and split-tile slices (next_split)
+    enum { CAP = 4224 * 1984, SCAP = 4224 * 512 }; LinferVulkan *r = p; uint8_t *b, o[4224]; int bad = posix_memalign((void **)&b, 4096, CAP + 8192); if (bad) b = NULL;
     while (!bad && !__atomic_load_n(&r->load_failed, __ATOMIC_RELAXED) && !__atomic_load_n(&r->stop, __ATOMIC_ACQUIRE)) {
-        int i = __atomic_fetch_add(&r->next_tensor, 1, __ATOMIC_RELAXED); if (i >= r->nt) break; const VTensor *t = r->t + i; if (t->w == VNONE) continue;
+        int i = __atomic_fetch_add(&r->next_tensor, 1, __ATOMIC_RELAXED); if (i >= r->nt) break; const VTensor *t = r->t + i; if (t->w == VNONE || t->split) continue;
         for (uint64_t x = 0, n; x < t->bytes && !bad; x += n) {
-            uint64_t at = (uint64_t)t->w * 16 + x, left = VPIECE - at % VPIECE, a = (t->off + x) & ~4095ull, skip = t->off + x - a, g = 0; n = t->bytes - x; if (n > CAP) n = CAP; if (n > left && !t->split) n = left;
+            uint64_t at = (uint64_t)t->w * 16 + x, left = VPIECE - at % VPIECE, a = (t->off + x) & ~4095ull, skip = t->off + x - a, g = 0; n = t->bytes - x; if (n > CAP) n = CAP; if (n > left) n = left;
             const uint64_t len = (skip + n + 4095) & ~4095ull; while (g < len && !bad) { ssize_t k = pread(r->mfd, b + g, len - g, (off_t)(a + g)); if (k <= 0) bad = 1; else g += (uint64_t)k; }
             if (bad) break;
-            if (t->split) { for (uint64_t y = 0; y < n; y += 4224) { v_unplane(b + skip + y, o); v_split(o, v_tile(r, t, (x + y) / 4224)); } continue; }
             uint8_t *d = r->W[at / VPIECE].p + at % VPIECE;
             if (t->fmt != 3) memcpy(d, b + skip, n); else for (uint64_t y = 0; y < n; y += 4224) { v_unplane(b + skip + y, o); memcpy(d + y, o, 4224); }
         }
+    }
+    while (!bad && !__atomic_load_n(&r->load_failed, __ATOMIC_RELAXED) && !__atomic_load_n(&r->stop, __ATOMIC_ACQUIRE)) {
+        int s = __atomic_fetch_add(&r->next_split, 1, __ATOMIC_RELAXED), rem = s, i = 0;
+        for (; i < r->nt; ++i) if (r->t[i].w != VNONE && r->t[i].split) { int ns = (int)((r->t[i].bytes + SCAP - 1) / SCAP); if (rem < ns) break; rem -= ns; }
+        if (i >= r->nt) break;
+        const VTensor *t = r->t + i; uint64_t x = (uint64_t)rem * SCAP, n = t->bytes - x; if (n > SCAP) n = SCAP;
+        uint64_t a = (t->off + x) & ~4095ull, skip = t->off + x - a, len = (skip + n + 4095) & ~4095ull, g = 0;
+        while (g < len && !bad) { ssize_t k = pread(r->mfd, b + g, len - g, (off_t)(a + g)); if (k <= 0) bad = 1; else g += (uint64_t)k; }
+        if (!bad) for (uint64_t y = 0; y < n; y += 4224) { v_unplane(b + skip + y, o); v_split(o, v_tile(r, t, (x + y) / 4224)); }
     }
     if (bad) __atomic_store_n(&r->load_failed, 1, __ATOMIC_RELAXED);
     free(b); return NULL;
@@ -656,7 +665,7 @@ static inline int linfer_vulkan_open(LinferVulkan **out, const char *model, cons
     int slots, extra; v_slots(r, cache_mib, &slots, &extra); if (!r->err[0] && v_pager_open(&r->io, (VLAYERS + 1) * VNE, slots, VLAYERS * VNE, extra)) v_io(r);
     if (!r->err[0] && posix_memalign((void **)&r->pages, 4096, (size_t)VCHUNK * (VEBUF + 16 * 4096))) { r->pages = NULL; v_fail(r, "out of memory"); }
     if (!r->err[0] && !v_buffers(r)) {
-        pthread_t th[4]; int n = 0; while (n < 4 && !pthread_create(&th[n], NULL, v_loader, r)) ++n;
+        pthread_t th[8]; int n = 0; while (n < 8 && !pthread_create(&th[n], NULL, v_loader, r)) ++n;
         if (!n) v_loader(r);
         while (n) pthread_join(th[--n], NULL);
         if (r->load_failed) v_fail(r, "model: cannot read the dense weights");
