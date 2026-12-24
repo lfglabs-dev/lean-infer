@@ -28,7 +28,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Hexagon v79 CDSP FastRPC Skeleton & Closed 8-Leaf Micro-Kernels
 
-`c/linfer_cdsp_skel.c`, 1292 lines, fnv1a64=0xcf5c45c38a5ac117
+`c/linfer_cdsp_skel.c`, 1299 lines, fnv1a64=0xb6a2323bcb91adda
 `c/hexagon_skel.lds`, 25 lines, fnv1a64=0x91fb632686a07ea4
 
 - **Does:** Freestanding Hexagon v79 (`hexagon-unknown-none-elf`, `-mcpu=hexagonv79 -mhvx -mhvx-length=128b`)
@@ -352,13 +352,13 @@ before any launch. Lean decides which drafts are accepted. See
 
 ## Optional resident Vulkan session
 
-`vulkan/resident.comp`, 305 lines, fnv1a64=0x006d4ccbd19c14ae
-`vulkan/resident.h`, 682 lines, fnv1a64=0xa7755a9b4d89e850
-`vulkan/pager.h`, 103 lines, fnv1a64=0x22368527882d6536
+`vulkan/resident.comp`, 309 lines, fnv1a64=0x4cdaf1084577c2c0
+`vulkan/resident.h`, 689 lines, fnv1a64=0x162a109b3fb65cf4
+`vulkan/pager.h`, 136 lines, fnv1a64=0x8fd323c388e40d80
 `vulkan/guard.h`, 80 lines, fnv1a64=0xc212826ae0db5db0
-`vulkan/embed.py`, 55 lines, fnv1a64=0x685ad3505e8b37c1
-`tests/vulkan_resident.c`, 308 lines, fnv1a64=0x00fe695ab0187d3d
-`tests/vulkan_head.c`, 71 lines, fnv1a64=0xbfdc0eac3f2a4ced
+`vulkan/embed.py`, 55 lines, fnv1a64=0xf058e200bfa809fe
+`tests/vulkan_resident.c`, 321 lines, fnv1a64=0xdb2b8159b35b0109
+`tests/vulkan_head.c`, 82 lines, fnv1a64=0x390b13ef344e9423
 
 Excluded unless `LINFER_ENABLE_VULKAN` is defined, and idle unless
 `LINFER_RESIDENT=vulkan`. Trust the shaders, the GLSL compiler, the driver, the direct

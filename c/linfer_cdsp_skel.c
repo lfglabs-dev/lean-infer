@@ -213,27 +213,32 @@ static int hmx_v79_probe_and_bench(uint32_t iters, uint32_t *out, size_t out_wor
     }
     uint8_t attr[0x100] __attribute__((aligned(8)));
     byte_zero(attr, sizeof attr);
-    if (compute_resource_attr_init_v2) (void)compute_resource_attr_init_v2(attr, 0xA0u, 0x300u);
-    else (void)compute_resource_attr_init(attr);
-    if (compute_resource_attr_set_serialize) (void)compute_resource_attr_set_serialize(attr, 0);
+    int irc = compute_resource_attr_init_v2 ? compute_resource_attr_init_v2(attr, 0xA0u, 0x300u)
+                                            : compute_resource_attr_init(attr);
+    int src = compute_resource_attr_set_serialize ? compute_resource_attr_set_serialize(attr, 0) : 0;
     /* cache_mode MUST remain 0: fastrpc_shell_unsigned_3 @ 0x8e178 skips binding
        g_active_hmx_ctx_id (0x14e2c0) when attr[0x16] (cache_mode) != 0. */
     const unsigned int req_vtcm = 256u << 10; /* 256 KiB VTCM slice */
-    (void)compute_resource_attr_set_vtcm_param_v2(attr, req_vtcm, req_vtcm, req_vtcm);
-    (void)compute_resource_attr_set_hmx_param(attr, 1);
+    int vrc = compute_resource_attr_set_vtcm_param_v2(attr, req_vtcm, req_vtcm, req_vtcm);
+    int hrc = compute_resource_attr_set_hmx_param(attr, 1);
+    if (irc != 0 || src != 0 || vrc != 0 || hrc != 0) {
+        out[1] = 1u;
+        out[2] = (uint32_t)(irc ? irc : src ? src : vrc ? vrc : hrc);
+        return -12;
+    }
     unsigned int ctx = compute_resource_acquire(attr, 1000000u);
-    if (!ctx) { out[1] = 1u; out[2] = 0xDEAD0001u; return 0; }
+    if (!ctx) { out[1] = 1u; out[2] = 0xDEAD0001u; return -12; }
     void *vtcm = NULL;
     unsigned int vtcm_sz = 0u;
     int grc = compute_resource_attr_get_vtcm_ptr_v2(attr, &vtcm, &vtcm_sz);
     if (grc != 0 || !vtcm || vtcm_sz < (160u << 10)) {
-        compute_resource_release(ctx);
-        out[1] = 2u; out[2] = (uint32_t)grc; return 0;
+        (void)compute_resource_release(ctx);
+        out[1] = 2u; out[2] = (uint32_t)grc; return -12;
     }
     int lrc = compute_resource_hmx_lock(ctx);
     if (lrc != 0) {
-        compute_resource_release(ctx);
-        out[1] = 3u; out[2] = (uint32_t)lrc; return 0;
+        (void)compute_resource_release(ctx);
+        out[1] = 3u; out[2] = (uint32_t)lrc; return -12;
     }
     uintptr_t base = ((uintptr_t)vtcm + 2047u) & ~(uintptr_t)2047u;
     uint32_t *scale256 = (uint32_t *)base;
@@ -251,10 +256,10 @@ static int hmx_v79_probe_and_bench(uint32_t iters, uint32_t *out, size_t out_wor
         hmx_v79_fp16_crouton_reversed(scale256, act, wgt, dst, 32u);
 #endif
     uint64_t t1 = qurt_sysclock_get_hw_ticks ? qurt_sysclock_get_hw_ticks() : 0u;
-    (void)compute_resource_hmx_unlock(ctx);
+    int urc = compute_resource_hmx_unlock(ctx);
     uint32_t exact_5c00 = 0u;
     for (uint32_t i = 0; i < 1024u; i++) if (dst[i] == 0x5C00u) exact_5c00++;
-    out[1] = 4u; /* HMX acquired, locked, executed, unlocked */
+    int rrc = compute_resource_release(ctx);
     out[2] = exact_5c00; /* expected 1024 of 1024 elements == 256.0 (0x5C00) */
     out[3] = iters;
     out[4] = (uint32_t)((t1 - t0) & 0xFFFFFFFFu);
@@ -262,8 +267,10 @@ static int hmx_v79_probe_and_bench(uint32_t iters, uint32_t *out, size_t out_wor
     out[6] = ((uint32_t)dst[0] << 16) | dst[1];
     out[7] = ((uint32_t)dst[512] << 16) | dst[1023];
     out[8] = vtcm_sz;
-    compute_resource_release(ctx);
     __atomic_add_fetch(&g_hmx_calls, iters, __ATOMIC_RELAXED);
+    if (urc != 0) { out[1] = 5u; out[9] = (uint32_t)urc; return -12; }
+    if (rrc != 0) { out[1] = 6u; out[9] = (uint32_t)rrc; return -13; }
+    out[1] = 4u; /* HMX acquired, locked, executed, unlocked, and released cleanly */
     return 0;
 }
 

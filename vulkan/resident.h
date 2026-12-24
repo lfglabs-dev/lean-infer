@@ -75,8 +75,10 @@ static inline void v_check_stop(LinferVulkan *r) { const char *s = __atomic_load
 // Give everything back. Reads into GPU memory finish first. A GPU that does not answer, or a read that never finishes, keeps the memory until the process ends.
 static inline void v_release(LinferVulkan *r) {
     v_drain(&r->io); if (r->io.inflight > 0) r->lost = 1;
-    if (r->dv && r->held) for (int l = 0; l < VLAYERS; ++l) r->vkSetEvent(r->dv, r->go[l]); // a waiting layer must run out, or the queue never empties
-    r->held = 0;
+    if (r->dv && r->held && !r->lost) {
+        for (int l = 0; l < VLAYERS; ++l) if (r->vkSetEvent(r->dv, r->go[l])) r->lost = 1; // a waiting layer must run out, or the queue never empties
+        if (!r->lost) r->held = 0;
+    }
     if (r->dv && !r->lost && r->vkDeviceWaitIdle(r->dv)) r->lost = 1;
     if (r->dv && !r->lost) {
         while (r->nown) { uint64_t h = r->own[--r->nown].h;
@@ -248,13 +250,18 @@ static inline VHyper v_hyper(LinferVulkan *r, const char *p, const char *s, int 
     return h;
 }
 // Assign places: vectors in piece 0, then matrices, each inside one piece, then the output matrix, which starts a piece and is cut between tile rows.
-static inline int v_halves(const LinferVulkan *r, const char *n) { // 8-bit matrices kept as split tiles: the output matrix and, for guesses, one step of the router path
-    const size_t k = strlen(n); return !strcmp(n, "lm_head") || (r->guess && !strncmp(n, "b.", 2) && strncmp(n, "b.0.", 4) && k > 9 && !strcmp(n + k - 9, ".mhc.down"));
+static inline int v_halves(const LinferVulkan *r, const VTensor *t) { // 8-bit matrices kept as split tiles: the output matrix and, for guesses, one step of the router path
+    if (t->fmt != 3 || t->had || (t->rows & 63) || t->cols < 64 || (t->cols & 63)) return 0;
+    if (!strcmp(t->name, "lm_head")) return t->rows == VVOCAB && t->cols == VH;
+    if (!r->guess || strncmp(t->name, "b.", 2) || t->rows != 256 || t->cols != VHW) return 0;
+    const char *p = t->name + 2; int l = 0; if (*p < '1' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9' && l < VLAYERS) l = 10 * l + (*p++ - '0');
+    return l >= 1 && l < VLAYERS && !strcmp(p, ".mhc.down");
 }
 static inline int v_place(LinferVulkan *r) {
     for (int pass = 0; pass < 3 && !r->err[0]; ++pass) for (int i = 0; i < r->nt && !r->err[0]; ++i) {
         VTensor *t = r->t + i; if (t->fmt < 2 || !strcmp(t->name, "tok_embd") || pass != (t->fmt == 6 ? 0 : t->bytes > VPIECE ? 2 : 1)) continue;
-        t->split = t->fmt == 3 && v_halves(r, t->name); uint64_t n = ((t->split ? v_tiles(t) * VST : t->bytes) + 255) & ~255ull; int c = 0;
+        t->split = v_halves(r, t); uint64_t n = ((t->split ? v_tiles(t) * VST : t->bytes) + 255) & ~255ull; int c = 0;
         if (pass == 2) { if (t->fmt != 3 || t->cols != VH) return v_fail(r, "tensor %s: too large", t->name); while (c < VPIECES && r->wused[c]) ++c;
             if (t->split) { // whole tile rows in each piece
                 const uint32_t tr = VH / 64 * VST, per = VPIECE / tr; t->w = (uint32_t)((uint64_t)c * VPIECE / 16);
@@ -662,7 +669,7 @@ static inline int linfer_vulkan_open(LinferVulkan **out, const char *model, cons
     PFN_vkGetInstanceProcAddr gi; *(void **)&gi = dlsym(r->lib, "vkGetInstanceProcAddr"); if (!gi) *(void **)&gi = dlsym(r->lib, "vk_icdGetInstanceProcAddr");
     if (!gi) v_fail(r, "not a Vulkan library"); else v_device(r, gi);
     if (!r->err[0] && r->guarded && (why = v_make_room(&r->guard, (long)(need >> 20) + 100))) v_fail(r, "%s", why);
-    int slots, extra; v_slots(r, cache_mib, &slots, &extra); if (!r->err[0] && v_pager_open(&r->io, (VLAYERS + 1) * VNE, slots, VLAYERS * VNE, extra)) v_io(r);
+    int slots, extra; v_slots(r, cache_mib, &slots, &extra); if (!r->err[0]) { if (v_pager_open(&r->io, (VLAYERS + 1) * VNE, slots, VLAYERS * VNE, extra)) v_io(r); else r->io.stop = &r->stop; }
     if (!r->err[0] && posix_memalign((void **)&r->pages, 4096, (size_t)VCHUNK * (VEBUF + 16 * 4096))) { r->pages = NULL; v_fail(r, "out of memory"); }
     if (!r->err[0] && !v_buffers(r)) {
         pthread_t th[8]; int n = 0; while (n < 8 && !pthread_create(&th[n], NULL, v_loader, r)) ++n;

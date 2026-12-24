@@ -61,11 +61,22 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 10; ++i) { random_case(1); const int M = 1 + i % 8; xs[i % M][i] = i & 1 ? NAN : INFINITY; write_all(); bad += compare("NaN or infinite activation", M); } /* one token of several */
     for (int i = 0; i < 10; ++i) { random_case(1); for (int m = 0; m < 3; ++m) { align(4, 40 - m, m, 1, i & 1); for (int g = 0; g < G; ++g) for (int k = 0; k < ROWS; k += 1 + i % 3) { memcpy(tile[k][g][50 + m], tile[4][g][40 - m], 64); scale[k][g][50 + m] = scale[4][g][40 - m]; } } write_all(); bad += compare("ties", 3); }
     for (int i = 0; i < 2; ++i) { random_case(1); for (int m = 0; m < 2; ++m) memset(code[m], 0, sizeof code[m]); write_all(); bad += compare("all scores zero", 2); }
+    for (int i = 0; i < 10; ++i) { /* every score finite and below -1e30 (e.g. ~ -1e34), unique maximum in a non-zero row */
+        random_case(1); const int M = 1 + i % 8;
+        for (int m = 0; m < M; ++m) for (int g = 0; g < G; ++g) { xs[m][g] = 1e31f; for (int c = 0; c < 64; ++c) code[m][g][c] = 100; }
+        for (int k = 0; k < ROWS; ++k) for (int g = 0; g < G; ++g) for (int j = 0; j < 64; ++j) { scale[k][g][j] = 0x3c00; memset(tile[k][g][j], 10, 64); }
+        for (int m = 0; m < M; ++m) for (int g = 0; g < G; ++g) memset(tile[3 + m % 3][g][19 + m], 60, 64); /* still negative (-68 vs -118), so score ~ -1.4e36 > -2.4e36 */
+        write_all(); bad += compare("all scores below -1e30", M); }
+    for (int i = 0; i < 4; ++i) { /* all -infinity, or all NaN except one row <= -1e30 */
+        random_case(1); for (int m = 0; m < 3; ++m) for (int g = 0; g < G; ++g) { xs[m][g] = i < 2 ? INFINITY : 1e31f; for (int c = 0; c < 64; ++c) code[m][g][c] = 64; }
+        for (int k = 0; k < ROWS; ++k) for (int g = 0; g < G; ++g) for (int j = 0; j < 64; ++j) { scale[k][g][j] = i < 2 ? 0xbc00 : nan; memset(tile[k][g][j], 200, 64); }
+        if (i == 3) for (int g = 0; g < G; ++g) { scale[4][g][23] = 0xbc00; memset(tile[4][g][23], 200, 64); }
+        write_all(); bad += compare("all -inf or NaN", 3); }
     for (int i = 0; i < 60; ++i) { /* large terms that cancel: half of the groups against the token, tight low nibbles, near copies of the winner */
         random_case(powf(10, (float)(i % 10))); const int M = width[i % 5]; for (int m = 0; m < M; ++m) for (int k = 0; k < ROWS; ++k) { align(k, 8 + m, m, 1, i & 1);
             for (int g = 0; g < G; g += 2) { scale[k][g + 1][8 + m] = scale[k][g][8 + m] = 0x3000; memcpy(code[m][g + 1], code[m][g], 64); xs[m][g + 1] = xs[m][g]; for (int c = 0; c < 64; ++c) tile[k][g + 1][8 + m][c] = (uint8_t)(255 - tile[k][g][8 + m][c]); tile[k][g][8 + m][rnd() % 64] ^= (uint8_t)(1 + rnd() % 3); } }
         for (int k = 0; k < ROWS; ++k) for (int g = 0; g < G; ++g) for (int j = 0; j < 64; ++j) if (j < 8 || j >= 8 + M) scale[k][g][j] = 0;
         write_all(); bad += compare("cancelling terms", M); }
-    CHECK(!linfer_vulkan_close(r)); r = NULL; free(tile); free(scale); if (bad) { printf("vulkan output head: %d of 182 cases differ\n", bad); return 1; }
-    printf("vulkan output head: ok, 182 cases, %ld rows scored exactly\n", rows_scored); return 0;
+    CHECK(!linfer_vulkan_close(r)); r = NULL; free(tile); free(scale); if (bad) { printf("vulkan output head: %d of 196 cases differ\n", bad); return 1; }
+    printf("vulkan output head: ok, 196 cases, %ld rows scored exactly\n", rows_scored); return 0;
 }

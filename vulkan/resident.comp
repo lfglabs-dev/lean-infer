@@ -251,7 +251,7 @@ void main(){ uint id=gl_GlobalInvocationID.x,m=id/H,i=id%H; if(m<p[2]) for(uint 
 const uint HT=268u;
 const float SLACK=1e-5;
 bool usable(float x){return (floatBitsToUint(x)&0x7fffffffu)<=0x7149f2cau;} // |x| <= 1e30; on the bits, since a compiler may assume that no float is NaN
-float score(float x){return (floatBitsToUint(x)&0x7fffffffu)>0x7f800000u?-1e30:max(x,-1e30);} // NaN and -infinity rank last
+bool is_nan(float x){return (floatBitsToUint(x)&0x7fffffffu)>0x7f800000u;}
 int hi4(uint t,uint r,uint q){uvec4 a=w[t+2u*r],b=w[t+2u*r+1u]; return d4(a&M4,rv[q+4u])+d4((a>>4)&M4,rv[q+5u])+d4(b&M4,rv[q+6u])+d4((b>>4)&M4,rv[q+7u]);}
 float exact(uint lr,uint m,out float mag){ uint t=p[0]+(lr>>6)*32u*HT,r=lr&63u,q=p[3]+m*288u; float acc=0.; mag=0.; // mag: sum of the absolute terms; the arithmetic of the HQ8 product
   for(uint g=0u;g<32u;g++,t+=HT,q+=9u){int d=16*hi4(t,r,q)+hi4(t+140u,r,q); uvec4 z=rv[q+8u]; float k=half_at(w[t+128u+(r>>3)],r&7u)*uintBitsToFloat(z.x),i=fma(-128.,float(int(z.y)),float(d)); acc=fma(k,i,acc); mag+=abs(k*i);} return acc; }
@@ -259,23 +259,24 @@ float exact(uint lr,uint m,out float mag){ uint t=p[0]+(lr>>6)*32u*HT,r=lr&63u,q
 #ifdef K_HPREP  // norms of the activation groups, empty lists
 layout(local_size_x=32) in;
 void main(){ uint g=gl_LocalInvocationID.x,m=gl_WorkGroupID.x,q=p[3]+(m*32u+g)*9u; int n=0; [[unroll]] for(uint i=4u;i<8u;i++){ivec4 a=ivec4(rv[q+i]); [[unroll]] for(uint j=0u;j<4u;j++) n+=dotPacked4x8EXT(a[j],a[j]);}
-  s[p[6]+m*32u+g]=uintBitsToFloat(rv[q+8u].x)*sqrt(float(n))*1.0001; if(m==0u&&g<p[14]){uint a=p[11]+4u*g; su[a]=0u; su[a+1u]=1u; su[a+2u]=1u; su[a+3u]=0u;} }
+  s[p[6]+m*32u+g]=uintBitsToFloat(rv[q+8u].x)*sqrt(float(n))*1.0001; if(g==0u) s[p[9]+m]=uintBitsToFloat(0xff800000u); if(m==0u&&g<p[14]){uint a=p[11]+4u*g; su[a]=0u; su[a+1u]=1u; su[a+2u]=1u; su[a+3u]=0u;} }
 #endif
 #ifdef K_HSCAN
 layout(local_size_x=64) in; shared float b_[64][NT]; shared uint i_[64][NT];
 void main(){ uint r=gl_LocalInvocationID.x,rt=gl_WorkGroupID.x,m0=gl_WorkGroupID.y*NT,M=p[4],t=p[0]+rt*32u*HT; float a[NT],e[NT],c[NT]; uint mi[NT]; [[unroll]] for(uint m=0u;m<NT;m++){a[m]=e[m]=c[m]=0.; mi[m]=min(m0+m,M-1u);}
+  const float ninf=uintBitsToFloat(0xff800000u),pinf=uintBitsToFloat(0x7f800000u);
   for(uint g=0u;g<32u;g++,t+=HT){ float k=half_at(w[t+128u+(r>>3)],r&7u), rn=abs(k)*float((w[t+136u+(r>>4)][(r>>2)&3u]>>(8u*(r&3u)))&255u)*(60./255.);
     uvec4 x=w[t+2u*r],y=w[t+2u*r+1u],x1=(x>>4)&M4,y1=(y>>4)&M4; x&=M4; y&=M4;
     [[unroll]] for(uint m=0u;m<NT;m++){uint q=p[3]+(mi[m]*32u+g)*9u; int d=d4(x,rv[q+4u])+d4(x1,rv[q+5u])+d4(y,rv[q+6u])+d4(y1,rv[q+7u]); uvec4 z=rv[q+8u]; float v=k*uintBitsToFloat(z.x)*(float(16*d)-120.5*float(int(z.y))); a[m]+=v; c[m]+=abs(v); e[m]+=rn*s[p[6]+mi[m]*32u+g];} }
-  [[unroll]] for(uint m=0u;m<NT;m++){ float ub=a[m]+(e[m]*1.0001+c[m]*SLACK); if(m0+m<M) s[p[5]+(m0+m)*p[12]+p[2]+rt*64u+r]=usable(a[m])&&usable(ub)?ub:1e38; b_[r][m]=usable(a[m])?a[m]:-1e30; i_[r][m]=p[2]+rt*64u+r; }
+  [[unroll]] for(uint m=0u;m<NT;m++){ float ub=a[m]+(e[m]*1.0001+c[m]*SLACK); if(m0+m<M) s[p[5]+(m0+m)*p[12]+p[2]+rt*64u+r]=usable(a[m])&&usable(ub)?ub:pinf; b_[r][m]=usable(a[m])?a[m]:ninf; i_[r][m]=p[2]+rt*64u+r; }
   for(uint l=32u;l>0u;l>>=1){ barrier(); if(r<l) [[unroll]] for(uint m=0u;m<NT;m++) if(b_[r+l][m]>b_[r][m]){b_[r][m]=b_[r+l][m]; i_[r][m]=i_[r+l][m];} }
-  barrier(); if(r==0u) [[unroll]] for(uint m=0u;m<NT;m++) if(m0+m<M){uint o=(m0+m)*NB+(p[2]>>6)+rt; s[p[7]+o]=b_[0][m]; su[p[7]+8u*NB+o]=i_[0][m]; s[p[8]+o]=-1e30;} }
+  barrier(); if(r==0u) [[unroll]] for(uint m=0u;m<NT;m++) if(m0+m<M){uint o=(m0+m)*NB+(p[2]>>6)+rt; s[p[7]+o]=b_[0][m]; su[p[7]+8u*NB+o]=i_[0][m]; s[p[8]+o]=ninf; su[p[8]+8u*NB+o]=~0u;} }
 #endif
 #ifdef K_HTHR   // once per piece: the piece that holds a token's best coarse row scores it
 layout(local_size_x=256) in; shared float v[256]; shared uint ix[256];
-void main(){ uint m=gl_WorkGroupID.x,t=gl_LocalInvocationID.x; float b=-1e30; uint k=0u; for(uint i=t;i<NB;i+=256u){float x=s[p[7]+m*NB+i]; if(x>b){b=x;k=su[p[7]+(8u+m)*NB+i];}} v[t]=b; ix[t]=k; barrier();
+void main(){ const float ninf=uintBitsToFloat(0xff800000u); uint m=gl_WorkGroupID.x,t=gl_LocalInvocationID.x; float b=ninf; uint k=0u; for(uint i=t;i<NB;i+=256u){float x=s[p[7]+m*NB+i]; if(x>b){b=x;k=su[p[7]+(8u+m)*NB+i];}} v[t]=b; ix[t]=k; barrier();
   for(uint l=128u;l>0u;l>>=1){if(t<l&&v[t+l]>v[t]){v[t]=v[t+l];ix[t]=ix[t+l];} barrier();}
-  if(t==0u&&ix[0]>=p[2]&&ix[0]<p[2]+p[1]) { float g,x=exact(ix[0]-p[2],m,g),y=x-g*SLACK; s[p[9]+m]=usable(x)&&usable(y)?y:-1e30; } } // any row's score is a valid threshold; without a finite one no row is excluded
+  if(t==0u&&ix[0]>=p[2]&&ix[0]<p[2]+p[1]) { float g,x=exact(ix[0]-p[2],m,g),y=x-g*SLACK; s[p[9]+m]=usable(x)&&usable(y)?y:ninf; } } // any row's score is a valid threshold; without a finite one no row is excluded
 #endif
 #ifdef K_HLIST  // rows that some token cannot exclude; the group count of the exact pass grows with every 64th
 layout(local_size_x=256) in;
@@ -284,19 +285,22 @@ void main(){ uint r=gl_GlobalInvocationID.x; if(r>=p[1]) return; bool on=false; 
 #endif
 #ifdef K_HEXACT
 layout(local_size_x=64) in; shared float b_[64]; shared uint i_[64];
-void main(){ uint r=gl_LocalInvocationID.x,wg=gl_WorkGroupID.x,i=wg*64u+r,n=su[p[11]+3u],lr=i<n?su[p[10]+p[2]+i]:0u;
-  for(uint m=0u;m<p[4];m++){ float g; b_[r]=i<n?score(exact(lr,m,g)):-1e30; i_[r]=p[2]+lr; for(uint l=32u;l>0u;l>>=1){barrier(); if(r<l&&(b_[r+l]>b_[r]||(b_[r+l]==b_[r]&&i_[r+l]<i_[r]))){b_[r]=b_[r+l]; i_[r]=i_[r+l];}}
+void main(){ const float ninf=uintBitsToFloat(0xff800000u); uint r=gl_LocalInvocationID.x,wg=gl_WorkGroupID.x,i=wg*64u+r,n=su[p[11]+3u],lr=i<n?su[p[10]+p[2]+i]:0u;
+  for(uint m=0u;m<p[4];m++){ float g,x=i<n?exact(lr,m,g):0.; uint id=i<n&&!is_nan(x)?p[2]+lr:~0u; b_[r]=id!=~0u?x:ninf; i_[r]=id;
+    for(uint l=32u;l>0u;l>>=1){barrier(); if(r<l&&i_[r+l]!=~0u&&(i_[r]==~0u||b_[r+l]>b_[r]||(b_[r+l]==b_[r]&&i_[r+l]<i_[r]))){b_[r]=b_[r+l]; i_[r]=i_[r+l];}}
     barrier(); if(r==0u){uint o=m*NB+(p[2]>>6)+wg; s[p[8]+o]=b_[0]; su[p[8]+8u*NB+o]=i_[0];} barrier(); } }
 #endif
 #ifdef K_HPICK  // ties go to the lowest row, as in argmax
 layout(local_size_x=256) in; shared float v[256]; shared uint ix[256];
-void main(){ uint m=gl_WorkGroupID.x,t=gl_LocalInvocationID.x; float b=-1e30; uint k=~0u; for(uint i=t;i<NB;i+=256u){float x=s[p[8]+m*NB+i]; if(x>-1e30){uint y=su[p[8]+(8u+m)*NB+i]; if(x>b||(x==b&&y<k)){b=x;k=y;}}} v[t]=b; ix[t]=k; barrier();
-  for(uint l=128u;l>0u;l>>=1){if(t<l&&(v[t+l]>v[t]||(v[t+l]==v[t]&&ix[t+l]<ix[t]))){v[t]=v[t+l];ix[t]=ix[t+l];} barrier();} if(t==0u) hu[p[13]+2u*m]=ix[0]==~0u?0u:ix[0]; } // row 0 if every logit is NaN
+void main(){ const float ninf=uintBitsToFloat(0xff800000u); uint m=gl_WorkGroupID.x,t=gl_LocalInvocationID.x; float b=ninf; uint k=~0u;
+  for(uint i=t;i<NB;i+=256u){uint y=su[p[8]+(8u+m)*NB+i]; if(y!=~0u){float x=s[p[8]+m*NB+i]; if(k==~0u||x>b||(x==b&&y<k)){b=x;k=y;}}} v[t]=b; ix[t]=k; barrier();
+  for(uint l=128u;l>0u;l>>=1){if(t<l&&ix[t+l]!=~0u&&(ix[t]==~0u||v[t+l]>v[t]||(v[t+l]==v[t]&&ix[t+l]<ix[t]))){v[t]=v[t+l];ix[t]=ix[t+l];} barrier();} if(t==0u) hu[p[13]+2u*m]=ix[0]==~0u?0u:ix[0]; } // row 0 if every logit is NaN
 #endif
 #ifdef K_ARGMAX // p: lg, V, out(host: id, prob or nll per row), mode(1 prob, 2 nll), targets(host)
 layout(local_size_x=512) in; shared float v[512]; shared uint ix[512];
-void main(){ uint m=gl_WorkGroupID.x,t=gl_LocalInvocationID.x,V=p[1]; float b=-1e30; uint bi=0u; for(uint i=t;i<V;i+=512u){float x=s[p[0]+m*V+i]; if(x>b){b=x;bi=i;}} v[t]=b; ix[t]=bi; barrier();
-  for(uint l=256u;l>0u;l>>=1){if(t<l&&(v[t+l]>v[t]||(v[t+l]==v[t]&&ix[t+l]<ix[t]))){v[t]=v[t+l];ix[t]=ix[t+l];} barrier();} if(t==0u) hu[p[2]+2u*m]=ix[0]; if(p[3]==0u) return;
+void main(){ const float ninf=uintBitsToFloat(0xff800000u); uint m=gl_WorkGroupID.x,t=gl_LocalInvocationID.x,V=p[1]; float b=ninf; uint bi=~0u;
+  for(uint i=t;i<V;i+=512u){float x=s[p[0]+m*V+i]; if((floatBitsToUint(x)&0x7fffffffu)<=0x7f800000u&&(bi==~0u||x>b||(x==b&&i<bi))){b=x;bi=i;}} v[t]=b; ix[t]=bi; barrier();
+  for(uint l=256u;l>0u;l>>=1){if(t<l&&ix[t+l]!=~0u&&(ix[t]==~0u||v[t+l]>v[t]||(v[t+l]==v[t]&&ix[t+l]<ix[t]))){v[t]=v[t+l];ix[t]=ix[t+l];} barrier();} if(t==0u) hu[p[2]+2u*m]=ix[0]==~0u?0u:ix[0]; if(p[3]==0u) return;
   float top=v[0],a=0.; barrier(); for(uint i=t;i<V;i+=512u) a+=exp(s[p[0]+m*V+i]-top); v[t]=a; barrier(); for(uint l=256u;l>0u;l>>=1){if(t<l) v[t]+=v[t+l]; barrier();} if(t==0u) h[p[2]+2u*m+1u]=p[3]==1u?1./v[0]:top-s[p[0]+m*V+hu[p[4]+m]]+log(v[0]); }
 #endif
 #ifdef K_COPY   // p: src, dst, n (state to state)
