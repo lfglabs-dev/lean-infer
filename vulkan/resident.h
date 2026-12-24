@@ -73,8 +73,10 @@ static inline void v_check_stop(LinferVulkan *r) { const char *s = __atomic_load
 // Give everything back. Reads into GPU memory finish first. A GPU that does not answer, or a read that never finishes, keeps the memory until the process ends.
 static inline void v_release(LinferVulkan *r) {
     v_drain(&r->io); if (r->io.inflight > 0) r->lost = 1;
-    if (r->dv && r->held) for (int l = 0; l < VLAYERS; ++l) r->vkSetEvent(r->dv, r->go[l]); // a waiting layer must run out, or the queue never empties
-    r->held = 0;
+    if (r->dv && r->held && !r->lost) {
+        for (int l = 0; l < VLAYERS; ++l) if (r->vkSetEvent(r->dv, r->go[l])) r->lost = 1; // a waiting layer must run out, or the queue never empties
+        if (!r->lost) r->held = 0;
+    }
     if (r->dv && !r->lost && r->vkDeviceWaitIdle(r->dv)) r->lost = 1;
     if (r->dv && !r->lost) {
         while (r->nown) { uint64_t h = r->own[--r->nown].h;
@@ -565,7 +567,7 @@ static inline int linfer_vulkan_open(LinferVulkan **out, const char *model, cons
     PFN_vkGetInstanceProcAddr gi; *(void **)&gi = dlsym(r->lib, "vkGetInstanceProcAddr"); if (!gi) *(void **)&gi = dlsym(r->lib, "vk_icdGetInstanceProcAddr");
     if (!gi) v_fail(r, "not a Vulkan library"); else v_device(r, gi);
     if (!r->err[0] && r->guarded && (why = v_make_room(&r->guard, (long)(need >> 20) + 100))) v_fail(r, "%s", why);
-    if (!r->err[0] && v_pager_open(&r->io, (VLAYERS + 1) * VNE, (int)(((uint64_t)cache_mib << 20) / VEX))) v_io(r);
+    if (!r->err[0]) { if (v_pager_open(&r->io, (VLAYERS + 1) * VNE, (int)(((uint64_t)cache_mib << 20) / VEX))) v_io(r); else r->io.stop = &r->stop; }
     if (!r->err[0] && posix_memalign((void **)&r->pages, 4096, (size_t)VCHUNK * (VEBUF + 16 * 4096))) { r->pages = NULL; v_fail(r, "out of memory"); }
     if (!r->err[0] && !v_buffers(r)) {
         pthread_t th[4]; int n = 0; while (n < 4 && !pthread_create(&th[n], NULL, v_loader, r)) ++n;

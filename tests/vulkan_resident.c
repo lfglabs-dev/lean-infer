@@ -75,7 +75,8 @@ F(void, vkCmdDispatch, VkCommandBuffer c, uint32_t x, uint32_t y, uint32_t z) { 
     CHECK((push[3] + (uint64_t)M * push[4] * 9) * 4 <= r->sused); if (push[11] == V_TO_LAYER) CHECK(layers_bound && push[7]); else CHECK((uint64_t)push[5] + (M - 1) * push[6] + rows <= (push[11] ? r->hused : r->sused));
 }
 F(void, vkCmdWaitEvents, VkCommandBuffer c, uint32_t n, const VkEvent *e, VkPipelineStageFlags a, VkPipelineStageFlags b, uint32_t k, const VkMemoryBarrier *m, uint32_t x, const VkBufferMemoryBarrier *y, uint32_t z, const VkImageMemoryBarrier *w) { U a; U b; U m; U x; U y; U z; U w; CHECK(ahead && n == 1 && k == 1 && go_index(*e) < VLAYERS); waits_for[(uintptr_t)c / 64 & 65535] = 1ull << go_index(*e); }
-F(VkResult, vkSetEvent, VkDevice d, VkEvent e) { U d; CHECK(ahead && !r->io.inflight && go_index(e) < VLAYERS); is_set |= 1ull << go_index(e); return 0; }
+static int fail_set_event;
+F(VkResult, vkSetEvent, VkDevice d, VkEvent e) { U d; if (fail_set_event) return VK_ERROR_DEVICE_LOST; CHECK(ahead && !r->io.inflight && go_index(e) < VLAYERS); is_set |= 1ull << go_index(e); return 0; }
 F(void, vkCmdPipelineBarrier, VkCommandBuffer c, VkPipelineStageFlags a, VkPipelineStageFlags b, VkDependencyFlags f, uint32_t n, const VkMemoryBarrier *m, uint32_t x, const VkBufferMemoryBarrier *y, uint32_t z, const VkImageMemoryBarrier *w) { U c; U a; U b; U f; U m; U x; U y; U z; U w; CHECK(n == 1); }
 F(void, vkCmdSetEvent, VkCommandBuffer c, VkEvent e, VkPipelineStageFlags s) { U c; U s; CHECK(e == r->ev); }
 F(VkResult, vkResetFences, VkDevice d, uint32_t n, const VkFence *f) { U d; U n; U f; return 0; }
@@ -146,7 +147,7 @@ static int table(int edit) { /* one bank, one 64x64 4-bit tensor (2176 bytes) at
 static void fresh(int with_sparse, int mib) { /* a session without its dense weights */
     if (r) CHECK(!linfer_vulkan_close(r) && !live);
     commands = nseen = submits = fail_submit = lost_event = nan_routes = 0; sparse = with_sparse; is_set = waiting = 0; r = v_new(); CHECK(r); r->ahead = ahead; CHECK(!v_open_files(r, "model", "engram", 0)); pthread_mutex_lock(&r->mu); CHECK(!v_device(r, entry) && r->sparse == with_sparse);
-    CHECK(!v_pager_open(&r->io, (VLAYERS + 1) * VNE, (int)(((uint64_t)mib << 20) / VEX)) && !posix_memalign((void **)&r->pages, 4096, (size_t)VCHUNK * (VEBUF + 16 * 4096))); CHECK(!v_buffers(r) && !v_pipelines(r)); r->loading = 0; CHECK(!v_leave(r));
+    CHECK(!v_pager_open(&r->io, (VLAYERS + 1) * VNE, (int)(((uint64_t)mib << 20) / VEX)) && !posix_memalign((void **)&r->pages, 4096, (size_t)VCHUNK * (VEBUF + 16 * 4096))); r->io.stop = &r->stop; CHECK(!v_buffers(r) && !v_pipelines(r)); r->loading = 0; CHECK(!v_leave(r));
 }
 
 /* --- cases ----------------------------------------------------------------------------------------------------------------- */
@@ -193,7 +194,13 @@ static void stuck_reads(void) { /* a pipe stands for flash that does not answer,
     CHECK(!pthread_create(&t, NULL, finish_read, NULL)); v_drain(&p); CHECK(!pthread_join(t, NULL) && strstr(p.err, "io_uring") && !p.inflight && !p.stuck && !memcmp(b, "abcd", 4)); p.fd = ring; v_pager_close(&p); /* late, but in time */
     r = v_new(); CHECK(!v_pager_open(&r->io, 10, 3) && !posix_memalign((void **)&r->pages, 4096, 4096)); void *pages = r->pages; v_read(&r->io, pipes[0], 0, pages, 4, -1); v_enter(&r->io, 0); ring = r->io.fd; r->io.fd = 1 << 20;
     pthread_mutex_lock(&r->mu); v_fail(r, "stop"); CHECK(v_leave(r) == EIO && r->io.inflight == 1 && r->io.stuck && r->lost && r->io.map && r->pages == pages); /* the kernel may still write: everything stays */
-    double t0 = v_ms(); CHECK(linfer_vulkan_accept(r, 1) == EIO && v_ms() - t0 < 1000); r->io.fd = ring; finish_read(NULL); usleep(100000); CHECK(!memcmp(pages, "abcd", 4) && linfer_vulkan_close(r) == EIO); r = NULL; close(pipes[0]); close(pipes[1]); /* later calls do not wait again */
+    double t0 = v_ms(); CHECK(linfer_vulkan_accept(r, 1) == EIO && v_ms() - t0 < 1000); r->io.fd = ring; finish_read(NULL); usleep(100000); CHECK(!memcmp(pages, "abcd", 4) && linfer_vulkan_close(r) == EIO); r = NULL; /* later calls do not wait again */
+    /* Live ring stalled read + ahead=1: v_drain times out without dead fd, and v_release never signals go while reads stay in flight. */
+    r = v_new(); CHECK(!v_pager_open(&r->io, 10, 3) && !posix_memalign((void **)&r->pages, 4096, 4096)); r->io.stop = &r->stop; pages = r->pages;
+    r->dv = (VkDevice)64; r->ahead = r->held = 1; is_set = 0; v_read(&r->io, pipes[0], 0, pages, 4, 0);
+    pthread_mutex_lock(&r->mu); v_fail(r, "stop"); t0 = v_ms();
+    CHECK(v_leave(r) == EIO && v_ms() - t0 < VDRAIN_MS + 1500 && r->io.inflight == 1 && !r->io.dead && r->io.stuck && r->lost && !is_set);
+    finish_read(NULL); usleep(100000); r->dv = NULL; CHECK(!memcmp(pages, "abcd", 4) && linfer_vulkan_close(r) == EIO); r = NULL; close(pipes[0]); close(pipes[1]);
 }
 static char said[176]; static int answered;
 static void *ask(void *p) { linfer_vulkan_why(p, said, sizeof said); __atomic_store_n(&answered, 1, __ATOMIC_RELEASE); return NULL; }
@@ -243,6 +250,7 @@ static void sessions(void) {
     int gone = 0; for (int i = 0; i < 50 && !gone; ++i) { usleep(100000); pthread_mutex_lock(&r->mu); gone = !r->dv; pthread_mutex_unlock(&r->mu); } CHECK(gone && !live && strstr(r->err, "1850")); /* no further call is needed */
     ahead = 1; fresh(1, 700); CHECK(!linfer_vulkan_prefill(r, p, 40, 1, next)); before = submits; for (int i = 0; i < 3; ++i) CHECK(!linfer_vulkan_verify(r, &t, 1, next, NULL) && !linfer_vulkan_accept(r, 1) && !r->held && !is_set); CHECK(submits == before + 3 * 41); /* queue-ahead: every waiting layer is released */
     for (int at = 1; at <= 41; at += 8) { fail_submit = at; CHECK(linfer_vulkan_verify(r, &t, 1, next, NULL) == EIO && strstr(r->err, "-2") && !live && !waiting); fresh(1, 700); CHECK(!linfer_vulkan_prefill(r, p, 3, 0, next)); } /* also when a step breaks off */
+    { int n = live; fail_submit = 5; fail_set_event = 1; CHECK(linfer_vulkan_verify(r, &t, 1, next, NULL) == EIO && r->lost && live == n); fail_set_event = 0; r->lost = 0; v_release(r); CHECK(!live && !waiting); CHECK(!linfer_vulkan_close(r)); r = NULL; } /* failed vkSetEvent skips WaitIdle and keeps memory */
     ahead = 0;
     fresh(0, VMIN_MIB); CHECK(!linfer_vulkan_prefill(r, p, 3, 0, next)); int n = live; lost_event = 1; CHECK(linfer_vulkan_verify(r, &t, 1, next, NULL) == EIO && strstr(r->err, "60 s") && r->lost && live == n); /* a lost device keeps its memory: the GPU may still use it */
     r->lost = 0; v_release(r); CHECK(!live); CHECK(!linfer_vulkan_close(r)); r = NULL;
