@@ -350,7 +350,7 @@ before any launch. Lean decides which drafts are accepted. See
 
 `vulkan/resident.comp`, 233 lines, fnv1a64=0xc91547fc739ed1ae
 `vulkan/resident.h`, 587 lines, fnv1a64=0xc0bfdc1b129f04b7
-`vulkan/pager.h`, 125 lines, fnv1a64=0x5407c0638a9e26f4
+`vulkan/pager.h`, 141 lines, fnv1a64=0xd77b5df15663c81d
 `vulkan/guard.h`, 80 lines, fnv1a64=0xc212826ae0db5db0
 `vulkan/embed.py`, 51 lines, fnv1a64=0x1e86af73d22a4fe7
 `tests/vulkan_resident.c`, 276 lines, fnv1a64=0x5421eefa1e7f7cdc

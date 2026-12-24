@@ -62,14 +62,30 @@ static inline int v_stopped(VPager *p, double end) {
     if (v_pms() >= end) { if (!p->err[0]) snprintf(p->err, sizeof p->err, "io_uring: read timed out"); return 1; }
     return 0;
 }
+static inline void v_unqueue(VPager *p, int may_run) { // drop queued SQEs; if the ring is live (`may_run`), keep inflight > 0 so buffers stay
+    const uint32_t t = *p->sq_tail;
+    for (int k = 0; k < p->queued; ++k) {
+        const struct io_uring_sqe *e = &p->sqe[(t - (uint32_t)p->queued + (uint32_t)k) & *p->sq_mask];
+        const int slot = (int)(e->user_data >> 32) - 1;
+        if (slot >= 0) --p->busy[slot];
+    }
+    if (may_run) p->stuck = 1; else p->inflight -= p->queued;
+    p->queued = 0; p->dead = 1;
+}
 static inline void v_enter(VPager *p, int wait) { // start the queued reads; `wait`: up to 10 ms for one to finish
-    while (p->queued && !p->dead) {
-        int n = (int)syscall(__NR_io_uring_enter, p->fd, p->queued, 0, 0, NULL, 0);
-        if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) {
-            if (!p->err[0]) snprintf(p->err, sizeof p->err, "io_uring: %s", strerror(errno));
-            p->inflight -= p->queued; p->queued = 0; p->dead = 1; break;
+    if (p->queued && !p->dead) {
+        const double end = v_pms() + VDRAIN_MS;
+        while (p->queued && !p->dead) {
+            int n = (int)syscall(__NR_io_uring_enter, p->fd, p->queued, 0, 0, NULL, 0);
+            if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) {
+                if (!p->err[0]) snprintf(p->err, sizeof p->err, "io_uring: %s", strerror(errno));
+                v_unqueue(p, 0); break;
+            }
+            if (n > 0) { p->queued -= n; continue; }
+            v_reap(p);
+            if (v_stopped(p, end)) { v_unqueue(p, 1); break; }
+            if (n < 0 && errno != EINTR) usleep(1000);
         }
-        if (n >= 0) p->queued -= n;
     }
     v_reap(p);
     if (wait && p->inflight > 0 && !p->dead) {
