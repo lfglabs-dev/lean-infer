@@ -64,7 +64,7 @@ def usage : String :=
   "[--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]\n" ++
   "--page-expert-banks requires --preload-limit-mib N (recommended >= 2048 MiB on Razr so bank 0 + bank 1 lm_head [1935 MiB] stay resident).\n" ++
   "When --cdsp is active without --preload-limit-mib or --paged-moe, defaults to 2048 MiB.\n" ++
-  "--parallel N (1 to 64) decodes up to N completions together; needs LINFER_CUDA_RESIDENT=1 and about 200 MB of GPU memory each.\n" ++
+  "--parallel N (1 to 64) decodes up to N completions together; needs LINFER_RESIDENT=cuda and about 200 MB of GPU memory each.\n" ++
   "Qwen4-35B-A3B requires --engram PATH.hqpage (full 20B shard)."
 
 /-- Open and probe CDSP. If `keepOpen = true`, returns `(some handle, some receipt)` so the runtime
@@ -287,7 +287,7 @@ def main (args : List String) : IO UInt32 := do
 
       if parallel > 1 then
         if !(rt?.any (·.resident)) then
-          IO.eprintln "[linfer-serve] --parallel requires LINFER_CUDA_RESIDENT=1"; return 1
+          IO.eprintln "[linfer-serve] --parallel requires LINFER_RESIDENT=cuda"; return 1
         residentChats parallel.toUInt32
       IO.println s!"[linfer-serve] {host}:{port} model={serveModelId} mtp_width={width} model_ready={rt?.isSome}"
       let bound ← serveBound host port.toUInt16

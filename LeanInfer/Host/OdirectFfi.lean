@@ -113,7 +113,8 @@ opaque causalConv1d (mTokens channels kernel dilation applySilu : UInt32) (histF
 @[extern "linfer_moe_routed"]
 opaque moeRouted (guBankId guInBankOff dnBankId dnInBankOff : UInt64) (fmtTag hadBlock mTokens hiddenDim numExperts topK moeInterm : UInt32) (xF32 routerLogitsF32 shOutF32 shGateF32 : @& ByteArray) (expertCdsp : UInt64 := 0) : IO ByteArray
 
-/-- Load a model and its Engram shard onto the CUDA device (`SPEC_CARDS/CUDA_RESIDENT.md`). One session per process. -/
+/-- Open a model and its Engram shard on the GPU backend that `LINFER_RESIDENT` names (`SPEC_CARDS/CUDA_RESIDENT.md`,
+`SPEC_CARDS/VULKAN_RESIDENT.md`). One session per process. -/
 @[extern "linfer_resident_session_open"]
 opaque residentOpen (modelPath engramPath : @& String) (ropeF32 : @& ByteArray) : IO Unit
 

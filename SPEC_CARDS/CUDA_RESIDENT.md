@@ -6,7 +6,7 @@ exports of the host shim and the resident paths of `generateTokens` and `evalPer
 ## Invocation
 
 Generate the PTX headers and build with `-R -KlinferCuda=1` as in the
-[projection card](CUDA_PROJECTION.md). Then set `LINFER_CUDA_RESIDENT=1` and start
+[projection card](CUDA_PROJECTION.md). Then set `LINFER_RESIDENT=cuda` (or the older `LINFER_CUDA_RESIDENT=1`) and start
 `linfer-serve` with `--model` and `--engram` as usual. Unset or `0` keeps the previous
 engine, any other value is an error. There is no fallback to the CPU: a failed driver
 call ends the session, and every later call reports the first cause. A refused request (too

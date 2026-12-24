@@ -70,7 +70,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 3207 lines, fnv1a64=0x978a92be02aea449
+`c/linfer_host_shim.c`, 3302 lines, fnv1a64=0xb38d625bb4d2b6f6
 `c/linfer_backend.h`, 149 lines, fnv1a64=0x29eb174e7e2fc9fe
 `c/linfer_backend_cpu.h`, 28 lines, fnv1a64=0xabdc863058bf8cf9
 `c/linfer_backend_cdsp.h`, 30 lines, fnv1a64=0xf96c68f0c1e0ac3f
@@ -78,7 +78,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 `c/linfer_backend_amx.h`, 209 lines, fnv1a64=0x1b09d601569856a1
 `c/linfer_backend_ane.h`, 131 lines, fnv1a64=0x01343d2d2095d4b0
 `c/linfer_backend_gpu.h`, 691 lines, fnv1a64=0x732a9545c8daaf36
-`LeanInfer/Host/OdirectFfi.lean`, 173 lines, fnv1a64=0x40b93d4f344c9870
+`LeanInfer/Host/OdirectFfi.lean`, 174 lines, fnv1a64=0xe1d319acc2d07615
 
 - **Does:** Thirty-nine Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
   `linfer_odirect_size`, `linfer_odirect_pread`, `linfer_odirect_pwrite`, `linfer_odirect_close`,
@@ -345,3 +345,18 @@ Excluded unless `LINFER_ENABLE_CUDA` is defined, and idle unless
 address arithmetic. The host checks tensor names, shapes, formats and file spans
 before any launch. Lean decides which drafts are accepted. See
 [the resident engine](SPEC_CARDS/CUDA_RESIDENT.md) for limits and evidence.
+
+## Optional resident Vulkan session
+
+`vulkan/resident.comp`, 233 lines, fnv1a64=0xc91547fc739ed1ae
+`vulkan/resident.h`, 587 lines, fnv1a64=0xc0bfdc1b129f04b7
+`vulkan/pager.h`, 141 lines, fnv1a64=0xd77b5df15663c81d
+`vulkan/guard.h`, 80 lines, fnv1a64=0xc212826ae0db5db0
+`vulkan/embed.py`, 51 lines, fnv1a64=0x1e86af73d22a4fe7
+`tests/vulkan_resident.c`, 276 lines, fnv1a64=0x5421eefa1e7f7cdc
+
+Excluded unless `LINFER_ENABLE_VULKAN` is defined, and idle unless
+`LINFER_RESIDENT=vulkan`. Trust the shaders, the GLSL compiler, the driver, the direct
+reads into mapped GPU memory and the address arithmetic. The host checks tensor names,
+shapes, formats and file spans before it loads the driver. Lean decides which drafts are
+accepted. See [the Vulkan session](SPEC_CARDS/VULKAN_RESIDENT.md) for limits and evidence.

@@ -98,22 +98,20 @@ target linfer_host_shim_o pkg : FilePath := do
     |>.zipWith (fun src _ => src) bAmx)
     |>.zipWith (fun src _ => src) bAne
     |>.zipWith (fun src _ => src) bGpu
-  let flags := #["-O3", "-pthread", "-fPIC", "-Wall", "-Wextra", "-Werror"]
+  let mut src := src
+  let mut flags := #["-O3", "-pthread", "-fPIC", "-Wall", "-Wextra", "-Werror"]
   if (get_config? linferCuda) == some "1" then
-    let driver ← inputTextFile <| pkg.dir / "cuda" / "driver.h"
-    let dispatch ← inputTextFile <| pkg.dir / "cuda" / "dispatch.h"
-    let moe ← inputTextFile <| pkg.dir / "cuda" / "moe.h"
     let gen := pkg.buildDir / "cuda"
-    let resident ← inputTextFile <| pkg.dir / "cuda" / "resident.h"
-    let share ← inputTextFile <| pkg.dir / "cuda" / "share.h"
-    let residentPtx ← inputTextFile <| gen / "linfer_resident_ptx.h"
-    let ptx ← inputTextFile <| gen / "linfer_cuda_ptx.h"
-    let src := ((src.zipWith (fun src _ => src) resident).zipWith (fun src _ => src) share).zipWith (fun src _ => src) residentPtx
-    let deps := ((src.zipWith (fun src _ => src) driver).zipWith (fun src _ => src) dispatch)
-    buildO oFile ((deps.zipWith (fun src _ => src) moe).zipWith (fun src _ => src) ptx) #["-I", leanIncludeDir.toString]
-      (flags ++ #["-DLINFER_ENABLE_CUDA", "-I", gen.toString]) "cc"
-  else
-    buildO oFile src #["-I", leanIncludeDir.toString] flags "cc"
+    for file in #[pkg.dir / "cuda" / "driver.h", pkg.dir / "cuda" / "dispatch.h", pkg.dir / "cuda" / "moe.h", pkg.dir / "cuda" / "resident.h", pkg.dir / "cuda" / "share.h",
+        gen / "linfer_resident_ptx.h", gen / "linfer_cuda_ptx.h"] do
+      src := src.zipWith (fun src _ => src) (← inputTextFile file)
+    flags := flags ++ #["-DLINFER_ENABLE_CUDA", "-I", gen.toString]
+  if (get_config? linferVulkan) == some "1" then
+    let gen := pkg.buildDir / "vulkan"
+    for file in #[pkg.dir / "vulkan" / "guard.h", pkg.dir / "vulkan" / "pager.h", pkg.dir / "vulkan" / "resident.h", gen / "linfer_resident_spv.h"] do
+      src := src.zipWith (fun src _ => src) (← inputTextFile file)
+    flags := flags ++ #["-DLINFER_ENABLE_VULKAN", "-I", gen.toString]
+  buildO oFile src #["-I", leanIncludeDir.toString] flags "cc"
 
 extern_lib liblinfer_host_shim pkg := do
   let o ← linfer_host_shim_o.fetch

@@ -1,0 +1,233 @@
+// Vulkan kernels of the resident Qwen4-35B-A3B engine, one module per -DK_* (vulkan/embed.py). Contract:
+// SPEC_CARDS/VULKAN_RESIDENT.md. Tiles keep the .linfer layout (64 rows, 8*bits bytes per row, then 64 binary16
+// scales); only HQ8 bit planes are repacked to bytes at load. Every offset in p[] is computed by vulkan/resident.h.
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : enable
+#ifndef NT
+#define NT 1
+#endif
+#ifndef SEG
+#define SEG 1
+#endif
+#define H 2048u
+#define HC 4u
+#define HW 8192u
+#define TK 8u
+#define EI 512u
+layout(set=0,binding=0) readonly restrict buffer BW{uvec4 w[];};
+layout(set=0,binding=1) readonly restrict buffer BE{uvec2 e[];} ex[16];
+layout(set=0,binding=2) buffer BS{float s[];};
+layout(set=0,binding=2) buffer BU{uint su[];};
+layout(set=0,binding=2) buffer BV{uvec4 sv[];};
+layout(set=0,binding=3) buffer BH{float h[];};
+layout(set=0,binding=3) buffer BI{uint hu[];};
+layout(set=0,binding=4) readonly buffer BR{uvec4 rv[];};   // read-only view of binding 2
+layout(set=0,binding=0) readonly restrict buffer BG{float wf[];};
+layout(set=1,binding=0) buffer BL{float ls[];};            // what one layer keeps between steps
+layout(set=1,binding=1) readonly buffer BM{vec4 lf[];};    // the same buffer, read only
+layout(push_constant) uniform PC{uint p[20];};
+// host words: step record at 0: pos, np, flush
+#define POS hu[0]
+#define NPEND hu[1]
+#define FLUSH hu[2]
+float sigm(float x){return 1./(1.+exp(-x));}
+int d4(uvec4 a, uvec4 b){return dotPacked4x8EXT(a.x,int(b.x))+dotPacked4x8EXT(a.y,int(b.y))+dotPacked4x8EXT(a.z,int(b.z))+dotPacked4x8EXT(a.w,int(b.w));}
+const uvec4 M4=uvec4(0x0f0f0f0fu);
+float half_at(uvec4 v, uint i){vec2 a=unpackHalf2x16(v[(i>>1)&3u]);return (i&1u)==0u?a.x:a.y;}
+
+#ifdef K_GEMM   // p: w, rows, groups, q, qstride(groups per token), y, ystride, ring(1: y advances by pos&63), M, off(float), qtok0, dst(0 state,1 host,2 layer)
+layout(local_size_x=64,local_size_y=SEG) in;
+#if SEG>1
+shared float sh[SEG][64][NT];
+#endif
+const uint RV=BITS==4?2u:4u, TS=64u*RV+8u;
+void main(){
+  uint r=gl_LocalInvocationID.x, seg=gl_LocalInvocationID.y, rt=gl_WorkGroupID.x, G=p[2], row=rt*64u+r, m0=gl_WorkGroupID.y*NT;
+  float acc[NT]; uint qb[NT]; float off=uintBitsToFloat(p[9]);
+  [[unroll]] for(uint m=0;m<NT;m++){acc[m]=0.; qb[m]=p[3]+(p[10]+min(m0+m,p[8]-1u))*p[4]*9u;}
+  uint t=p[0]+(rt*G+seg)*TS, sw=64u*RV+(r>>3);
+  if(row<p[1]) for(uint g=seg;g<G;g+=SEG,t+=TS*SEG){
+    float k=half_at(w[t+sw],r&7u);
+#if BITS==4
+    uvec4 a=w[t+2u*r], b=w[t+2u*r+1u], a1=(a>>4)&M4, b1=(b>>4)&M4; a&=M4; b&=M4;
+#else
+    uvec4 a=w[t+4u*r], a1=w[t+4u*r+1u], b=w[t+4u*r+2u], b1=w[t+4u*r+3u];
+#endif
+    [[unroll]] for(uint m=0;m<NT;m++){ uint q=qb[m]+g*9u; const uint o=BITS==4?4u:0u;
+      int d=d4(a,rv[q+o])+d4(a1,rv[q+o+1u])+d4(b,rv[q+o+2u])+d4(b1,rv[q+o+3u]);
+      uvec4 z=rv[q+8u]; acc[m]=fma(k*uintBitsToFloat(z.x),fma(off,float(int(z.y)),float(d)),acc[m]); }
+  }
+#if SEG>1
+  [[unroll]] for(uint m=0;m<NT;m++) sh[seg][r][m]=acc[m];
+  barrier(); if(seg!=0u) return;
+  [[unroll]] for(uint m=0;m<NT;m++){float a=0.; for(uint k=0;k<SEG;k++) a+=sh[k][r][m]; acc[m]=a;}
+#endif
+  if(row>=p[1]) return;
+  [[unroll]] for(uint m=0;m<NT;m++) if(m0+m<p[8]){ uint a=p[7]!=0u?((POS+m0+m)&63u):m0+m; a=p[5]+a*p[6]+row; if(p[11]==0u) s[a]=acc[m]; else if(p[11]==1u) h[a]=acc[m]; else ls[a]=acc[m]; }
+}
+#endif
+
+#if defined(K_QUANT)||defined(K_HNORM)||defined(K_SILUQ)||defined(K_HMIX)||defined(K_SWIGLU)
+// groups of 64 values, 8 invocations per group, 8 values each
+#if defined(K_HNORM)||defined(K_HMIX)
+#define NG 32
+#elif defined(K_SILUQ)
+#define NG 4
+#else
+#define NG 8
+#endif
+layout(local_size_x=8,local_size_y=NG) in;
+shared float sf[NG][64]; shared float smx[NG][8]; shared uint sq[NG][16]; shared int ssum[NG][8];
+float v[8];
+void fwht8(){[[unroll]] for(uint l=1u;l<8u;l<<=1)[[unroll]] for(uint i=0u;i<8u;i+=2u*l)[[unroll]] for(uint j=i;j<i+l;j++){float a=v[j],b=v[j+l];v[j]=a+b;v[j+l]=a-b;}}
+void rotate(uint g,uint t){
+  fwht8(); [[unroll]] for(uint i=0u;i<8u;i++) sf[g][8u*t+i]=v[i]; barrier();
+  [[unroll]] for(uint i=0u;i<8u;i++) v[i]=sf[g][8u*i+t]; barrier();
+  fwht8(); [[unroll]] for(uint i=0u;i<8u;i++) sf[g][8u*i+t]=v[i]*.125; barrier();
+  [[unroll]] for(uint i=0u;i<8u;i++) v[i]=sf[g][8u*t+i]; barrier(); }
+void quantize(uint g,uint t,uint o,bool on){ // o: uvec4 index of the group record in the state buffer
+  float mx=0.; [[unroll]] for(uint i=0u;i<8u;i++) mx=max(mx,abs(v[i])); smx[g][t]=mx; barrier();
+  mx=0.; [[unroll]] for(uint i=0u;i<8u;i++) mx=max(mx,smx[g][i]);
+  float xs=mx/127., inv=xs>0.?1./xs:0.; if(xs==0.) xs=1.;
+  uint a=0u,b=0u; int sum=0;
+  [[unroll]] for(uint i=0u;i<8u;i++){float q=clamp(v[i]*inv,-128.,127.); int c=int(q>=0.?q+.5:q-.5); sum+=c; if(i<4u) a|=uint(c&255)<<(8u*i); else b|=uint(c&255)<<(8u*(i-4u));}
+  sq[g][2u*t]=a; sq[g][2u*t+1u]=b; ssum[g][t]=sum; barrier();
+  if(!on) return;
+  // plane order: word k+8h holds x[32h+8b+k]; nibble order: word 8c+4o+(u&3), u=4c.., holds x[8u+2b+o]
+  uint k=t, hb=k>>2, sf_=8u*(k&3u); uvec2 pw;
+  [[unroll]] for(uint hh=0u;hh<2u;hh++){uint z=0u; [[unroll]] for(uint y=0u;y<4u;y++) z|=((sq[g][2u*(4u*hh+y)+hb]>>sf_)&255u)<<(8u*y); pw[hh]=z;}
+  su[4u*o+k]=pw.x; su[4u*o+k+8u]=pw.y;
+  uint c0=sq[g][2u*t], c1=sq[g][2u*t+1u];
+  uint lo=(c0&0xffu)|((c0>>8)&0xff00u)|((c1&0xffu)<<16)|((c1<<8)&0xff000000u), hi=((c0>>8)&0xffu)|((c0>>16)&0xff00u)|((c1<<8)&0xff0000u)|(c1&0xff000000u);
+  uint n=8u*(t>>2)+(t&3u); su[4u*(o+4u)+n]=lo; su[4u*(o+4u)+n+4u]=hi;
+  if(t==0u){int z=0; [[unroll]] for(uint i=0u;i<8u;i++) z+=ssum[g][i]; su[4u*(o+8u)]=floatBitsToUint(xs); su[4u*(o+8u)+1u]=uint(z);} }
+#endif
+
+#ifdef K_QUANT  // p: x, stride, groups, plain, rot, src(0 state,1 host); group (gx, token). plain/rot ~0u: absent
+void main(){ uint t=gl_LocalInvocationID.x, g=gl_LocalInvocationID.y, m=gl_WorkGroupID.y, gg=gl_WorkGroupID.x*8u+g; bool on=gg<p[2];
+  [[unroll]] for(uint i=0u;i<8u;i++){uint a=p[0]+m*p[1]+gg*64u+8u*t+i; v[i]=on?(p[5]==0u?s[a]:h[a]):0.;}
+  if(p[3]!=~0u) quantize(g,t,p[3]+(m*p[2]+gg)*9u,on);
+  barrier();
+  if(p[4]!=~0u){rotate(g,t); quantize(g,t,p[4]+(m*p[2]+gg)*9u,on);} }
+#endif
+#ifdef K_HNORM  // p: a, wnorm(float index in W), wstreams, out(~0 none), q(~0 none), rot, ring; group = stream. out = a*inv*(1+w)
+shared float ss[256];
+void main(){ uint t=gl_LocalInvocationIndex, st=gl_WorkGroupID.x; float z=0.; uint a=p[0]+st*H+8u*t, ww=p[1]+(st%p[2])*H+8u*t;
+  [[unroll]] for(uint i=0u;i<8u;i++){v[i]=s[a+i]; z+=v[i]*v[i];} ss[t]=z; barrier();
+  for(uint l=128u;l>0u;l>>=1){if(t<l) ss[t]+=ss[t+l]; barrier();}
+  float inv=1./sqrt(ss[0]/float(H)+1e-6);
+  uint o=p[3]; if(o!=~0u) o+=(p[6]!=0u?((POS+st/HC)&63u)*HC+st%HC:st)*H+8u*t;
+  [[unroll]] for(uint i=0u;i<8u;i++){v[i]=v[i]*inv*(1.+wf[ww+i]); if(o!=~0u) s[o+i]=v[i];}
+  if(p[4]!=~0u){ if(p[5]!=0u) rotate(gl_LocalInvocationID.y,gl_LocalInvocationID.x); quantize(gl_LocalInvocationID.y,gl_LocalInvocationID.x,p[4]+(st*32u+gl_LocalInvocationID.y)*9u,true);} }
+#endif
+#ifdef K_SILUQ  // p: x(256 per token), q
+void main(){ uint t=gl_LocalInvocationID.x,g=gl_LocalInvocationID.y,m=gl_WorkGroupID.x;
+  [[unroll]] for(uint i=0u;i<8u;i++){float a=s[p[0]+m*256u+g*64u+8u*t+i]*.25; v[i]=a*sigm(a);} quantize(g,t,p[1]+(m*4u+g)*9u,true); }
+#endif
+#ifdef K_HMIX   // p: nr, up, plain(~0), rot(~0)
+void main(){ uint t=gl_LocalInvocationID.x,g=gl_LocalInvocationID.y,m=gl_WorkGroupID.x;
+  [[unroll]] for(uint i=0u;i<8u;i++){float a=0.; [[unroll]] for(uint k=0u;k<HC;k++){uint o=(m*HC+k)*H+g*64u+8u*t+i; a+=sigm(s[p[1]+o])*s[p[0]+o];} v[i]=a*.25;}
+  if(p[2]!=~0u) quantize(g,t,p[2]+(m*32u+g)*9u,true);
+  barrier(); if(p[3]!=~0u){rotate(g,t); quantize(g,t,p[3]+(m*32u+g)*9u,true);} }
+#endif
+#ifdef K_SWIGLU // p: g, u, stride, q; one workgroup per row
+void main(){ uint t=gl_LocalInvocationID.x,g=gl_LocalInvocationID.y,m=gl_WorkGroupID.x;
+  [[unroll]] for(uint i=0u;i<8u;i++){uint o=m*p[2]+g*64u+8u*t+i; float a=s[p[0]+o]; v[i]=a*sigm(a)*s[p[1]+o];} rotate(g,t); quantize(g,t,p[3]+(m*8u+g)*9u,true); }
+#endif
+
+#ifdef K_INJECT // p: hy, br, inj, M
+layout(local_size_x=64) in;
+void main(){ uint id=gl_GlobalInvocationID.x*4u, m=id/H, i=id%H; if(m>=p[3]) return; vec4 b=vec4(s[p[1]+m*H+i],s[p[1]+m*H+i+1u],s[p[1]+m*H+i+2u],s[p[1]+m*H+i+3u]);
+  [[unroll]] for(uint k=0u;k<HC;k++){float g=2.*sigm(s[p[2]+m*HC+k]*.25); [[unroll]] for(uint j=0u;j<4u;j++) s[p[0]+(m*HC+k)*H+i+j]+=g*b[j];} }
+#endif
+
+#ifdef K_DELTA  // p: cv(layer, ring of 64 rows), cw, a, b, z, alog, dtb, nw, rec(layer), pend(layer), defer, out, M
+layout(local_size_x=128,local_size_y=4) in;
+shared float q[128],k[128],vv[128],pt[4][128];
+void main(){ uint hv=gl_WorkGroupID.x, hk=hv>>1, j=gl_LocalInvocationID.x, sg=gl_LocalInvocationID.y, np=NPEND, M=p[12]; bool flush=FLUSH!=0u, defer=p[10]!=0u; uint base=flush?0u:np;
+  float r[32]; uint rj=p[8]+(hv*128u+j)*128u+sg*32u;
+  [[unroll]] for(uint i=0u;i<8u;i++){vec4 z=lf[(rj>>2)+i]; r[4u*i]=z.x;r[4u*i+1u]=z.y;r[4u*i+2u]=z.z;r[4u*i+3u]=z.w;}
+  float nea=-exp(wf[p[5]+hv]), db=wf[p[6]+hv];
+  for(uint m=0u;m<np;m++){uint u=p[9]+(m*32u+hv)*260u; float dc=ls[u],d=ls[u+132u+j]; [[unroll]] for(uint i=0u;i<8u;i++){vec4 z=lf[(u>>2)+1u+sg*8u+i]; [[unroll]] for(uint y=0u;y<4u;y++) r[4u*i+y]=fma(z[y],d,r[4u*i+y]*dc);}}
+  if(np!=0u&&defer&&flush)[[unroll]] for(uint i=0u;i<32u;i++) ls[rj+i]=r[i];
+  barrier(); memoryBarrierBuffer(); barrier();
+  for(uint m=0u;m<M;m++){
+    if(sg<3u){uint ch=(sg==0u?hk*128u:sg==1u?2048u+hk*128u:4096u+hv*128u)+j; float a=0.; [[unroll]] for(uint t=0u;t<4u;t++) a+=ls[p[0]+((POS+m+61u+t)&63u)*HW+ch]*wf[p[1]+ch*4u+t]; a*=sigm(a);
+      if(sg==0u) q[j]=a; else if(sg==1u) k[j]=a; else vv[j]=a; pt[sg][j]=a*a;}
+    barrier(); for(uint l=64u;l>0u;l>>=1){if(sg<2u&&j<l) pt[sg][j]+=pt[sg][j+l]; barrier();}
+    float iq=(1./sqrt(128.))/sqrt(pt[0][0]+1e-6), ik=1./sqrt(pt[1][0]+1e-6), beta=sigm(s[p[3]+m*32u+hv]), ax=s[p[2]+m*32u+hv]+db;
+    float sp=ax>20.?ax:ax<-20.?exp(ax):log(1.+exp(ax)), dc=exp(nea*sp); barrier();
+    float a=0.; [[unroll]] for(uint i=0u;i<32u;i++){r[i]*=dc; a+=r[i]*(k[sg*32u+i]*ik);} pt[sg][j]=a; barrier();
+    float d=(vv[j]-(pt[0][j]+pt[1][j]+pt[2][j]+pt[3][j]))*beta, o=0.;
+    if(defer&&sg==0u){uint u=p[9]+((base+m)*32u+hv)*260u; if(j==0u) ls[u]=dc; ls[u+4u+j]=k[j]*ik; ls[u+132u+j]=d;}
+    [[unroll]] for(uint i=0u;i<32u;i++){r[i]=fma(k[sg*32u+i]*ik,d,r[i]); o+=r[i]*(q[sg*32u+i]*iq);} barrier(); pt[sg][j]=o; barrier();
+    float oj=pt[0][j]+pt[1][j]+pt[2][j]+pt[3][j]; barrier();
+    if(sg==0u){pt[0][j]=oj*oj; vv[j]=oj;} barrier(); for(uint l=64u;l>0u;l>>=1){if(sg==0u&&j<l) pt[0][j]+=pt[0][j+l]; barrier();}
+    if(sg==0u) s[p[11]+(m*32u+hv)*128u+j]=vv[j]/sqrt(pt[0][0]/128.+1e-6)*wf[p[7]+j]*sigm(s[p[4]+(m*32u+hv)*128u+j]); barrier();
+  }
+  if(!defer)[[unroll]] for(uint i=0u;i<32u;i++) ls[rj+i]=r[i]; }
+#endif
+
+#ifdef K_KV     // p: kr, vr, kn, K(layer), V(layer), trig(host: 64 floats cos,sin per position); group (token, kv head)
+layout(local_size_x=256) in; shared float x[256],ss[256];
+void main(){ uint m=gl_WorkGroupID.x,hd=gl_WorkGroupID.y,i=gl_LocalInvocationID.x,pos=POS+m; float v=s[p[0]+m*512u+hd*256u+i]; ss[i]=v*v; barrier();
+  for(uint l=128u;l>0u;l>>=1){if(i<l) ss[i]+=ss[i+l]; barrier();} v=v/sqrt(ss[0]/256.+1e-6)*(1.+wf[p[2]+i]); x[i]=v; barrier();
+  if(i<64u){uint kk=i&31u; float c=h[p[5]+pos*64u+kk],z=h[p[5]+pos*64u+32u+kk]; v=i<32u?x[i]*c-x[i+32u]*z:x[i]*c+x[i-32u]*z;}
+  uint o=(pos*2u+hd)*256u+i; ls[p[3]+o]=v; ls[p[4]+o]=s[p[1]+m*512u+hd*256u+i]; }
+#endif
+#ifdef K_ATTN   // p: qg, qn, K(layer), V(layer), out, trig, off; group (query head, token). All earlier positions are visible (up to 2048)
+layout(local_size_x=256) in; shared float q[256],ss[256],sc[2048];
+void main(){ uint hq=gl_WorkGroupID.x,m=gl_WorkGroupID.y,i=gl_LocalInvocationID.x,pos=POS+p[6],L=min(pos+m+1u,2048u),hk=hq>>3,qr=p[0]+(m*16u+hq)*512u; float v=s[qr+i]; ss[i]=v*v; barrier();
+  for(uint l=128u;l>0u;l>>=1){if(i<l) ss[i]+=ss[i+l]; barrier();} v=v/sqrt(ss[0]/256.+1e-6)*(1.+wf[p[1]+i]); q[i]=v; barrier();
+  if(i<64u){uint kk=i&31u; float c=h[p[5]+(pos+m)*64u+kk],z=h[p[5]+(pos+m)*64u+32u+kk]; v=i<32u?q[i]*c-q[i+32u]*z:q[i]*c+q[i-32u]*z;} barrier(); q[i]=v; barrier();
+  float mx=-1e30; uint lane=i&7u,p0=i>>3;
+  for(uint it=0u;it<=(L-1u)/32u;it++){uint b=p0+32u*it; float d=0.; if(b<L){uint kp=(p[2]+(b*2u+hk)*256u+lane*32u)>>2; [[unroll]] for(uint t=0u;t<8u;t++) d+=dot(vec4(q[lane*32u+4u*t],q[lane*32u+4u*t+1u],q[lane*32u+4u*t+2u],q[lane*32u+4u*t+3u]),lf[kp+t]);} ss[i]=d; barrier();
+    if(lane==0u&&b<L){[[unroll]] for(uint t=1u;t<8u;t++) d+=ss[i+t]; d*=1./16.; sc[b]=d; mx=max(mx,d);} barrier();}
+  ss[i]=mx; barrier(); for(uint l=128u;l>0u;l>>=1){if(i<l) ss[i]=max(ss[i],ss[i+l]); barrier();} mx=ss[0]; barrier();
+  float e=0.; for(uint b=i;b<L;b+=256u){sc[b]=exp(sc[b]-mx); e+=sc[b];} ss[i]=e; barrier(); for(uint l=128u;l>0u;l>>=1){if(i<l) ss[i]+=ss[i+l]; barrier();}
+  float inv=1./ss[0],acc=0.; for(uint b=0u;b<L;b++) acc+=sc[b]*ls[p[3]+(b*2u+hk)*256u+i]; s[p[4]+(m*16u+hq)*256u+i]=acc*inv*sigm(s[qr+256u+i]); }
+#endif
+
+#ifdef K_EXPERT // HQ3 expert tiles. p: rows, groups, q, per_hit, y, sel(host: chunk, uvec2 offset per hit), part offset(uvec2), hit0
+layout(local_size_x=64,local_size_y=SEG) in; shared float sh[SEG][64];
+void main(){ uint r=gl_LocalInvocationID.x,seg=gl_LocalInvocationID.y,hit=gl_WorkGroupID.y,G=p[1],row=gl_WorkGroupID.x*64u+r; uint cb=hu[p[5]+2u*hit], t=hu[p[5]+2u*hit+1u]+p[6]+(gl_WorkGroupID.x*G+seg)*208u; float acc=0.;
+  uint q=p[2]+(p[3]!=0u?hit:hit>>3)*G*9u+seg*9u; const uvec4 K0=uvec4(0,1,2,3),K1=uvec4(4,5,6,7),B=uvec4(0x01010101u);
+  for(uint g=seg;g<G;g+=SEG,t+=208u*SEG,q+=9u*SEG){ uvec2 a=ex[cb].e[t+3u*r],b=ex[cb].e[t+3u*r+1u],c=ex[cb].e[t+3u*r+2u]; uvec2 sw=ex[cb].e[t+192u+(r>>2)]; vec2 hf=unpackHalf2x16(sw[(r>>1)&1u]); float k=(r&1u)==0u?hf.x:hf.y; int d=0;
+    [[unroll]] for(uint z=0u;z<2u;z++){uvec4 A=uvec4(a[z]),C=uvec4(b[z]),D=uvec4(c[z]);
+      d+=d4(((A>>K0)&B)|(((C>>K0)&B)<<1)|(((D>>K0)&B)<<2),rv[q+2u*z]); d+=d4(((A>>K1)&B)|(((C>>K1)&B)<<1)|(((D>>K1)&B)<<2),rv[q+2u*z+1u]);}
+    uvec4 y=rv[q+8u]; acc=fma(k*uintBitsToFloat(y.x),fma(-4.,float(int(y.y)),float(d)),acc); }
+  sh[seg][r]=acc; barrier(); if(seg==0u){float a=0.; [[unroll]] for(uint i=0u;i<SEG;i++) a+=sh[i][r]; s[p[4]+hit*p[0]+row]=a;} }
+#endif
+#ifdef K_MOEOUT // p: hy, inj, sh, gate, ex, wt(host), M
+layout(local_size_x=64) in;
+void main(){ uint id=gl_GlobalInvocationID.x,m=id/H,i=id%H; if(m>=p[6]) return; float b=sigm(s[p[3]+m])*s[p[2]+m*H+i]; [[unroll]] for(uint k=0u;k<TK;k++) b+=h[p[5]+m*TK+k]*s[p[4]+(m*TK+k)*H+i];
+  [[unroll]] for(uint k=0u;k<HC;k++) s[p[0]+(m*HC+k)*H+i]+=2.*sigm(s[p[1]+m*HC+k]*.25)*b; }
+#endif
+#ifdef K_LOADH  // host embedding rows to streams. p: src(host), dst, M, rep
+layout(local_size_x=64) in;
+void main(){ uint id=gl_GlobalInvocationID.x,m=id/H,i=id%H; if(m>=p[2]) return; float v=h[p[0]+m*H+i]; for(uint k=0u;k<p[3];k++) s[p[1]+(m*p[3]+k)*H+i]=v; }
+#endif
+#ifdef K_PLEGATE // p: kn, qn, v, gv
+layout(local_size_x=256) in; shared float ss[256];
+void main(){ uint st=gl_WorkGroupID.x,t=gl_LocalInvocationID.x,o=st*H+8u*t; float d=0.; [[unroll]] for(uint i=0u;i<8u;i++) d+=s[p[0]+o+i]*s[p[1]+o+i]; ss[t]=d; barrier(); for(uint l=128u;l>0u;l>>=1){if(t<l) ss[t]+=ss[t+l]; barrier();}
+  float g=ss[0]/sqrt(float(H)),w_=sigm(sqrt(max(abs(g),1e-6))*sign(g)); [[unroll]] for(uint i=0u;i<8u;i++) s[p[3]+o+i]=w_*s[p[2]+(st/HC)*H+8u*t+i]; }
+#endif
+#ifdef K_PLEOUT // p: hy, gv, cv(ring 64), cw, M : kernel 4, dilation 3
+layout(local_size_x=64) in;
+void main(){ uint id=gl_GlobalInvocationID.x,m=id/HW,c=id%HW; if(m>=p[4]) return; float a=0.; [[unroll]] for(uint t=0u;t<4u;t++) a+=s[p[2]+((POS+m+64u-(3u-t)*3u)&63u)*HW+c]*wf[p[3]+c*4u+t]; s[p[0]+m*HW+c]+=s[p[1]+m*HW+c]+a*sigm(a); }
+#endif
+#ifdef K_BCAST  // p: hy, emb, M
+layout(local_size_x=64) in;
+void main(){ uint id=gl_GlobalInvocationID.x,m=id/H,i=id%H; if(m<p[2]) for(uint k=0u;k<HC;k++) s[p[0]+(m*HC+k)*H+i]+=s[p[1]+m*H+i]; }
+#endif
+#ifdef K_ARGMAX // p: lg, V, out(host: id, prob or nll per row), mode(1 prob, 2 nll), targets(host)
+layout(local_size_x=512) in; shared float v[512]; shared uint ix[512];
+void main(){ uint m=gl_WorkGroupID.x,t=gl_LocalInvocationID.x,V=p[1]; float b=-1e30; uint bi=0u; for(uint i=t;i<V;i+=512u){float x=s[p[0]+m*V+i]; if(x>b){b=x;bi=i;}} v[t]=b; ix[t]=bi; barrier();
+  for(uint l=256u;l>0u;l>>=1){if(t<l&&(v[t+l]>v[t]||(v[t+l]==v[t]&&ix[t+l]<ix[t]))){v[t]=v[t+l];ix[t]=ix[t+l];} barrier();} if(t==0u) hu[p[2]+2u*m]=ix[0]; if(p[3]==0u) return;
+  float top=v[0],a=0.; barrier(); for(uint i=t;i<V;i+=512u) a+=exp(s[p[0]+m*V+i]-top); v[t]=a; barrier(); for(uint l=256u;l>0u;l>>=1){if(t<l) v[t]+=v[t+l]; barrier();} if(t==0u) h[p[2]+2u*m+1u]=p[3]==1u?1./v[0]:top-s[p[0]+m*V+hu[p[4]+m]]+log(v[0]); }
+#endif
+#ifdef K_COPY   // p: src, dst, n (state to state)
+layout(local_size_x=64) in;
+void main(){ uint i=gl_GlobalInvocationID.x; if(i<p[2]) s[p[1]+i]=s[p[0]+i]; }
+#endif

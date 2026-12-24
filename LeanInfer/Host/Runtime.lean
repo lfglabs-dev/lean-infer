@@ -315,7 +315,7 @@ structure Qwen4Runtime where
   hasMtp     : Bool
   smallCache : Array (String × Array Float × ByteArray)
   profile?   : Option OpProfile := none
-  /-- Weights, caches and states live on the CUDA device (`SPEC_CARDS/CUDA_RESIDENT.md`). -/
+  /-- A GPU session runs the model (`SPEC_CARDS/CUDA_RESIDENT.md`, `SPEC_CARDS/VULKAN_RESIDENT.md`). -/
   resident   : Bool := false
   /-- Tokens of all resident requests, which may run at the same time. -/
   served?    : Option (IO.Ref Nat) := none
@@ -543,6 +543,21 @@ private def trimExpertCaches (rt : Qwen4Runtime) : IO Unit := do
     for (_, h) in rt.cachedBanks do
       if (← bankCacheGet h 6) != 0 then discard <| bankCacheSet h 0 0 0
 
+/-- Is a GPU-resident engine requested? `LINFER_RESIDENT` names it (`cuda` or `vulkan`); `LINFER_CUDA_RESIDENT=1` is the
+older spelling of `cuda`. The host shim reads `LINFER_RESIDENT` again when it opens the session. -/
+private def residentRequested : IO Bool := do
+  let old ← match ← IO.getEnv "LINFER_CUDA_RESIDENT" with
+    | none | some "0" => pure false
+    | some "1" => pure true
+    | _ => throw (IO.userError "LINFER_CUDA_RESIDENT must be 0 or 1")
+  match ← IO.getEnv "LINFER_RESIDENT" with
+  | none => pure old
+  | some "cuda" => pure true
+  | some "vulkan" =>
+    if old then throw (IO.userError "LINFER_CUDA_RESIDENT=1 contradicts LINFER_RESIDENT=vulkan")
+    pure true
+  | _ => throw (IO.userError "LINFER_RESIDENT must be cuda or vulkan")
+
 /-- Rotary table of the resident engine: 2112 positions of 32 `(cos, sin)` F32 pairs. -/
 private def residentRope (d : Qwen4RuntimeDims) : ByteArray := Id.run do
   let mut out := ByteArray.emptyWithCapacity (2112 * 32 * 8)
@@ -570,10 +585,7 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
       if cdspH64 == 0 then throw (IO.userError "LINFER_CDSP_EXPERTS=1 requires a live CDSP handle")
       pure cdspH64
     | _ => throw (IO.userError "LINFER_CDSP_EXPERTS must be 0 or 1")
-  let resident ← match ← IO.getEnv "LINFER_CUDA_RESIDENT" with
-    | none | some "0" => pure false
-    | some "1" => pure true
-    | _ => throw (IO.userError "LINFER_CUDA_RESIDENT must be 0 or 1")
+  let resident ← residentRequested
   let fd ← odirectOpen modelPath
   let (manifest, fileSize) ← try
     let fsz := (← odirectSize fd).toNat
@@ -658,7 +670,7 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
         smalls := smalls.push (t.name, pair.1, pair.2)
 
     if resident then
-      let some path := engramPath? | throw (IO.userError "LINFER_CUDA_RESIDENT=1 requires --engram")
+      let some path := engramPath? | throw (IO.userError "a resident engine requires --engram")
       residentOpen modelPath path (residentRope dims)
       residentOpened := true
     let served? ← if resident then some <$> IO.mkRef 0 else pure none
@@ -1299,10 +1311,10 @@ def decodeRateTenths (emitted elapsedMs : Nat) : Nat :=
 /-- Smallest probability of a whole draft chain that is still worth verifying (`SPEC_CARDS/CUDA_RESIDENT.md`). -/
 private def residentDraftFloor : Float := 0.5
 
-/-- Positions of a CUDA session (`RMAXPOS` in `cuda/resident.h`). -/
+/-- Positions of a resident session (`RMAXPOS` in `cuda/resident.h`, `VMAXPOS` in `vulkan/resident.h`). -/
 private def residentPositions : Nat := 2048
 
-/-- `generateTokens` on the CUDA session: greedy tokens, drafts accepted by `verifyMtpDraft` alone.
+/-- `generateTokens` on the resident session: greedy tokens, drafts accepted by `verifyMtpDraft` alone.
     When other requests are present (`--parallel`), the chat moves to a slot for good. -/
 private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (promptIds : Array Nat) (maxNewTokens mtpWidth : Nat)
     (isStop : Nat → Bool) (publish : Nat → Nat → IO Unit) : IO (List Nat × RuntimeGenStats) := do

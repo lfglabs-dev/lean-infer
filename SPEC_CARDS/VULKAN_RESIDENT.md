@@ -1,0 +1,87 @@
+# Resident Vulkan session for Qwen4
+
+This card covers `vulkan/`, the Vulkan side of the `linfer_resident_session_*` exports of
+the host shim, and the `LINFER_RESIDENT` switch. The session logic in Lean is shared with
+[the CUDA engine](CUDA_RESIDENT.md): same exports, same `generateTokens` and
+`evalPerplexity` paths, drafts accepted by `verifyMtpDraft` alone.
+
+## Invocation
+
+    python3 -B vulkan/embed.py .lake/build/vulkan      # needs glslangValidator, or GLSLANG=path
+    lake build -R -KlinferVulkan=1 linfer-serve        # needs the Vulkan headers
+
+| variable | meaning |
+|---|---|
+| `LINFER_RESIDENT` | `vulkan` or `cuda`. Unset keeps the CPU engine; any other value is an error. `LINFER_CUDA_RESIDENT=1` still means `cuda` |
+| `LINFER_VULKAN_GUARD` | path of the thermal status file, or `off` for no guard at all. Required |
+| `LINFER_VULKAN_CACHE_MIB` | expert cache, 384 to 2047, default 1024 |
+| `LINFER_VULKAN_DRIVER` | loader or driver library, default `libvulkan.so.1`. The first device it reports is used |
+| `LINFER_VULKAN_QUEUE_AHEAD` | `1` turns on queue-ahead, below. Default `0` |
+
+There is no fallback to the CPU. A failed driver call, a failed read or a memory stop ends
+the session: the first cause is kept, reported by every later call, and the GPU memory is
+given back. Two failures keep the memory until the process exits, because something may still
+write to it: a GPU that is lost or does not answer within 60 s, and reads that the kernel never finishes.
+
+A refused request (too long, bad token, call out of order, hot device) submits nothing and
+leaves the session usable. One case differs: a prompt is checked again before each chunk of 32
+tokens. If the device got hot, the earlier chunks have run, the session is reset to empty and the
+prompt must be sent again.
+
+## Data flow
+
+The device shares memory with the CPU. Dense weights (about 1.7 GB), caches and states stay in GPU
+buffers. Experts are read from the model file with direct reads into a cache that
+evicts the least recently used one. Embedding rows and Engram pages are read per token.
+
+A step is one submission per layer. The GPU computes the router logits and signals an
+event; the CPU picks the eight experts, reads the missing ones and submits the next
+layer, which starts with those experts. By default no submission waits for the CPU, so a
+process that dies leaves no waiting work on the GPU.
+
+**Queue-ahead** submits the next layer before its experts are read; it waits for an event
+that the CPU sets. The GPU queue never drains, so its clock stays up. **This breaks a rule of the
+Vulkan specification**: VUID-vkSetEvent-event-09543 forbids the host to set an event that a
+pending command buffer waits for. It is therefore off by default and refused on every driver but
+Mesa's Adreno driver, which implements the wait as a memory poll. If the process
+is killed in the middle of a step, the GPU waits until the kernel driver resets it.
+
+Prompts run in chunks of 32 tokens. Convolution inputs live in rings of 64 positions,
+recurrent updates of up to 16 tokens wait in a list, so a rejected draft leaves no trace.
+
+## Guards
+
+A thread samples the kernel's counters every 0.2 s and never signals another process. It
+stops the session when, within one second, all tasks stalled on memory for over 150 ms.
+Outside the load it also stops when some task stalled for over 100 ms in one second,
+under 1850 MiB are available, or swap-out goes on for over 5 s. An idle session is freed at
+once, a running one before its next submission.
+
+The thermal file is rewritten every few seconds by a process that can ask Android; its first number
+is the thermal status. Status 3 or more, or a file older than 20 s, refuses requests.
+
+Before the GPU buffers are allocated, the engine frees that much memory slowly. Where the
+driver allows it, buffers are built from 2 MiB memories: one large memory
+needs a large contiguous page table, and searching for one stalls every process.
+
+## Limits
+
+- One model shape: Qwen4-35B-A3B with the 20B Engram and one MTP layer. Every tensor's name,
+  format, shape, alignment and file span is checked before the driver is loaded.
+- 2,048 positions, one session per process, one request at a time (`--parallel` is refused), greedy decoding only.
+- Vulkan 1.3 with integer dot products, 22 storage buffers per stage, workgroups of 512 x 1 and
+  8 x 32, and a compute queue in queue family 0. All of it is checked. Linux with `io_uring`, direct reads and memory pressure counters.
+- Engram page checksums are not verified on this path. The CPU path verifies them.
+
+## Evidence boundary
+
+The shaders, the GLSL compiler, the driver and the address arithmetic are trusted. No
+Lean theorem covers them. The output is **not bit-identical to the CPU or CUDA
+engine**: rounding differs. Within this engine, the text must not depend on the draft width,
+on the cache size or on rejected drafts.
+
+`tests/vulkan_resident.sh` runs the host side under ASan and UBSan against a scripted driver:
+malformed containers, wrong shapes, direct reads, reads that never finish, eviction, routing with NaN
+logits, step positions, refused requests, driver errors, a lost device and every guard rule. It checks
+the weight and destination span of each matrix product. It executes no shader.
+Shader evidence needs a Vulkan device and is recorded with each change.
