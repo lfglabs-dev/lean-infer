@@ -10,7 +10,7 @@ typedef struct { int pos, np, flush; } Seen;
 static Seen seen[1 << 16];
 static void put_file(const char *path, const char *text);
 static VkQueueFlags family = 7 | VK_QUEUE_SPARSE_BINDING_BIT; static uint32_t group_x = 1024, group_y = 1024; static uint64_t placed = 4096;
-static int ahead, foreign, hot_at, nseen, submits, live, sparse, fail_submit, lost_event, nan_routes, piece = -1, layers_bound, dispatches; static uint32_t push[20], rnd = 1; static int32_t reply[VSTEP]; static float prob = .75f;
+static int ahead, guess, foreign, hot_at, nseen, submits, live, sparse, fail_submit, lost_event, nan_routes, piece = -1, layers_bound, dispatches; static uint32_t push[20], rnd = 1; static int32_t reply[VSTEP]; static float prob = .75f;
 
 /* --- scripted driver ------------------------------------------------------------------------------------------------------- */
 typedef struct { size_t n; void *p; } Mem;
@@ -63,35 +63,44 @@ F(VkResult, vkAllocateCommandBuffers, VkDevice d, const VkCommandBufferAllocateI
 F(void, vkFreeCommandBuffers, VkDevice d, VkCommandPool p, uint32_t n, const VkCommandBuffer *c) { U d; U p; CHECK(n && c[0]); commands -= (int)n; }
 F(VkResult, vkBeginCommandBuffer, VkCommandBuffer c, const VkCommandBufferBeginInfo *i) { U c; U i; piece = -1; layers_bound = 0; return 0; }
 F(VkResult, vkEndCommandBuffer, VkCommandBuffer c) { U c; return 0; }
-static int kernel;
+static int kernel, experts[2]; static long scanned;
 F(void, vkCmdBindPipeline, VkCommandBuffer c, VkPipelineBindPoint b, VkPipeline p) { U c; U b; for (kernel = 0; r->k[kernel] != p;) ++kernel; }
 F(void, vkCmdBindDescriptorSets, VkCommandBuffer c, VkPipelineBindPoint b, VkPipelineLayout l, uint32_t s, uint32_t n, const VkDescriptorSet *d, uint32_t m, const uint32_t *o) { U c; U b; U l; U m; U o; CHECK(n == 1); if (s) layers_bound = 1; else for (piece = 0; r->ws[piece] != *d;) ++piece; }
 F(void, vkCmdPushConstants, VkCommandBuffer c, VkPipelineLayout l, VkShaderStageFlags f, uint32_t o, uint32_t n, const void *p) { U c; U l; U f; CHECK(!o && n <= 80); memcpy(push, p, n); }
 F(void, vkCmdDispatch, VkCommandBuffer c, uint32_t x, uint32_t y, uint32_t z) { /* every matrix product stays inside its weight buffer and its destination */
     U c; ++dispatches; CHECK(x && y && z == 1 && x < 65536 && y < 65536 && piece >= 0);
     if (kernel == VP_DELTA || kernel == VP_KV || kernel == VP_ATTN) CHECK(layers_bound);
+    if (kernel == VP_EXPERT2 || kernel == VP_EXPERT3) { CHECK(push[3] ? push[0] == VH && push[6] == v_gu(kernel == VP_EXPERT2 ? 2 : 3) / 8 : push[0] == 2 * VEI && !push[6]); ++experts[kernel == VP_EXPERT3]; }
+    if (kernel == VP_HSCAN + 4 || (kernel >= VP_HSCAN && kernel < VP_HSCAN + 4) || kernel == VP_HLIST) { const uint32_t t = kernel == VP_HLIST ? 256 : 64; CHECK(piece >= 0 && x == (push[1] + t - 1) / t && push[2] % 64 == 0 && push[2] + push[1] <= VVOCAB && r->wused[piece] == (uint64_t)push[1] / 64 * 32 * VST); scanned += kernel != VP_HLIST ? push[1] : 0; return; }
     if (kernel < VP_GEMM) return;
-    const uint32_t tile = push[2] * (kernel >= VP_GEMM + 15 ? 264 : 136), rows = push[1], M = push[8]; CHECK(rows && x == (rows + 63) / 64 && ((uint64_t)push[0] + (uint64_t)x * tile) * 16 <= r->wused[piece]);
+    const uint32_t tile = push[2] * (kernel >= VP_SPLIT ? VST / 16 : kernel >= VP_GEMM + 15 ? 264 : 136), rows = push[1], M = push[8]; CHECK(rows && x == (rows + 63) / 64 && ((uint64_t)push[0] + (uint64_t)x * tile) * 16 <= r->wused[piece]);
     CHECK((push[3] + (uint64_t)M * push[4] * 9) * 4 <= r->sused); if (push[11] == V_TO_LAYER) CHECK(layers_bound && push[7]); else CHECK((uint64_t)push[5] + (M - 1) * push[6] + rows <= (push[11] ? r->hused : r->sused));
+}
+F(void, vkCmdDispatchIndirect, VkCommandBuffer c, VkBuffer b, VkDeviceSize o) { U c; ++dispatches; CHECK(kernel == VP_HEXACT && b == r->S.b && o == push[11] * 4ull && o + 16 <= r->S.n && r->wused[piece] == (uint64_t)push[1] / 64 * 32 * VST); }
+static void settled(void) { /* before the GPU may use them: without prefetch no read is running, with it none into a slot that the last routing chose */
+    if (!r->guess) { CHECK(!r->io.inflight); return; }
+    const uint32_t n = v_xsize(r->l[0].xb), per = VBANK / n; for (int k = 0; k < r->verified * VTK; ++k) { const uint32_t *o = r->hi + r->h_sel + 2 * k; if (o[0] < VBANKS - !!r->io.extra) CHECK(!r->io.busy[o[0] * per + o[1] / (n / 8)]); }
 }
 F(void, vkCmdWaitEvents, VkCommandBuffer c, uint32_t n, const VkEvent *e, VkPipelineStageFlags a, VkPipelineStageFlags b, uint32_t k, const VkMemoryBarrier *m, uint32_t x, const VkBufferMemoryBarrier *y, uint32_t z, const VkImageMemoryBarrier *w) { U a; U b; U m; U x; U y; U z; U w; CHECK(ahead && n == 1 && k == 1 && go_index(*e) < VLAYERS); waits_for[(uintptr_t)c / 64 & 65535] = 1ull << go_index(*e); }
 static int fail_set_event;
-F(VkResult, vkSetEvent, VkDevice d, VkEvent e) { U d; if (fail_set_event) return VK_ERROR_DEVICE_LOST; CHECK(ahead && !r->io.inflight && go_index(e) < VLAYERS); is_set |= 1ull << go_index(e); return 0; }
+F(VkResult, vkSetEvent, VkDevice d, VkEvent e) { U d; if (fail_set_event) return VK_ERROR_DEVICE_LOST; CHECK(ahead && go_index(e) < VLAYERS); settled(); is_set |= 1ull << go_index(e); return 0; }
 F(void, vkCmdPipelineBarrier, VkCommandBuffer c, VkPipelineStageFlags a, VkPipelineStageFlags b, VkDependencyFlags f, uint32_t n, const VkMemoryBarrier *m, uint32_t x, const VkBufferMemoryBarrier *y, uint32_t z, const VkImageMemoryBarrier *w) { U c; U a; U b; U f; U m; U x; U y; U z; U w; CHECK(n == 1); }
-F(void, vkCmdSetEvent, VkCommandBuffer c, VkEvent e, VkPipelineStageFlags s) { U c; U s; CHECK(e == r->ev); }
+F(void, vkCmdSetEvent, VkCommandBuffer c, VkEvent e, VkPipelineStageFlags s) { U c; U s; CHECK(e == r->ev || (r->guess && e == r->pe)); }
 F(VkResult, vkResetFences, VkDevice d, uint32_t n, const VkFence *f) { U d; U n; U f; return 0; }
 F(VkResult, vkWaitForFences, VkDevice d, uint32_t n, const VkFence *f, VkBool32 a, uint64_t t) { U d; U n; U f; U a; CHECK(t && !(waiting & ~is_set)); waiting = 0; return 0; }
 F(VkResult, vkQueueSubmit, VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) {
-    U q; U f; CHECK(n == 1 && s->pCommandBuffers[0] && !r->io.inflight); ++submits; if (fail_submit && !--fail_submit) return VK_ERROR_OUT_OF_DEVICE_MEMORY; /* no read may still be running */
+    U q; U f; CHECK(n == 1 && s->pCommandBuffers[0]); settled(); ++submits; if (fail_submit && !--fail_submit) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     { uint64_t w = waits_for[(uintptr_t)s->pCommandBuffers[0] / 64 & 65535]; CHECK(!(w & is_set)); waiting |= w; }
     if (submits == hot_at) put_file("feed", "3 40\n");
     seen[nseen++ & 65535] = (Seen){ (int)r->hi[0], (int)r->hi[1], (int)r->hi[2] };
     for (int i = 0; i < VCHUNK * VNE; ++i) { rnd = rnd * 1664525 + 1013904223; r->hf[r->h_rl + i] = nan_routes && !(rnd >> 29) ? NAN : (float)(rnd >> 31) * 1.5f - (float)(i % VNE); } /* few different experts, or every step reads gigabytes */
+    for (int i = 0; r->guess && i < 2 * VSTEP * VNE; ++i) { rnd = rnd * 1664525 + 1013904223; r->hf[r->h_gl + i] = nan_routes && !(rnd >> 29) ? NAN : (float)(rnd >> 31) * 1.5f - (float)(i % VNE); }
     for (int i = 0; i < VSTEP; ++i) r->hi[r->h_out + 2 * i] = (uint32_t)reply[i];
     r->hf[r->h_out + 1] = prob; if (s->pCommandBuffers[0] == r->prog[0].c[0]) r->hi[r->h_out + 1] = 0; return 0;
 }
 F(VkResult, vkQueueWaitIdle, VkQueue q) { U q; return 0; }
-F(VkResult, vkGetEventStatus, VkDevice d, VkEvent e) { U d; U e; return lost_event ? VK_ERROR_DEVICE_LOST : VK_EVENT_SET; }
+static int polls;
+F(VkResult, vkGetEventStatus, VkDevice d, VkEvent e) { U d; if (r->guess && !lost_event && e == r->ev && ++polls % 8) return VK_EVENT_RESET; return lost_event ? VK_ERROR_DEVICE_LOST : VK_EVENT_SET; }
 F(VkResult, vkResetEvent, VkDevice d, VkEvent e) { U d; if (ahead && go_index(e) < VLAYERS) { CHECK(!waiting); is_set &= ~(1ull << go_index(e)); } return 0; }
 static const char *hidden; /* entry point that the driver lacks */
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL entry(VkInstance i, const char *n) {
@@ -105,17 +114,18 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL entry(VkInstance i, const char *
 /* --- files ----------------------------------------------------------------------------------------------------------------- */
 static void put(uint8_t *p, uint64_t v, int n) { memcpy(p, &v, n); }
 static uint8_t head[1 << 20]; static uint64_t at; static int nt;
+static int mixed; /* the container has 2-bit experts and rotated 4-bit hyper-connection matrices, except in the drafter */
 static void tensor(const char *name, int bits, int rows, int cols) { /* appended to the one bank, which starts at 1 MiB; every fourth tensor is only 16-byte aligned unless it holds experts */
-    uint8_t *t = head + 96 + 128 * nt++; uint64_t n = bits ? ((uint64_t)rows + 63) / 64 * ((cols + 63) / 64) * (512 * bits + 128) : 4ull * rows * cols; if (bits == 3 || nt % 4) at = (at + 4095) & ~4095ull;
-    strcpy((char *)t, name); put(t + 68, bits == 3 ? 1 : bits == 4 ? 2 : bits == 8 ? 3 : 6, 2); put(t + 76, rows, 4); put(t + 80, cols, 4); put(t + 84, 7, 4); put(t + 88, at, 8); put(t + 96, n, 8); at = (at + n + 15) & ~15ull;
+    uint8_t *t = head + 96 + 128 * nt++; uint64_t n = bits ? ((uint64_t)rows + 63) / 64 * ((cols + 63) / 64) * (512 * bits + 128) : 4ull * rows * cols; if (bits == 2 || bits == 3 || nt % 4) at = (at + 4095) & ~4095ull;
+    strcpy((char *)t, name); put(t + 68, bits == 2 ? 0 : bits == 3 ? 1 : bits == 4 ? 2 : bits == 8 ? 3 : 6, 2); put(t + 72, bits && bits < 8 && strcmp(name, "tok_embd") ? 64 : 0, 4); put(t + 76, rows, 4); put(t + 80, cols, 4); put(t + 84, 7, 4); put(t + 88, at, 8); put(t + 96, n, 8); at = (at + n + 15) & ~15ull;
 }
 #define T(s, ...) do { char n_[64]; snprintf(n_, sizeof n_, "%s%s", b, s); tensor(n_, __VA_ARGS__); } while (0)
-static void hyper(const char *b, int inj) { T(".norm", 0, 1, VHW); T(".down", 8, 256, VHW); T(".up", 8, VHW, 256); if (inj) T(".inj", 8, 4, VHW); }
+static void hyper(const char *b, int inj) { T(".norm", 0, 1, VHW); T(".down", 8, 256, VHW); T(".up", mixed && strncmp(b, "mtp", 3) ? 4 : 8, VHW, 256); if (inj) T(".inj", 8, 4, VHW); }
 static void model(const char *path, const char *skip) { /* the whole manifest over a sparse file; `skip` gets a wrong shape */
     memset(head, 0, sizeof head); at = 0; nt = 0; put(head + 16, 1, 4); put(head + 64, 7, 4); put(head + 80, 1 << 20, 8); tensor("tok_embd", 4, VVOCAB, VH); tensor("lm_head", 8, VVOCAB, VH); hyper("hc_mix", 0); hyper("mtp.mix", 0);
     for (int l = 0; l <= VLAYERS; ++l) { char b[32], c[48]; if (l < VLAYERS) snprintf(b, sizeof b, "b.%d", l); else strcpy(b, "mtp.l");
         snprintf(c, sizeof c, "%s.ahc", b); hyper(c, 1); snprintf(c, sizeof c, "%s.mhc", b); hyper(c, 1);
-        T(".moe.gate", 8, VNE, VH); T(".moe.sh_w", 8, 1, VH); T(".moe.sh_g", 4, VEI, VH); T(".moe.sh_u", 4, VEI, VH); T(".moe.sh_d", 4, VH, VEI); T(".moe.exp_gu", 3, VNE * 2 * VEI, VH); T(".moe.exp_dn", 3, VNE * VH, VEI);
+        T(".moe.gate", 8, VNE, VH); T(".moe.sh_w", 8, 1, VH); T(".moe.sh_g", 4, VEI, VH); T(".moe.sh_u", 4, VEI, VH); T(".moe.sh_d", 4, VH, VEI); const int xb = mixed && l < VLAYERS ? 2 : 3; T(".moe.exp_gu", xb, VNE * 2 * VEI, VH); T(".moe.exp_dn", xb, VNE * VH, VEI);
         if (l % 4 == 3 || l == VLAYERS) { T(".sa.q", 4, VHW, VH); T(".sa.k", 4, 512, VH); T(".sa.v", 4, 512, VH); T(".sa.o", 4, VH, 4096); T(".sa.qn", 0, 1, 256); T(".sa.kn", 0, 1, 256); }
         else { T(".dn.qkv", 4, VHW, VH); T(".dn.z", 4, 4096, VH); T(".dn.a", 8, 32, VH); T(".dn.b", 8, 32, VH); T(".dn.out", 4, VH, 4096); T(".dn.conv", 0, 4, VHW); T(".dn.alog", 0, 1, 32); T(".dn.dtb", 0, 1, 32); T(".dn.norm", 0, 1, 128); } }
     { const char *b = "mtp"; T(".fc_emb", 4, VH, VH); T(".fc_hid", 4, VH, VH); T(".n_emb", 0, 1, VH); T(".n_hid", 0, 1, VHW); b = "b.1.ple"; T(".k_proj", 4, VHW, VH); T(".v_proj", 4, VH, VH); T(".n_key", 0, 1, VHW); T(".n_qry", 0, 1, VHW); T(".n_cnv", 0, 1, VHW); T(".conv", 0, 4, VHW); }
@@ -124,7 +134,7 @@ static void model(const char *path, const char *skip) { /* the whole manifest ov
 }
 static int table(int edit) { /* one bank, one 64x64 4-bit tensor (2176 bytes) at file offset 4096 */
     static uint8_t f[8192]; memset(f, 0, sizeof f); uint8_t *b = f + 64, *t = f + 96; put(f + 16, 1, 4); put(f + 20, 1, 4); put(b, 7, 4); put(b + 16, 4096, 8);
-    memcpy(t, "x", 2); put(t + 68, 2, 2); put(t + 76, 64, 4); put(t + 80, 64, 4); put(t + 84, 7, 4); put(t + 88, 0, 8); put(t + 96, 2176, 8);
+    memcpy(t, "x", 2); put(t + 68, 2, 2); put(t + 72, 64, 4); put(t + 76, 64, 4); put(t + 80, 64, 4); put(t + 84, 7, 4); put(t + 88, 0, 8); put(t + 96, 2176, 8);
     switch (edit) {
         case 1: put(f + 16, 5000, 4); break;           /* too many banks */
         case 2: put(f + 20, 4097, 4); break;           /* too many tensors */
@@ -141,13 +151,15 @@ static int table(int edit) { /* one bank, one 64x64 4-bit tensor (2176 bytes) at
         default: break;
     }
     int fd = open("table", O_RDWR | O_CREAT | O_TRUNC, 0600); CHECK(fd >= 0 && write(fd, f, sizeof f) == (ssize_t)sizeof f); r = v_new(); CHECK(r); r->mfd = fd; v_table(r, sizeof f); int bad = r->err[0] != 0;
-    if (!bad) { CHECK(r->nt == 1 && v_find(r, "x", "") && !v_find(r, "y", "")); CHECK(!v_place(r) && !v_mat(r, "x", "", 4, 64, 64).w && !r->err[0]); v_mat(r, "x", "", 8, 64, 64); CHECK(r->err[0]); }
+    if (!bad) { CHECK(r->nt == 1 && v_find(r, "x", "") && !v_find(r, "y", "")); CHECK(!v_place(r) && !v_mat(r, "x", "", 4, 64, 64).w && !r->err[0]); r->t[0].had = 0; v_mat(r, "x", "", 4, 64, 64); CHECK(strstr(r->err, "4 bits, rotated")); r->t[0].had = 64; r->err[0] = 0; v_mat(r, "x", "", 8, 64, 64); CHECK(r->err[0]); }
     CHECK(!linfer_vulkan_close(r)); r = NULL; return bad;
 }
+static const char *file = "model";
 static void fresh(int with_sparse, int mib) { /* a session without its dense weights */
     if (r) CHECK(!linfer_vulkan_close(r) && !live);
-    commands = nseen = submits = fail_submit = lost_event = nan_routes = 0; sparse = with_sparse; is_set = waiting = 0; r = v_new(); CHECK(r); r->ahead = ahead; CHECK(!v_open_files(r, "model", "engram", 0)); pthread_mutex_lock(&r->mu); CHECK(!v_device(r, entry) && r->sparse == with_sparse);
-    CHECK(!v_pager_open(&r->io, (VLAYERS + 1) * VNE, (int)(((uint64_t)mib << 20) / VEX)) && !posix_memalign((void **)&r->pages, 4096, (size_t)VCHUNK * (VEBUF + 16 * 4096))); r->io.stop = &r->stop; CHECK(!v_buffers(r) && !v_pipelines(r)); r->loading = 0; CHECK(!v_leave(r));
+    commands = nseen = submits = fail_submit = lost_event = nan_routes = 0; sparse = with_sparse; is_set = waiting = 0; r = v_new(); CHECK(r); r->ahead = ahead; r->guess = guess; CHECK(!v_open_files(r, file, "engram", 0)); pthread_mutex_lock(&r->mu); CHECK(!v_device(r, entry) && r->sparse == with_sparse);
+    int slots, extra; v_slots(r, mib, &slots, &extra); CHECK(slots * (uint64_t)v_xsize(r->l[0].xb) + extra * (uint64_t)v_xsize(3) <= (uint64_t)mib << 20);
+    CHECK(!v_pager_open(&r->io, (VLAYERS + 1) * VNE, slots, VLAYERS * VNE, extra) && !posix_memalign((void **)&r->pages, 4096, (size_t)VCHUNK * (VEBUF + 16 * 4096))); r->io.stop = &r->stop; CHECK(!v_buffers(r) && !v_pipelines(r)); r->loading = 0; CHECK(!v_leave(r));
 }
 
 /* --- cases ----------------------------------------------------------------------------------------------------------------- */
@@ -179,28 +191,33 @@ static void routes(void) {
 }
 static void pager(void) {
     VPager p; int miss, fd = open("data", O_RDWR | O_CREAT | O_TRUNC, 0600); static uint8_t d[1 << 16], b[1 << 16]; for (int i = 0; i < 1 << 16; ++i) d[i] = (uint8_t)(i * 7 + (i >> 8)); CHECK(fd >= 0 && write(fd, d, sizeof d) == (ssize_t)sizeof d);
-    CHECK(!v_pager_open(&p, 10, 3)); for (int i = 0; i < 3000; ++i) v_read(&p, fd, (uint64_t)(i % 64) * 1024, b + (i % 64) * 1024, 1024, -1); /* more than the ring holds */
+    CHECK(!v_pager_open(&p, 10, 3, 10, 0)); for (int i = 0; i < 3000; ++i) v_read(&p, fd, (uint64_t)(i % 64) * 1024, b + (i % 64) * 1024, 1024, -1); /* more than the ring holds */
     v_drain(&p); CHECK(!p.err[0] && !p.inflight && p.bytes == 3000 * 1024 && !memcmp(b, d, sizeof d));
     p.epoch = 1; int a = v_lookup(&p, 4, &miss); CHECK(miss && a >= 0); int c = v_lookup(&p, 5, &miss); CHECK(miss && c != a); CHECK(v_lookup(&p, 4, &miss) == a && !miss); int e = v_lookup(&p, 6, &miss); CHECK(miss && v_lookup(&p, 7, &miss) == -1);
     p.epoch = 2; CHECK(v_lookup(&p, 7, &miss) == c && miss && v_lookup(&p, 4, &miss) == a && !miss && p.slot_of[5] == -1); p.epoch = 3; p.busy[e] = 1; CHECK(v_lookup(&p, 9, &miss) == c); p.busy[e] = 0; /* oldest slot first, never one that is being read */
     v_read(&p, fd, (1 << 16) - 512, b, 1024, a); v_drain(&p); CHECK(strstr(p.err, "512 of 1024") && !p.inflight && !p.busy[a]); v_pager_close(&p); close(fd);
-    volatile int none = -2; CHECK(v_pager_open(&p, 10, none) && p.map && strstr(p.err, "memory")); v_drain(&p); v_pager_close(&p); /* opened in part */
-    r = v_new(); CHECK(v_pager_open(&r->io, 10, none)); v_io(r); CHECK(strstr(r->err, "flash") && !linfer_vulkan_close(r)); r = NULL;
+    CHECK(!v_pager_open(&p, 10, 2, 8, 1)); p.epoch = 1; CHECK(v_lookup(&p, 8, &miss) == 2 && miss && v_lookup(&p, 9, &miss) == -1); a = v_lookup(&p, 0, &miss); c = v_lookup(&p, 1, &miss); CHECK(a + c == 1 && v_lookup(&p, 2, &miss) == -1); /* two lists */
+    p.epoch = 2; CHECK(v_lookup(&p, 9, &miss) == 2 && p.slot_of[8] == -1 && v_lookup(&p, 1, &miss) == c && !miss && v_lookup(&p, 7, &miss) == a && p.slot_of[0] == -1); v_pager_close(&p);
+    volatile int none = -2; CHECK(v_pager_open(&p, 10, none, 10, 0) && p.map && strstr(p.err, "memory")); v_drain(&p); v_pager_close(&p); /* opened in part */
+    r = v_new(); CHECK(v_pager_open(&r->io, 10, none, 10, 0)); v_io(r); CHECK(strstr(r->err, "flash") && !linfer_vulkan_close(r)); r = NULL;
 }
 static int pipes[2], ring;
 static void *finish_read(void *p) { U p; usleep(300000); CHECK(write(pipes[1], "abcd", 4) == 4); return NULL; }
 static void stuck_reads(void) { /* a pipe stands for flash that does not answer, a closed descriptor for a kernel that refuses calls */
-    VPager p; static uint8_t b[8]; pthread_t t; CHECK(!pipe(pipes) && !v_pager_open(&p, 10, 3)); v_read(&p, pipes[0], 0, b, 4, 0); v_enter(&p, 0); v_read(&p, pipes[0], 0, b + 4, 4, 1); ring = p.fd; p.fd = 1 << 20;
+    VPager p; static uint8_t b[8]; pthread_t t; CHECK(!pipe(pipes) && !v_pager_open(&p, 10, 3, 10, 0)); v_read(&p, pipes[0], 0, b, 4, 0); v_enter(&p, 0); v_read(&p, pipes[0], 0, b + 4, 4, 1); ring = p.fd; p.fd = 1 << 20;
     CHECK(!pthread_create(&t, NULL, finish_read, NULL)); v_drain(&p); CHECK(!pthread_join(t, NULL) && strstr(p.err, "io_uring") && !p.inflight && !p.stuck && !memcmp(b, "abcd", 4)); p.fd = ring; v_pager_close(&p); /* late, but in time */
-    r = v_new(); CHECK(!v_pager_open(&r->io, 10, 3) && !posix_memalign((void **)&r->pages, 4096, 4096)); void *pages = r->pages; v_read(&r->io, pipes[0], 0, pages, 4, -1); v_enter(&r->io, 0); ring = r->io.fd; r->io.fd = 1 << 20;
+    { int never[2], want[2] = { 0, 2 }; memset(b, 0, sizeof b); CHECK(!pipe(never) && !v_pager_open(&p, 10, 3, 10, 0)); v_read(&p, pipes[0], 0, b, 4, 0); v_read(&p, never[0], 0, b + 4, 4, 1); CHECK(p.loading == 2 && !pthread_create(&t, NULL, finish_read, NULL)); /* a layer waits for its own experts, not for a guess */
+        v_filled(&p, want, 2); CHECK(!memcmp(b, "abcd", 4) && !p.busy[0] && p.busy[1] == 1 && p.loading == 1 && p.inflight == 1 && !pthread_join(t, NULL)); CHECK(write(never[1], "ab", 2) == 2); want[0] = 1; v_filled(&p, want, 1); CHECK(strstr(p.err, "2 of 4") && !p.inflight && !p.loading); v_pager_close(&p); close(never[0]); close(never[1]); }
+    r = v_new(); CHECK(!v_pager_open(&r->io, 10, 3, 10, 0) && !posix_memalign((void **)&r->pages, 4096, 4096)); void *pages = r->pages; v_read(&r->io, pipes[0], 0, pages, 4, -1); v_enter(&r->io, 0); ring = r->io.fd; r->io.fd = 1 << 20;
     pthread_mutex_lock(&r->mu); v_fail(r, "stop"); CHECK(v_leave(r) == EIO && r->io.inflight == 1 && r->io.stuck && r->lost && r->io.map && r->pages == pages); /* the kernel may still write: everything stays */
     double t0 = v_ms(); CHECK(linfer_vulkan_accept(r, 1) == EIO && v_ms() - t0 < 1000); r->io.fd = ring; finish_read(NULL); usleep(100000); CHECK(!memcmp(pages, "abcd", 4) && linfer_vulkan_close(r) == EIO); r = NULL; /* later calls do not wait again */
-    /* Live ring stalled read + ahead=1: v_drain times out without dead fd, and v_release never signals go while reads stay in flight. */
-    r = v_new(); CHECK(!v_pager_open(&r->io, 10, 3) && !posix_memalign((void **)&r->pages, 4096, 4096)); r->io.stop = &r->stop; pages = r->pages;
-    r->dv = (VkDevice)64; r->ahead = r->held = 1; is_set = 0; v_read(&r->io, pipes[0], 0, pages, 4, 0);
-    pthread_mutex_lock(&r->mu); v_fail(r, "stop"); t0 = v_ms();
-    CHECK(v_leave(r) == EIO && v_ms() - t0 < VDRAIN_MS + 1500 && r->io.inflight == 1 && !r->io.dead && r->io.stuck && r->lost && !is_set);
-    finish_read(NULL); usleep(100000); r->dv = NULL; CHECK(!memcmp(pages, "abcd", 4) && linfer_vulkan_close(r) == EIO); r = NULL; close(pipes[0]); close(pipes[1]);
+    /* Live ring stalled read + guard stop + ahead=1: v_filled unblocks on stop, v_drain bounds at VDRAIN_MS, go stays unset. */
+    { int want = 0; r = v_new(); CHECK(!v_pager_open(&r->io, 10, 3, 10, 0) && !posix_memalign((void **)&r->pages, 4096, 4096)); r->io.stop = &r->stop; pages = r->pages;
+        r->dv = (VkDevice)64; r->ahead = r->held = 1; is_set = 0; r->stop = "memory pressure"; v_read(&r->io, pipes[0], 0, pages, 4, 0);
+        t0 = v_ms(); v_filled(&r->io, &want, 1); pthread_mutex_lock(&r->mu); v_check_stop(r);
+        CHECK(v_leave(r) == EIO && v_ms() - t0 < VDRAIN_MS + 1500 && r->io.inflight == 1 && !r->io.dead && r->io.stuck && r->lost && !is_set);
+        finish_read(NULL); usleep(100000); r->dv = NULL; CHECK(!memcmp(pages, "abcd", 4) && linfer_vulkan_close(r) == EIO); r = NULL; }
+    close(pipes[0]); close(pipes[1]);
 }
 static char said[176]; static int answered;
 static void *ask(void *p) { linfer_vulkan_why(p, said, sizeof said); __atomic_store_n(&answered, 1, __ATOMIC_RELEASE); return NULL; }
@@ -214,12 +231,24 @@ static void loader(void) { /* repacked bytes and an unaligned vector, against th
     int fd = open("data", O_RDWR | O_CREAT | O_TRUNC, 0600); CHECK(fd >= 0 && write(fd, f, sizeof f) == (ssize_t)sizeof f); r = v_new(); r->mfd = fd; r->t = calloc(3, sizeof *r->t); r->nt = 3; r->W[0].p = w;
     r->t[0] = (VTensor){ .fmt = 3, .rows = 64, .cols = 128, .off = 4112, .bytes = N, .w = 0 }; r->t[1] = (VTensor){ .fmt = 6, .rows = 1, .cols = 100, .off = 16000, .bytes = 400, .w = 1024 }; r->t[2] = (VTensor){ .fmt = 1, .w = VNONE }; v_loader(r); CHECK(!r->load_failed && !memcmp(w + 16384, f + 16000, 400));
     for (int t = 0; t < 2; ++t) for (int row = 0; row < 64; ++row) for (int i = 0; i < 64; ++i) { const uint8_t *s = f + 4112 + 4224 * t + 64 * row; int v = 0, h = i / 32, b = i % 32 / 8, k = i % 8; for (int p = 0; p < 8; ++p) v |= (s[8 * p + i / 8] >> k & 1) << p; CHECK(w[4224 * t + 64 * row + 4 * (k + 8 * h) + b] == v); }
+    static uint8_t o[4224], d[VST]; v_unplane(f + 4112, o); v_split(o, d); CHECK(!memcmp(d + 2048, f + 4112 + 4096, 128)); /* split tile: both halves in 4-bit order, bound of the dropped nibbles */
+    for (int row = 0; row < 64; ++row) { double e = 0; for (int i = 0; i < 64; ++i) { const uint8_t *q = f + 4112 + 64 * row; int v = 0; for (int p = 0; p < 8; ++p) v |= (q[8 * p + i / 8] >> (i % 8) & 1) << p;
+            const int n = 32 * row + i / 2, sh = 4 * (i & 1); CHECK((d[n] >> sh & 15) == v >> 4 && (d[2240 + n] >> sh & 15) == (v & 15)); e += ((v & 15) - 7.5) * ((v & 15) - 7.5); }
+        const int u = d[2176 + row], n = (int)(4 * e); CHECK(u * u * 14400 >= n * 65025 && (u - 1) * (u - 1) * 14400 < n * 65025); }
+    for (int x = 0; x < 256; ++x) { memset(o, x, 4096); v_split(o, d); const int n = 64 * (2 * (x & 15) - 15) * (2 * (x & 15) - 15), u = d[2176]; CHECK(u * u * 14400 >= n * 65025 && (u - 1) * (u - 1) * 14400 < n * 65025 && (u == 255) == (n == 14400)); } /* never below the norm, also at its maximum */
+    { static uint8_t w8[VPIECES]; LinferVulkan g; memset(&g, 0, sizeof g); for (int c = 0; c < VPIECES; ++c) g.W[c].p = w8; VTensor h = { .cols = VH, .w = 0 }, q = { .cols = VHW, .w = 100 }; const uint64_t per = VPIECE / (32 * VST);
+        CHECK(per == 488 && v_tile(&g, &h, 33) == w8 + 33 * VST && v_tile(&g, &h, per * 32 - 1) == w8 + (per * 32 - 1) * VST && v_tile(&g, &h, per * 32) == w8 && v_tile(&g, &h, 2 * per * 32 + 5) == w8 + 5 * VST && v_tile(&g, &q, 129) == w8 + 1600 + 129 * VST); }
     r->t[1].off = sizeof f - 64; r->next_tensor = 0; v_loader(r); CHECK(r->load_failed); CHECK(!linfer_vulkan_close(r)); r = NULL;
+    /* Extra malformed b.*.mhc.down with cols < 64 under guess=1 never enters split loader or divides by zero. */
+    r = v_new(); r->mfd = open("data", O_RDONLY); CHECK(r->mfd >= 0); r->guess = 1; r->t = calloc(1, sizeof *r->t); r->nt = 1; r->W[0].p = w;
+    strcpy(r->t[0].name, "b.99.mhc.down"); r->t[0].fmt = 3; r->t[0].rows = 1; r->t[0].cols = 16; r->t[0].bytes = 4224;
+    CHECK(!v_place(r) && !r->t[0].split); v_loader(r); CHECK(!r->load_failed && !linfer_vulkan_close(r)); r = NULL;
 }
 static void sessions(void) {
     int32_t p[150], next[VSTEP], d, c[9]; float q; for (int i = 0; i < 150; ++i) p[i] = 10 + i;
     fresh(0, 700); reply[0] = 500; CHECK(linfer_vulkan_verify(r, p, 1, next, NULL) == EINVAL && strstr(r->bad, "no prompt") && !submits);
     CHECK(!linfer_vulkan_prefill(r, p, 150, 1, next) && next[0] == 500 && r->len == 150 && r->npend == 0 && r->mtpos == 149);
+    CHECK(scanned == 2 * VVOCAB); /* chunks of 32 and 22 tokens are recorded; both scan every row once */
     CHECK(submits == 5 * 41 + 5 && seen[0].pos == 0 && seen[42].pos == 32 && seen[4 * 42].pos == 128 && seen[4 * 42 + 41].pos == 128 && r->hist[149] == 159); /* chunks of 32, 32, 32, 32 and 22, each with the drafter's warm-up */
     reply[0] = 501; CHECK(!linfer_vulkan_draft(r, 500, &d, &q) && d == 501 && q == .75f && seen[nseen - 1].pos == 149); CHECK(!linfer_vulkan_draft(r, 501, &d, &q) && seen[nseen - 1].pos == 150);
     c[0] = 500; c[1] = 501; c[2] = 502; reply[1] = 600; reply[2] = 601; CHECK(!linfer_vulkan_verify(r, c, 3, next, NULL) && next[1] == 600 && next[2] == 601 && seen[nseen - 1].pos == 150 && !seen[nseen - 1].np);
@@ -228,7 +257,7 @@ static void sessions(void) {
     c[0] = 600; CHECK(!linfer_vulkan_verify(r, c, 1, next, NULL) && seen[nseen - 1].pos == 152 && seen[nseen - 1].np == 2 && r->hist[152] == 600 && r->hist[151] == 501 && !linfer_vulkan_accept(r, 1)); /* the place of a rejected token is reused */
     int32_t t = 601; CHECK(!linfer_vulkan_verify(r, &t, 1, next, NULL)); uint64_t x2 = 601ull * r->mult[0] ^ 600ull * r->mult[1], x3 = x2 ^ 501ull * r->mult[2]; CHECK(r->erow[0][3] == x2 % r->vs[3] + r->vo[3] && r->erow[0][9] == x3 % r->vs[9] + r->vo[9] && !linfer_vulkan_accept(r, 1));
     int cmds = commands, flushes = 0, pos = r->len; nan_routes = 1; /* 16 pending updates force one flush; a program is recorded once; NaN logits still route */
-    for (int i = 0; i < 60; ++i) { CHECK(!linfer_vulkan_verify(r, &t, 1, next, NULL)); Seen s = seen[nseen - 1]; CHECK(s.pos == pos + i && s.np <= VPEND && s.flush == (s.np == VPEND)); flushes += s.flush; CHECK(!linfer_vulkan_accept(r, 1)); for (int k = 0; k < VTK; ++k) CHECK(r->hi[r->h_sel + 2 * k] < VBANKS && r->hi[r->h_sel + 2 * k + 1] < VSLOTS * (VEX / 8)); }
+    for (int i = 0; i < 60; ++i) { CHECK(!linfer_vulkan_verify(r, &t, 1, next, NULL)); Seen s = seen[nseen - 1]; CHECK(s.pos == pos + i && s.np <= VPEND && s.flush == (s.np == VPEND)); flushes += s.flush; CHECK(!linfer_vulkan_accept(r, 1)); for (int k = 0; k < VTK; ++k) { const uint32_t *o = r->hi + r->h_sel + 2 * k; CHECK(o[0] < VBANKS && ((uint64_t)o[1] + v_xsize(3) / 8) * 8 <= r->E[o[0]].n); } }
     CHECK(flushes >= 3 && commands == cmds); nan_routes = 0;
     int before = submits; /* refused requests submit nothing and the session goes on */
 #define REFUSED(call, text) CHECK((call) == EINVAL && strstr(r->bad, text) && submits == before && !r->err[0])
@@ -248,20 +277,36 @@ static void sessions(void) {
     for (int i = 0; i < 50 && !__atomic_load_n(&r->stop, __ATOMIC_ACQUIRE); ++i) usleep(100000);
     CHECK(r->stop); usleep(300000); CHECK(live && !r->err[0] && !v_leave(r));
     int gone = 0; for (int i = 0; i < 50 && !gone; ++i) { usleep(100000); pthread_mutex_lock(&r->mu); gone = !r->dv; pthread_mutex_unlock(&r->mu); } CHECK(gone && !live && strstr(r->err, "1850")); /* no further call is needed */
+    file = "mixed"; experts[0] = experts[1] = 0; fresh(1, 700); CHECK(r->io.extra == VDRAFTX && r->io.nslot == (int)(((700ull << 20) - VDRAFTX * v_xsize(3)) / v_xsize(2)) && r->l[3].m.up.bits == 4 && r->fin.up.bits == 4 && r->mix.up.bits == 8 && r->l[VLAYERS].a.up.bits == 8);
+    CHECK(!linfer_vulkan_prefill(r, p, 40, 1, next) && experts[0] == 2 * 2 * 40 && !experts[1]); /* two chunk sizes, 40 layers, two products */
+    for (int i = 0; i < 40; ++i) { CHECK(!linfer_vulkan_draft(r, 500, &d, &q) && !linfer_vulkan_draft(r, d, &d, &q)); uint32_t *o = r->hi + r->h_sel; for (int k = 0; k < VTK; ++k) CHECK(o[2 * k] == VBANKS - 1 && ((uint64_t)o[2 * k + 1] * 8 + v_xsize(3)) <= r->E[VBANKS - 1].n); /* the drafter's own slots */
+        CHECK(!linfer_vulkan_verify(r, c, 3, next, NULL) && !linfer_vulkan_accept(r, 1)); for (int k = 0; k < 3 * VTK; ++k) CHECK(o[2 * k] < VBANKS - 1 && ((uint64_t)o[2 * k + 1] * 8 + v_xsize(2)) <= r->E[o[2 * k]].n); }
+    CHECK(experts[1]); fresh(1, VMAX_MIB); CHECK(r->io.nslot == (VBANKS - 1) * 151); file = "model";
     ahead = 1; fresh(1, 700); CHECK(!linfer_vulkan_prefill(r, p, 40, 1, next)); before = submits; for (int i = 0; i < 3; ++i) CHECK(!linfer_vulkan_verify(r, &t, 1, next, NULL) && !linfer_vulkan_accept(r, 1) && !r->held && !is_set); CHECK(submits == before + 3 * 41); /* queue-ahead: every waiting layer is released */
     for (int at = 1; at <= 41; at += 8) { fail_submit = at; CHECK(linfer_vulkan_verify(r, &t, 1, next, NULL) == EIO && strstr(r->err, "-2") && !live && !waiting); fresh(1, 700); CHECK(!linfer_vulkan_prefill(r, p, 3, 0, next)); } /* also when a step breaks off */
-    { int n = live; fail_submit = 5; fail_set_event = 1; CHECK(linfer_vulkan_verify(r, &t, 1, next, NULL) == EIO && r->lost && live == n); fail_set_event = 0; r->lost = 0; v_release(r); CHECK(!live && !waiting); CHECK(!linfer_vulkan_close(r)); r = NULL; } /* failed vkSetEvent skips WaitIdle and keeps memory */
+    { int n = live; fail_submit = 5; fail_set_event = 1; CHECK(linfer_vulkan_verify(r, &t, 1, next, NULL) == EIO && r->lost && live == n); fail_set_event = 0; r->lost = 0; v_release(r); CHECK(!live && !waiting); CHECK(!linfer_vulkan_close(r)); r = NULL; } /* failed vkSetEvent skips WaitIdle */
     ahead = 0;
+    for (int i = 0; i < 4; ++i) { ahead = i & 1; guess = 1; file = i & 2 ? "mixed" : "model"; fresh(1, 700); CHECK(!linfer_vulkan_prefill(r, p, 40, 1, next) && !r->io.guesses && v_find(r, "b.1.mhc.down", "")->split && !v_find(r, "b.0.mhc.down", "")->split); /* prefetch: verify steps only */
+        for (int k = 0; k < 40; ++k) { nan_routes = k & 1; CHECK(!linfer_vulkan_draft(r, 500, &d, &q) && !linfer_vulkan_verify(r, c, 1 + k % 8, next, NULL) && !linfer_vulkan_accept(r, 1)); } nan_routes = 0; CHECK(r->io.guesses > 20 && r->io.guesses < r->io.misses);
+        r->io.epoch += 2; v_drain(&r->io); for (int j = 0; j < 2 * VSTEP * VNE; ++j) r->hf[r->h_gl + j] = (float)(j % VNE); int miss, s = r->io.slot_of[5 * VNE + 250]; if (s < 0) s = v_lookup(&r->io, 5 * VNE + 250, &miss); /* the order of the wanted experts */
+        for (int j = 0; j < VTK; ++j) for (int m = 0; m < 2; ++m) { const int key = (5 + m) * VNE + 255 - j; if (key != 5 * VNE + 250 && r->io.slot_of[key] >= 0) { r->io.key_of[r->io.slot_of[key]] = -1; r->io.slot_of[key] = -1; } }
+        v_guesses(r, 5, 2); CHECK(r->nwant == 2 * 7 + 2 * VNEXT && r->want[0] == 5 * VNE + 255 && r->want[1] == r->want[0] && r->want[13] == 5 * VNE + 248 && r->want[14] == 6 * VNE + 255 && r->want[25] == 6 * VNE + 250); CHECK(r->io.next[r->io.nslot + r->io.extra] == s);
+        r->io.loading = 2; v_prefetch(r); CHECK(!r->iwant); r->io.loading = 1; v_prefetch(r); CHECK(r->iwant && r->io.slot_of[5 * VNE + 255] >= 0); v_drain(&r->io); r->io.loading = 0; while (r->iwant < r->nwant) v_prefetch(r); v_drain(&r->io); CHECK(!r->io.loading && !r->io.err[0]); v_guesses(r, VLAYERS - 1, 1); CHECK(r->nwant <= VTK);
+        fail_submit = 9; CHECK(linfer_vulkan_verify(r, c, 3, next, NULL) == EIO && strstr(r->err, "-2") && !live && !waiting); }
+    ahead = guess = 0; file = "model";
     fresh(0, VMIN_MIB); CHECK(!linfer_vulkan_prefill(r, p, 3, 0, next)); int n = live; lost_event = 1; CHECK(linfer_vulkan_verify(r, &t, 1, next, NULL) == EIO && strstr(r->err, "60 s") && r->lost && live == n); /* a lost device keeps its memory: the GPU may still use it */
     r->lost = 0; v_release(r); CHECK(!live); CHECK(!linfer_vulkan_close(r)); r = NULL;
 }
 static void refusals(void) { /* open: files, shapes, driver, options */
     float *rope = calloc((VMAXPOS + 64) * 64, 4); CHECK(rope);
-#define OPEN_FAILS(text, ...) do { CHECK(linfer_vulkan_open(&r, __VA_ARGS__) == EIO && strstr(r->err, text)); CHECK(!linfer_vulkan_close(r)); r = NULL; } while (0)
+#define OPEN_FAILS(text, ...) do { CHECK(linfer_vulkan_open(&r, __VA_ARGS__, 0) == EIO && strstr(r->err, text)); CHECK(!linfer_vulkan_close(r)); r = NULL; } while (0)
     OPEN_FAILS("model:", "absent", "engram", rope, 1024, "x", "off", 0); OPEN_FAILS("Engram", "model", "absent", rope, 1024, "x", "off", 0); OPEN_FAILS("384", "model", "engram", rope, 100, "x", "off", 0); OPEN_FAILS("384", "model", "engram", rope, 4096, "x", "off", 0);
     OPEN_FAILS("no guard", "model", "engram", rope, 1024, "x", NULL, 0); OPEN_FAILS("missing", "model", "engram", rope, 1024, "x", "no-feed", 0); OPEN_FAILS("Vulkan library", "model", "engram", rope, 1024, "./absent.so", "off", 0); OPEN_FAILS("not a Vulkan library", "model", "engram", rope, 1024, "libm.so.6", "off", 0); OPEN_FAILS("too short", "model", "table", rope, 1024, "x", "off", 0);
     static const char *names[] = { "tok_embd", "lm_head", "hc_mix.down", "b.0.ahc.up", "b.7.mhc.inj", "b.3.sa.q", "b.4.dn.qkv", "b.39.moe.exp_gu", "b.12.moe.exp_dn", "mtp.l.moe.gate", "mtp.fc_hid", "b.1.ple.v_proj" };
     for (size_t i = 0; i < sizeof names / sizeof *names; ++i) { model("bad", names[i]); r = v_new(); CHECK(v_open_files(r, "bad", "engram", 0) && strstr(r->err, names[i])); CHECK(!linfer_vulkan_close(r)); r = NULL; }
+    mixed = 1; model("bad", "b.3.mhc.up"); r = v_new(); CHECK(v_open_files(r, "bad", "engram", 0) && strstr(r->err, "b.3.mhc.up")); CHECK(!linfer_vulkan_close(r)); mixed = 0; /* the same width in every layer of the backbone */
+    r = v_new(); CHECK(!v_open_files(r, "mixed", "engram", 0)); VTensor *t = v_find(r, "b.5.moe.exp_gu", ""), *t2 = v_find(r, "b.5.moe.exp_dn", ""); t->fmt = t2->fmt = 1; r->sused = r->hused = 0; CHECK(v_layers(r) && strstr(r->err, "layer 5: experts at 3 bits")); CHECK(!linfer_vulkan_close(r));
+    for (int had = 0; had <= 128; had += 32) { r = v_new(); CHECK(!v_open_files(r, "model", "engram", 0)); v_find(r, "tok_embd", "")->had = had; r->sused = r->hused = 0; const int bad = v_layers(r) != 0; CHECK(bad == (had % 64 || had > 64) && (!bad || strstr(r->err, "tok_embd"))); CHECK(!linfer_vulkan_close(r)); }
     r = v_new(); hidden = "vkCmdDispatch"; CHECK(v_device(r, entry) && strstr(r->err, "vkCmdDispatch")); hidden = NULL; CHECK(!linfer_vulkan_close(r) && !live); r = v_new(); r->ahead = foreign = 1; CHECK(v_device(r, entry) && strstr(r->err, "only on Mesa")); foreign = 0; CHECK(!linfer_vulkan_close(r) && !live);
 #define DEVICE(text, spars) do { r = v_new(); if (*text) CHECK(v_device(r, entry) && strstr(r->err, text)); else CHECK(!v_device(r, entry) && r->sparse == spars); CHECK(!linfer_vulkan_close(r) && !live); } while (0)
     family = VK_QUEUE_GRAPHICS_BIT; DEVICE("no compute queue", 0); family = 7 | VK_QUEUE_SPARSE_BINDING_BIT; group_x = 256; DEVICE("too low", 0); group_x = 1024; group_y = 16; DEVICE("too low", 0); group_y = 1024;
@@ -271,6 +316,6 @@ static void refusals(void) { /* open: files, shapes, driver, options */
 }
 int main(void) {
     CHECK(!table(0)); for (int i = 1; i <= 12; ++i) CHECK(table(i));
-    guards(); routes(); pager(); stuck_reads(); reasons(); loader(); model("model", NULL); LinferVulkan h; memset(&h, 0, sizeof h); uint64_t rows = v_hash_tables(&h); int fd = open("engram", O_RDWR | O_CREAT | O_TRUNC, 0600); CHECK(fd >= 0 && !ftruncate(fd, (off_t)((rows + 59) / 60 * 4096))); close(fd);
+    guards(); routes(); pager(); stuck_reads(); reasons(); loader(); model("model", NULL); mixed = 1; model("mixed", NULL); mixed = 0; LinferVulkan h; memset(&h, 0, sizeof h); uint64_t rows = v_hash_tables(&h); int fd = open("engram", O_RDWR | O_CREAT | O_TRUNC, 0600); CHECK(fd >= 0 && !ftruncate(fd, (off_t)((rows + 59) / 60 * 4096))); close(fd);
     refusals(); sessions(); printf("vulkan resident host: ok, %d dispatches checked\n", dispatches); return 0;
 }

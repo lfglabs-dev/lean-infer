@@ -7,13 +7,17 @@ import subprocess
 import sys
 import tempfile
 
-SHA256 = "fd83ba7fbead85dbb223555bacad277d82b8d6a129f32ca8a13988f299bc6dd7"
-# The order is the order of VKernel in resident.h, followed by gemm[bits][segments][tokens].
-KERNELS = ["quant", "hnorm", "siluq", "hmix", "swiglu", "inject", "delta", "kv", "attn", "expert", "moeout",
-           "loadh", "plegate", "pleout", "bcast", "argmax", "copy"]
-MODULES = [(k, [f"-DK_{k.upper()}"] + (["-DSEG=4"] if k == "expert" else [])) for k in KERNELS]
+SHA256 = "fa53d0a0dd5baec0015dd39e058cd3d88684e1a6bb78df9afdcce341dbc4b21f"
+# The order is the order of VKernel in resident.h, followed by gemm[bits][segments][tokens],
+# split[all, high nibbles][segments][tokens] and hscan[tokens].
+KERNELS = ["quant", "hnorm", "siluq", "hmix", "swiglu", "inject", "delta", "kv", "attn", "expert2", "expert3", "moeout",
+           "loadh", "plegate", "pleout", "bcast", "argmax", "copy", "hprep", "hthr", "hlist", "hexact", "hpick"]
+MODULES = [(k, ["-DK_EXPERT", "-DSEG=4", f"-DXB={k[6:]}u"] if k.startswith("expert") else [f"-DK_{k.upper()}"]) for k in KERNELS]
 MODULES += [(f"gemm_{b}_{s}_{n}", ["-DK_GEMM", f"-DBITS={b}", f"-DSEG={s}", f"-DNT={n}"])
             for b in (4, 8) for s in (1, 4, 8) for n in (1, 2, 3, 4, 8)]
+MODULES += [(f"split_{h}_{s}_{n}", ["-DK_GEMM", "-DBITS=4", f"-DHALF={h}", f"-DSEG={s}", f"-DNT={n}"])
+            for h in (1, 2) for s in (1, 8) for n in (1, 2, 3, 4, 8)]
+MODULES += [(f"hscan_{n}", ["-DK_HSCAN", f"-DNT={n}"]) for n in (1, 2, 3, 4, 8)]
 
 
 def embed(directory):

@@ -41,7 +41,15 @@ layout(local_size_x=64,local_size_y=SEG) in;
 #if SEG>1
 shared float sh[SEG][64][NT];
 #endif
+// HALF 0: tiles as in the file. Split tiles (268 vectors) hold the high nibbles and scales first: HALF 1 reads all, HALF 2 only the high nibbles
+#ifndef HALF
+#define HALF 0
+#endif
+#if HALF
+const uint RV=2u, TS=268u;
+#else
 const uint RV=BITS==4?2u:4u, TS=64u*RV+8u;
+#endif
 void main(){
   uint r=gl_LocalInvocationID.x, seg=gl_LocalInvocationID.y, rt=gl_WorkGroupID.x, G=p[2], row=rt*64u+r, m0=gl_WorkGroupID.y*NT;
   float acc[NT]; uint qb[NT]; float off=uintBitsToFloat(p[9]);
@@ -49,6 +57,12 @@ void main(){
   uint t=p[0]+(rt*G+seg)*TS, sw=64u*RV+(r>>3);
   if(row<p[1]) for(uint g=seg;g<G;g+=SEG,t+=TS*SEG){
     float k=half_at(w[t+sw],r&7u);
+#if HALF==2
+    k*=16.;
+#endif
+#if HALF==1
+    uvec4 la=w[t+140u+2u*r], lb=w[t+141u+2u*r], la1=(la>>4)&M4, lb1=(lb>>4)&M4; la&=M4; lb&=M4;
+#endif
 #if BITS==4
     uvec4 a=w[t+2u*r], b=w[t+2u*r+1u], a1=(a>>4)&M4, b1=(b>>4)&M4; a&=M4; b&=M4;
 #else
@@ -56,6 +70,9 @@ void main(){
 #endif
     [[unroll]] for(uint m=0;m<NT;m++){ uint q=qb[m]+g*9u; const uint o=BITS==4?4u:0u;
       int d=d4(a,rv[q+o])+d4(a1,rv[q+o+1u])+d4(b,rv[q+o+2u])+d4(b1,rv[q+o+3u]);
+#if HALF==1
+      d=16*d+d4(la,rv[q+4u])+d4(la1,rv[q+5u])+d4(lb,rv[q+6u])+d4(lb1,rv[q+7u]);
+#endif
       uvec4 z=rv[q+8u]; acc[m]=fma(k*uintBitsToFloat(z.x),fma(off,float(int(z.y)),float(d)),acc[m]); }
   }
 #if SEG>1
@@ -121,9 +138,9 @@ void main(){ uint t=gl_LocalInvocationIndex, st=gl_WorkGroupID.x; float z=0.; ui
   [[unroll]] for(uint i=0u;i<8u;i++){v[i]=v[i]*inv*(1.+wf[ww+i]); if(o!=~0u) s[o+i]=v[i];}
   if(p[4]!=~0u){ if(p[5]!=0u) rotate(gl_LocalInvocationID.y,gl_LocalInvocationID.x); quantize(gl_LocalInvocationID.y,gl_LocalInvocationID.x,p[4]+(st*32u+gl_LocalInvocationID.y)*9u,true);} }
 #endif
-#ifdef K_SILUQ  // p: x(256 per token), q
+#ifdef K_SILUQ  // p: x(256 per token), q, rot
 void main(){ uint t=gl_LocalInvocationID.x,g=gl_LocalInvocationID.y,m=gl_WorkGroupID.x;
-  [[unroll]] for(uint i=0u;i<8u;i++){float a=s[p[0]+m*256u+g*64u+8u*t+i]*.25; v[i]=a*sigm(a);} quantize(g,t,p[1]+(m*4u+g)*9u,true); }
+  [[unroll]] for(uint i=0u;i<8u;i++){float a=s[p[0]+m*256u+g*64u+8u*t+i]*.25; v[i]=a*sigm(a);} if(p[2]!=0u) rotate(g,t); quantize(g,t,p[1]+(m*4u+g)*9u,true); }
 #endif
 #ifdef K_HMIX   // p: nr, up, plain(~0), rot(~0)
 void main(){ uint t=gl_LocalInvocationID.x,g=gl_LocalInvocationID.y,m=gl_WorkGroupID.x;
@@ -189,14 +206,15 @@ void main(){ uint hq=gl_WorkGroupID.x,m=gl_WorkGroupID.y,i=gl_LocalInvocationID.
   float inv=1./ss[0],acc=0.; for(uint b=0u;b<L;b++) acc+=sc[b]*ls[p[3]+(b*2u+hk)*256u+i]; s[p[4]+(m*16u+hq)*256u+i]=acc*inv*sigm(s[qr+256u+i]); }
 #endif
 
-#ifdef K_EXPERT // HQ3 expert tiles. p: rows, groups, q, per_hit, y, sel(host: chunk, uvec2 offset per hit), part offset(uvec2), hit0
+#ifdef K_EXPERT // expert tiles of XB = 2 or 3 bit planes. p: rows, groups, q, per_hit, y, sel(host: chunk, uvec2 offset per hit), part offset(uvec2), hit0
+const uint XT=64u*XB+16u; const float XO=XB==2u?-1.5:-4.; // tile in uvec2, offset of the codes
 layout(local_size_x=64,local_size_y=SEG) in; shared float sh[SEG][64];
-void main(){ uint r=gl_LocalInvocationID.x,seg=gl_LocalInvocationID.y,hit=gl_WorkGroupID.y,G=p[1],row=gl_WorkGroupID.x*64u+r; uint cb=hu[p[5]+2u*hit], t=hu[p[5]+2u*hit+1u]+p[6]+(gl_WorkGroupID.x*G+seg)*208u; float acc=0.;
+void main(){ uint r=gl_LocalInvocationID.x,seg=gl_LocalInvocationID.y,hit=gl_WorkGroupID.y,G=p[1],row=gl_WorkGroupID.x*64u+r; uint cb=hu[p[5]+2u*hit], t=hu[p[5]+2u*hit+1u]+p[6]+(gl_WorkGroupID.x*G+seg)*XT; float acc=0.;
   uint q=p[2]+(p[3]!=0u?hit:hit>>3)*G*9u+seg*9u; const uvec4 K0=uvec4(0,1,2,3),K1=uvec4(4,5,6,7),B=uvec4(0x01010101u);
-  for(uint g=seg;g<G;g+=SEG,t+=208u*SEG,q+=9u*SEG){ uvec2 a=ex[cb].e[t+3u*r],b=ex[cb].e[t+3u*r+1u],c=ex[cb].e[t+3u*r+2u]; uvec2 sw=ex[cb].e[t+192u+(r>>2)]; vec2 hf=unpackHalf2x16(sw[(r>>1)&1u]); float k=(r&1u)==0u?hf.x:hf.y; int d=0;
+  for(uint g=seg;g<G;g+=SEG,t+=XT*SEG,q+=9u*SEG){ uvec2 a=ex[cb].e[t+XB*r],b=ex[cb].e[t+XB*r+1u],c=XB==3u?ex[cb].e[t+XB*r+2u]:uvec2(0u); uvec2 sw=ex[cb].e[t+64u*XB+(r>>2)]; vec2 hf=unpackHalf2x16(sw[(r>>1)&1u]); float k=(r&1u)==0u?hf.x:hf.y; int d=0;
     [[unroll]] for(uint z=0u;z<2u;z++){uvec4 A=uvec4(a[z]),C=uvec4(b[z]),D=uvec4(c[z]);
       d+=d4(((A>>K0)&B)|(((C>>K0)&B)<<1)|(((D>>K0)&B)<<2),rv[q+2u*z]); d+=d4(((A>>K1)&B)|(((C>>K1)&B)<<1)|(((D>>K1)&B)<<2),rv[q+2u*z+1u]);}
-    uvec4 y=rv[q+8u]; acc=fma(k*uintBitsToFloat(y.x),fma(-4.,float(int(y.y)),float(d)),acc); }
+    uvec4 y=rv[q+8u]; acc=fma(k*uintBitsToFloat(y.x),fma(XO,float(int(y.y)),float(d)),acc); }
   sh[seg][r]=acc; barrier(); if(seg==0u){float a=0.; [[unroll]] for(uint i=0u;i<SEG;i++) a+=sh[i][r]; s[p[4]+hit*p[0]+row]=a;} }
 #endif
 #ifdef K_MOEOUT // p: hy, inj, sh, gate, ex, wt(host), M
@@ -221,10 +239,68 @@ void main(){ uint id=gl_GlobalInvocationID.x,m=id/HW,c=id%HW; if(m>=p[4]) return
 layout(local_size_x=64) in;
 void main(){ uint id=gl_GlobalInvocationID.x,m=id/H,i=id%H; if(m<p[2]) for(uint k=0u;k<HC;k++) s[p[0]+(m*HC+k)*H+i]+=s[p[1]+m*H+i]; }
 #endif
+// Exact argmax over a split HQ8 matrix of 32 groups. The scan scores a row with the high nibbles and bounds the rest:
+// |exact - coarse| <= sum over groups of |scale| |dropped nibbles| |x|. Only rows whose upper bound reaches the exact score of the best
+// coarse row can win; those are scored exactly. A row whose coarse score is not finite cannot be excluded, and NaN never wins, as in argmax.
+// Rounding: a score is 32 terms scale * integer (the integers are exact), so at most 34 roundings touch any term: the error is below 34u sum|term|,
+// with u = 2^-23 because Vulkan lets a device round toward zero. ub needs 34u for the coarse sum, 34u for the exact one, whose terms add up to at most
+// sum|coarse term| + bound, and 3u for its own additions; the threshold needs 2 * 34u + 2u. SLACK is 83u. The part that grows with the bound, and the
+// rounding of the bound itself (under 90u), are inside the two factors 1.0001 (839u each). p: w, rows, first row, q, M, ub, nrm, best(value; +8nb row), exact(value; +8nb row), thr(+8 row), list, args, V, out, pieces
+#if defined(K_HPREP)||defined(K_HSCAN)||defined(K_HTHR)||defined(K_HLIST)||defined(K_HEXACT)||defined(K_HPICK)
+#define NB (p[12]>>6)
+const uint HT=268u;
+const float SLACK=1e-5;
+bool usable(float x){return (floatBitsToUint(x)&0x7fffffffu)<=0x7149f2cau;} // |x| <= 1e30; on the bits, since a compiler may assume that no float is NaN
+bool is_nan(float x){return (floatBitsToUint(x)&0x7fffffffu)>0x7f800000u;}
+int hi4(uint t,uint r,uint q){uvec4 a=w[t+2u*r],b=w[t+2u*r+1u]; return d4(a&M4,rv[q+4u])+d4((a>>4)&M4,rv[q+5u])+d4(b&M4,rv[q+6u])+d4((b>>4)&M4,rv[q+7u]);}
+float exact(uint lr,uint m,out float mag){ uint t=p[0]+(lr>>6)*32u*HT,r=lr&63u,q=p[3]+m*288u; float acc=0.; mag=0.; // mag: sum of the absolute terms; the arithmetic of the HQ8 product
+  for(uint g=0u;g<32u;g++,t+=HT,q+=9u){int d=16*hi4(t,r,q)+hi4(t+140u,r,q); uvec4 z=rv[q+8u]; float k=half_at(w[t+128u+(r>>3)],r&7u)*uintBitsToFloat(z.x),i=fma(-128.,float(int(z.y)),float(d)); acc=fma(k,i,acc); mag+=abs(k*i);} return acc; }
+#endif
+#ifdef K_HPREP  // norms of the activation groups, empty lists
+layout(local_size_x=32) in;
+void main(){ uint g=gl_LocalInvocationID.x,m=gl_WorkGroupID.x,q=p[3]+(m*32u+g)*9u; int n=0; [[unroll]] for(uint i=4u;i<8u;i++){ivec4 a=ivec4(rv[q+i]); [[unroll]] for(uint j=0u;j<4u;j++) n+=dotPacked4x8EXT(a[j],a[j]);}
+  s[p[6]+m*32u+g]=uintBitsToFloat(rv[q+8u].x)*sqrt(float(n))*1.0001; if(g==0u) s[p[9]+m]=uintBitsToFloat(0xff800000u); if(m==0u&&g<p[14]){uint a=p[11]+4u*g; su[a]=0u; su[a+1u]=1u; su[a+2u]=1u; su[a+3u]=0u;} }
+#endif
+#ifdef K_HSCAN
+layout(local_size_x=64) in; shared float b_[64][NT]; shared uint i_[64][NT];
+void main(){ uint r=gl_LocalInvocationID.x,rt=gl_WorkGroupID.x,m0=gl_WorkGroupID.y*NT,M=p[4],t=p[0]+rt*32u*HT; float a[NT],e[NT],c[NT]; uint mi[NT]; [[unroll]] for(uint m=0u;m<NT;m++){a[m]=e[m]=c[m]=0.; mi[m]=min(m0+m,M-1u);}
+  const float ninf=uintBitsToFloat(0xff800000u),pinf=uintBitsToFloat(0x7f800000u);
+  for(uint g=0u;g<32u;g++,t+=HT){ float k=half_at(w[t+128u+(r>>3)],r&7u), rn=abs(k)*float((w[t+136u+(r>>4)][(r>>2)&3u]>>(8u*(r&3u)))&255u)*(60./255.);
+    uvec4 x=w[t+2u*r],y=w[t+2u*r+1u],x1=(x>>4)&M4,y1=(y>>4)&M4; x&=M4; y&=M4;
+    [[unroll]] for(uint m=0u;m<NT;m++){uint q=p[3]+(mi[m]*32u+g)*9u; int d=d4(x,rv[q+4u])+d4(x1,rv[q+5u])+d4(y,rv[q+6u])+d4(y1,rv[q+7u]); uvec4 z=rv[q+8u]; float v=k*uintBitsToFloat(z.x)*(float(16*d)-120.5*float(int(z.y))); a[m]+=v; c[m]+=abs(v); e[m]+=rn*s[p[6]+mi[m]*32u+g];} }
+  [[unroll]] for(uint m=0u;m<NT;m++){ float ub=a[m]+(e[m]*1.0001+c[m]*SLACK); if(m0+m<M) s[p[5]+(m0+m)*p[12]+p[2]+rt*64u+r]=usable(a[m])&&usable(ub)?ub:pinf; b_[r][m]=usable(a[m])?a[m]:ninf; i_[r][m]=p[2]+rt*64u+r; }
+  for(uint l=32u;l>0u;l>>=1){ barrier(); if(r<l) [[unroll]] for(uint m=0u;m<NT;m++) if(b_[r+l][m]>b_[r][m]){b_[r][m]=b_[r+l][m]; i_[r][m]=i_[r+l][m];} }
+  barrier(); if(r==0u) [[unroll]] for(uint m=0u;m<NT;m++) if(m0+m<M){uint o=(m0+m)*NB+(p[2]>>6)+rt; s[p[7]+o]=b_[0][m]; su[p[7]+8u*NB+o]=i_[0][m]; s[p[8]+o]=ninf; su[p[8]+8u*NB+o]=~0u;} }
+#endif
+#ifdef K_HTHR   // once per piece: the piece that holds a token's best coarse row scores it
+layout(local_size_x=256) in; shared float v[256]; shared uint ix[256];
+void main(){ const float ninf=uintBitsToFloat(0xff800000u); uint m=gl_WorkGroupID.x,t=gl_LocalInvocationID.x; float b=ninf; uint k=0u; for(uint i=t;i<NB;i+=256u){float x=s[p[7]+m*NB+i]; if(x>b){b=x;k=su[p[7]+(8u+m)*NB+i];}} v[t]=b; ix[t]=k; barrier();
+  for(uint l=128u;l>0u;l>>=1){if(t<l&&v[t+l]>v[t]){v[t]=v[t+l];ix[t]=ix[t+l];} barrier();}
+  if(t==0u&&ix[0]>=p[2]&&ix[0]<p[2]+p[1]) { float g,x=exact(ix[0]-p[2],m,g),y=x-g*SLACK; s[p[9]+m]=usable(x)&&usable(y)?y:ninf; } } // any row's score is a valid threshold; without a finite one no row is excluded
+#endif
+#ifdef K_HLIST  // rows that some token cannot exclude; the group count of the exact pass grows with every 64th
+layout(local_size_x=256) in;
+void main(){ uint r=gl_GlobalInvocationID.x; if(r>=p[1]) return; bool on=false; for(uint m=0u;m<p[4];m++) on=on||s[p[5]+m*p[12]+p[2]+r]>=s[p[9]+m]; if(!on) return;
+  uint i=atomicAdd(su[p[11]+3u],1u); su[p[10]+p[2]+i]=r; if((i&63u)==0u) atomicAdd(su[p[11]],1u); }
+#endif
+#ifdef K_HEXACT
+layout(local_size_x=64) in; shared float b_[64]; shared uint i_[64];
+void main(){ const float ninf=uintBitsToFloat(0xff800000u); uint r=gl_LocalInvocationID.x,wg=gl_WorkGroupID.x,i=wg*64u+r,n=su[p[11]+3u],lr=i<n?su[p[10]+p[2]+i]:0u;
+  for(uint m=0u;m<p[4];m++){ float g,x=i<n?exact(lr,m,g):0.; uint id=i<n&&!is_nan(x)?p[2]+lr:~0u; b_[r]=id!=~0u?x:ninf; i_[r]=id;
+    for(uint l=32u;l>0u;l>>=1){barrier(); if(r<l&&i_[r+l]!=~0u&&(i_[r]==~0u||b_[r+l]>b_[r]||(b_[r+l]==b_[r]&&i_[r+l]<i_[r]))){b_[r]=b_[r+l]; i_[r]=i_[r+l];}}
+    barrier(); if(r==0u){uint o=m*NB+(p[2]>>6)+wg; s[p[8]+o]=b_[0]; su[p[8]+8u*NB+o]=i_[0];} barrier(); } }
+#endif
+#ifdef K_HPICK  // ties go to the lowest row, as in argmax
+layout(local_size_x=256) in; shared float v[256]; shared uint ix[256];
+void main(){ const float ninf=uintBitsToFloat(0xff800000u); uint m=gl_WorkGroupID.x,t=gl_LocalInvocationID.x; float b=ninf; uint k=~0u;
+  for(uint i=t;i<NB;i+=256u){uint y=su[p[8]+(8u+m)*NB+i]; if(y!=~0u){float x=s[p[8]+m*NB+i]; if(k==~0u||x>b||(x==b&&y<k)){b=x;k=y;}}} v[t]=b; ix[t]=k; barrier();
+  for(uint l=128u;l>0u;l>>=1){if(t<l&&ix[t+l]!=~0u&&(ix[t]==~0u||v[t+l]>v[t]||(v[t+l]==v[t]&&ix[t+l]<ix[t]))){v[t]=v[t+l];ix[t]=ix[t+l];} barrier();} if(t==0u) hu[p[13]+2u*m]=ix[0]==~0u?0u:ix[0]; } // row 0 if every logit is NaN
+#endif
 #ifdef K_ARGMAX // p: lg, V, out(host: id, prob or nll per row), mode(1 prob, 2 nll), targets(host)
 layout(local_size_x=512) in; shared float v[512]; shared uint ix[512];
-void main(){ uint m=gl_WorkGroupID.x,t=gl_LocalInvocationID.x,V=p[1]; float b=-1e30; uint bi=0u; for(uint i=t;i<V;i+=512u){float x=s[p[0]+m*V+i]; if(x>b){b=x;bi=i;}} v[t]=b; ix[t]=bi; barrier();
-  for(uint l=256u;l>0u;l>>=1){if(t<l&&(v[t+l]>v[t]||(v[t+l]==v[t]&&ix[t+l]<ix[t]))){v[t]=v[t+l];ix[t]=ix[t+l];} barrier();} if(t==0u) hu[p[2]+2u*m]=ix[0]; if(p[3]==0u) return;
+void main(){ const float ninf=uintBitsToFloat(0xff800000u); uint m=gl_WorkGroupID.x,t=gl_LocalInvocationID.x,V=p[1]; float b=ninf; uint bi=~0u;
+  for(uint i=t;i<V;i+=512u){float x=s[p[0]+m*V+i]; if((floatBitsToUint(x)&0x7fffffffu)<=0x7f800000u&&(bi==~0u||x>b||(x==b&&i<bi))){b=x;bi=i;}} v[t]=b; ix[t]=bi; barrier();
+  for(uint l=256u;l>0u;l>>=1){if(t<l&&ix[t+l]!=~0u&&(ix[t]==~0u||v[t+l]>v[t]||(v[t+l]==v[t]&&ix[t+l]<ix[t]))){v[t]=v[t+l];ix[t]=ix[t+l];} barrier();} if(t==0u) hu[p[2]+2u*m]=ix[0]==~0u?0u:ix[0]; if(p[3]==0u) return;
   float top=v[0],a=0.; barrier(); for(uint i=t;i<V;i+=512u) a+=exp(s[p[0]+m*V+i]-top); v[t]=a; barrier(); for(uint l=256u;l>0u;l>>=1){if(t<l) v[t]+=v[t+l]; barrier();} if(t==0u) h[p[2]+2u*m+1u]=p[3]==1u?1./v[0]:top-s[p[0]+m*V+hu[p[4]+m]]+log(v[0]); }
 #endif
 #ifdef K_COPY   // p: src, dst, n (state to state)
