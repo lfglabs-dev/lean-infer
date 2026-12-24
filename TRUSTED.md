@@ -28,7 +28,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 ## Hexagon v79 CDSP FastRPC Skeleton & Closed 8-Leaf Micro-Kernels
 
-`c/linfer_cdsp_skel.c`, 1299 lines, fnv1a64=0xb6a2323bcb91adda
+`c/linfer_cdsp_skel.c`, 1301 lines, fnv1a64=0x9637c14abd7e6396
 `c/hexagon_skel.lds`, 25 lines, fnv1a64=0x91fb632686a07ea4
 
 - **Does:** Freestanding Hexagon v79 (`hexagon-unknown-none-elf`, `-mcpu=hexagonv79 -mhvx -mhvx-length=128b`)
@@ -354,7 +354,7 @@ before any launch. Lean decides which drafts are accepted. See
 
 `vulkan/resident.comp`, 309 lines, fnv1a64=0x4cdaf1084577c2c0
 `vulkan/resident.h`, 689 lines, fnv1a64=0x162a109b3fb65cf4
-`vulkan/pager.h`, 136 lines, fnv1a64=0x8fd323c388e40d80
+`vulkan/pager.h`, 152 lines, fnv1a64=0xe945275f0f065395
 `vulkan/guard.h`, 80 lines, fnv1a64=0xc212826ae0db5db0
 `vulkan/embed.py`, 55 lines, fnv1a64=0xf058e200bfa809fe
 `tests/vulkan_resident.c`, 321 lines, fnv1a64=0xdb2b8159b35b0109

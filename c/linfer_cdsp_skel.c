@@ -259,13 +259,15 @@ static int hmx_v79_probe_and_bench(uint32_t iters, uint32_t *out, size_t out_wor
     int urc = compute_resource_hmx_unlock(ctx);
     uint32_t exact_5c00 = 0u;
     for (uint32_t i = 0; i < 1024u; i++) if (dst[i] == 0x5C00u) exact_5c00++;
+    uint32_t s0 = ((uint32_t)dst[0] << 16) | dst[1];
+    uint32_t s1 = ((uint32_t)dst[512] << 16) | dst[1023];
     int rrc = compute_resource_release(ctx);
     out[2] = exact_5c00; /* expected 1024 of 1024 elements == 256.0 (0x5C00) */
     out[3] = iters;
     out[4] = (uint32_t)((t1 - t0) & 0xFFFFFFFFu);
     out[5] = (uint32_t)((t1 - t0) >> 32);
-    out[6] = ((uint32_t)dst[0] << 16) | dst[1];
-    out[7] = ((uint32_t)dst[512] << 16) | dst[1023];
+    out[6] = s0;
+    out[7] = s1;
     out[8] = vtcm_sz;
     __atomic_add_fetch(&g_hmx_calls, iters, __ATOMIC_RELAXED);
     if (urc != 0) { out[1] = 5u; out[9] = (uint32_t)urc; return -12; }
