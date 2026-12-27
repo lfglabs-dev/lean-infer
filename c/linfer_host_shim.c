@@ -3237,6 +3237,7 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
 #include "../cuda/share.h"
 #include "../cuda/cohere_asr.h"
 #include "../cuda/qwen35_ocr.h"
+#include "../cuda/qwen3_tei.h"
 #endif
 #ifdef LINFER_ENABLE_VULKAN
 #include "../vulkan/resident.h"
@@ -3704,6 +3705,322 @@ LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_run(
     linfer_qwen35_ocr_free_result(&res);
     return lean_io_result_mk_ok(out);
 }
+
+static LinferTeiSession *g_qwen3_tei = NULL;
+static pthread_mutex_t g_qwen3_tei_open_mu = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    char *data;
+    size_t len, cap;
+    int oom;
+} TeiStrBuf;
+
+static int tei_sb_reserve(TeiStrBuf *b, size_t add) {
+    if (b->oom) return -1;
+    if (b->len + add + 1u <= b->cap) return 0;
+    size_t nc = b->cap ? b->cap * 2u : 4096u;
+    while (nc < b->len + add + 1u) nc *= 2u;
+    char *np = (char *)realloc(b->data, nc);
+    if (!np) { b->oom = 1; return -1; }
+    b->data = np;
+    b->cap = nc;
+    return 0;
+}
+
+static void tei_sb_append(TeiStrBuf *b, const char *s, size_t n) {
+    if (n == 0 || tei_sb_reserve(b, n) != 0) return;
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+}
+
+static void tei_sb_cstr(TeiStrBuf *b, const char *s) {
+    tei_sb_append(b, s, strlen(s));
+}
+
+static void tei_sb_char(TeiStrBuf *b, char c) {
+    tei_sb_append(b, &c, 1u);
+}
+
+static void tei_sb_json_escaped(TeiStrBuf *b, const char *s, size_t n) {
+    static const char k_hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"') tei_sb_append(b, "\\\"", 2u);
+        else if (c == '\\') tei_sb_append(b, "\\\\", 2u);
+        else if (c == '\n') tei_sb_append(b, "\\n", 2u);
+        else if (c == '\r') tei_sb_append(b, "\\r", 2u);
+        else if (c == '\t') tei_sb_append(b, "\\t", 2u);
+        else if (c == '\b') tei_sb_append(b, "\\b", 2u);
+        else if (c == '\f') tei_sb_append(b, "\\f", 2u);
+        else if (c < 0x20u) {
+            char u[6] = { '\\', 'u', '0', '0', k_hex[c >> 4], k_hex[c & 15u] };
+            tei_sb_append(b, u, 6u);
+        } else {
+            tei_sb_char(b, (char)c);
+        }
+    }
+}
+
+static void tei_sb_float(TeiStrBuf *b, float v) {
+    if (!isfinite(v)) v = 0.0f;
+    char tmp[48];
+    int n = snprintf(tmp, sizeof(tmp), "%.8g", (double)v);
+    if (n > 0) tei_sb_append(b, tmp, (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1u);
+    else tei_sb_char(b, '0');
+}
+
+static void tei_sb_base64(TeiStrBuf *b, const uint8_t *src, size_t n) {
+    static const char k_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t out_n = ((n + 2u) / 3u) * 4u;
+    if (tei_sb_reserve(b, out_n) != 0) return;
+    char *dst = b->data + b->len;
+    size_t o = 0, i = 0;
+    for (; i + 3u <= n; i += 3u) {
+        uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1u] << 8) | (uint32_t)src[i + 2u];
+        dst[o++] = k_b64[(v >> 18) & 63u];
+        dst[o++] = k_b64[(v >> 12) & 63u];
+        dst[o++] = k_b64[(v >> 6) & 63u];
+        dst[o++] = k_b64[v & 63u];
+    }
+    if (i < n) {
+        uint32_t v = (uint32_t)src[i] << 16;
+        if (i + 1u < n) v |= (uint32_t)src[i + 1u] << 8;
+        dst[o++] = k_b64[(v >> 18) & 63u];
+        dst[o++] = k_b64[(v >> 12) & 63u];
+        dst[o++] = (i + 1u < n) ? k_b64[(v >> 6) & 63u] : '=';
+        dst[o++] = '=';
+    }
+    b->len += o;
+    b->data[b->len] = '\0';
+}
+
+static int tei_unpack_docs(
+    const uint8_t *buf, size_t sz,
+    const char ***out_ptrs, size_t **out_lens, int *out_n
+) {
+    if (sz < 4u) return EINVAL;
+    uint32_t n = 0;
+    memcpy(&n, buf, 4u);
+    if (n > 4096u) return EINVAL;
+    *out_n = (int)n;
+    if (n == 0u) { *out_ptrs = NULL; *out_lens = NULL; return 0; }
+    const char **ptrs = (const char **)malloc((size_t)n * sizeof(char *));
+    size_t *lens = (size_t *)malloc((size_t)n * sizeof(size_t));
+    if (!ptrs || !lens) { free((void *)ptrs); free(lens); return ENOMEM; }
+    size_t cur = 4u;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (cur + 4u > sz) { free((void *)ptrs); free(lens); return EINVAL; }
+        uint32_t sl = 0;
+        memcpy(&sl, buf + cur, 4u);
+        cur += 4u;
+        if (cur + (size_t)sl > sz) { free((void *)ptrs); free(lens); return EINVAL; }
+        ptrs[i] = (const char *)(buf + cur);
+        lens[i] = (size_t)sl;
+        cur += (size_t)sl;
+    }
+    if (cur != sz) { free((void *)ptrs); free(lens); return EINVAL; }
+    *out_ptrs = ptrs;
+    *out_lens = lens;
+    return 0;
+}
+
+typedef struct {
+    int index;
+    float score;
+} TeiRankedItem;
+
+static int tei_cmp_ranked_desc(const void *a, const void *b) {
+    const TeiRankedItem *x = (const TeiRankedItem *)a;
+    const TeiRankedItem *y = (const TeiRankedItem *)b;
+    if (x->score > y->score) return -1;
+    if (x->score < y->score) return 1;
+    return (x->index < y->index) ? -1 : (x->index > y->index ? 1 : 0);
+}
+
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_open(b_lean_obj_arg ltei_path) {
+    const char *lp = lean_string_cstr(ltei_path);
+    if (strlen(lp) + 1 != lean_string_size(ltei_path))
+        return linfer_err("qwen3 tei open: NUL in path", EINVAL);
+    pthread_mutex_lock(&g_qwen3_tei_open_mu);
+    if (g_qwen3_tei != NULL) {
+        pthread_mutex_unlock(&g_qwen3_tei_open_mu);
+        return linfer_err("qwen3 tei session already open", EBUSY);
+    }
+    int rc = linfer_qwen3_tei_open(&g_qwen3_tei, lp);
+    pthread_mutex_unlock(&g_qwen3_tei_open_mu);
+    return rc ? linfer_err("qwen3 tei open", rc) : lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_close(uint32_t tag) {
+    (void)tag;
+    pthread_mutex_lock(&g_qwen3_tei_open_mu);
+    if (g_qwen3_tei != NULL) {
+        linfer_qwen3_tei_close(g_qwen3_tei);
+        g_qwen3_tei = NULL;
+    }
+    pthread_mutex_unlock(&g_qwen3_tei_open_mu);
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_rerank(
+    b_lean_obj_arg query, b_lean_obj_arg instruction, b_lean_obj_arg docs_packed,
+    uint32_t max_len, uint32_t raw_scores, uint32_t return_text, uint32_t top_n
+) {
+    if (!g_qwen3_tei) return linfer_err("qwen3 tei not open", EINVAL);
+    if (!lean_is_sarray(docs_packed)) return linfer_err("qwen3 tei docs_packed is not ByteArray", EINVAL);
+    const char *qp = lean_string_cstr(query);
+    size_t qlen = lean_string_size(query) > 0 ? lean_string_size(query) - 1u : 0u;
+    const char *ip = lean_string_cstr(instruction);
+    size_t ilen = lean_string_size(instruction) > 0 ? lean_string_size(instruction) - 1u : 0u;
+
+    const char **docs = NULL;
+    size_t *dlens = NULL;
+    int n_docs = 0;
+    int rc = tei_unpack_docs(lean_sarray_cptr(docs_packed), lean_sarray_size(docs_packed), &docs, &dlens, &n_docs);
+    if (rc != 0) return linfer_err("qwen3 tei unpack docs", rc);
+    if (n_docs == 0) {
+        lean_object *empty_out = lean_alloc_sarray(1, 2u, 2u);
+        memcpy(lean_sarray_cptr(empty_out), "[]", 2u);
+        return lean_io_result_mk_ok(empty_out);
+    }
+
+    float *scores = (float *)malloc((size_t)n_docs * sizeof(float));
+    TeiRankedItem *items = (TeiRankedItem *)malloc((size_t)n_docs * sizeof(TeiRankedItem));
+    if (!scores || !items) {
+        free(scores); free(items); free((void *)docs); free(dlens);
+        return linfer_err("qwen3 tei rerank alloc", ENOMEM);
+    }
+    int tot_toks = 0;
+    rc = linfer_qwen3_tei_rerank(
+        g_qwen3_tei, qp, qlen, ilen > 0 ? ip : NULL, ilen,
+        docs, dlens, n_docs, (int)max_len, raw_scores != 0 ? 1 : 0, scores, &tot_toks
+    );
+    if (rc != 0) {
+        free(scores); free(items); free((void *)docs); free(dlens);
+        return linfer_err("qwen3 tei rerank", rc);
+    }
+    for (int i = 0; i < n_docs; ++i) {
+        items[i].index = i;
+        items[i].score = isfinite(scores[i]) ? scores[i] : 0.0f;
+    }
+    qsort(items, (size_t)n_docs, sizeof(TeiRankedItem), tei_cmp_ranked_desc);
+    int limit = (top_n > 0u && (int)top_n < n_docs) ? (int)top_n : n_docs;
+
+    TeiStrBuf sb = { NULL, 0u, 0u, 0 };
+    tei_sb_char(&sb, '[');
+    char hdr_buf[64];
+    for (int i = 0; i < limit; ++i) {
+        if (i > 0) tei_sb_char(&sb, ',');
+        int idx = items[i].index;
+        int hn = snprintf(hdr_buf, sizeof(hdr_buf), "{\"index\":%d,\"score\":", idx);
+        if (hn > 0) tei_sb_append(&sb, hdr_buf, (size_t)hn);
+        tei_sb_float(&sb, items[i].score);
+        if (return_text != 0) {
+            tei_sb_cstr(&sb, ",\"text\":\"");
+            tei_sb_json_escaped(&sb, docs[idx], dlens[idx]);
+            tei_sb_char(&sb, '"');
+        }
+        tei_sb_char(&sb, '}');
+    }
+    tei_sb_char(&sb, ']');
+    free(scores); free(items); free((void *)docs); free(dlens);
+    if (sb.oom || !sb.data) { free(sb.data); return linfer_err("qwen3 tei rerank json oom", ENOMEM); }
+    lean_object *out = lean_alloc_sarray(1, sb.len, sb.len);
+    memcpy(lean_sarray_cptr(out), sb.data, sb.len);
+    free(sb.data);
+    return lean_io_result_mk_ok(out);
+}
+
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_embed(
+    b_lean_obj_arg docs_packed, b_lean_obj_arg model_name,
+    uint32_t max_len, uint32_t normalize, uint32_t out_format
+) {
+    if (!g_qwen3_tei) return linfer_err("qwen3 tei not open", EINVAL);
+    if (!lean_is_sarray(docs_packed)) return linfer_err("qwen3 tei docs_packed is not ByteArray", EINVAL);
+    const char *mname = lean_string_cstr(model_name);
+    size_t mlen = lean_string_size(model_name) > 0 ? lean_string_size(model_name) - 1u : 0u;
+
+    const char **docs = NULL;
+    size_t *dlens = NULL;
+    int n_docs = 0;
+    int rc = tei_unpack_docs(lean_sarray_cptr(docs_packed), lean_sarray_size(docs_packed), &docs, &dlens, &n_docs);
+    if (rc != 0) return linfer_err("qwen3 tei unpack embed docs", rc);
+    if (n_docs <= 0) {
+        free((void *)docs); free(dlens);
+        return linfer_err("qwen3 tei embed requires at least 1 input", EINVAL);
+    }
+
+    float *embs = (float *)malloc((size_t)n_docs * LTEI_H * sizeof(float));
+    if (!embs) {
+        free((void *)docs); free(dlens);
+        return linfer_err("qwen3 tei embed alloc", ENOMEM);
+    }
+    int tot_toks = 0;
+    rc = linfer_qwen3_tei_embed(
+        g_qwen3_tei, docs, dlens, n_docs,
+        (int)max_len, normalize != 0 ? 1 : 0, embs, &tot_toks
+    );
+    free((void *)docs);
+    free(dlens);
+    if (rc != 0) {
+        free(embs);
+        return linfer_err("qwen3 tei embed", rc);
+    }
+
+    TeiStrBuf sb = { NULL, 0u, 0u, 0 };
+    if (out_format == 2u) {
+        // TEI `/embed` wire format: `[[f0, f1, ...], ...]`
+        tei_sb_reserve(&sb, (size_t)n_docs * LTEI_H * 12u + 32u);
+        tei_sb_char(&sb, '[');
+        for (int i = 0; i < n_docs; ++i) {
+            if (i > 0) tei_sb_char(&sb, ',');
+            tei_sb_char(&sb, '[');
+            const float *row = embs + (size_t)i * LTEI_H;
+            for (int d = 0; d < LTEI_H; ++d) {
+                if (d > 0) tei_sb_char(&sb, ',');
+                tei_sb_float(&sb, row[d]);
+            }
+            tei_sb_char(&sb, ']');
+        }
+        tei_sb_char(&sb, ']');
+    } else {
+        // OpenAI `/v1/embeddings` wire format (out_format == 0 -> float array, out_format == 1 -> base64)
+        tei_sb_reserve(&sb, (size_t)n_docs * (out_format == 1u ? 5600u : LTEI_H * 12u) + 256u);
+        tei_sb_cstr(&sb, "{\"object\":\"list\",\"data\":[");
+        char idx_buf[80];
+        for (int i = 0; i < n_docs; ++i) {
+            if (i > 0) tei_sb_char(&sb, ',');
+            const float *row = embs + (size_t)i * LTEI_H;
+            if (out_format == 1u) {
+                int hn = snprintf(idx_buf, sizeof(idx_buf), "{\"object\":\"embedding\",\"index\":%d,\"embedding\":\"", i);
+                if (hn > 0) tei_sb_append(&sb, idx_buf, (size_t)hn);
+                tei_sb_base64(&sb, (const uint8_t *)row, (size_t)LTEI_H * sizeof(float));
+                tei_sb_cstr(&sb, "\"}");
+            } else {
+                int hn = snprintf(idx_buf, sizeof(idx_buf), "{\"object\":\"embedding\",\"index\":%d,\"embedding\":[", i);
+                if (hn > 0) tei_sb_append(&sb, idx_buf, (size_t)hn);
+                for (int d = 0; d < LTEI_H; ++d) {
+                    if (d > 0) tei_sb_char(&sb, ',');
+                    tei_sb_float(&sb, row[d]);
+                }
+                tei_sb_cstr(&sb, "]}");
+            }
+        }
+        tei_sb_cstr(&sb, "],\"model\":\"");
+        if (mlen > 0) tei_sb_json_escaped(&sb, mname, mlen);
+        else tei_sb_cstr(&sb, "Qwen/Qwen3-Embedding-0.6B");
+        char usage_buf[128];
+        int un = snprintf(usage_buf, sizeof(usage_buf), "\",\"usage\":{\"prompt_tokens\":%d,\"total_tokens\":%d}}", tot_toks, tot_toks);
+        if (un > 0) tei_sb_append(&sb, usage_buf, (size_t)un);
+    }
+    free(embs);
+    if (sb.oom || !sb.data) { free(sb.data); return linfer_err("qwen3 tei embed json oom", ENOMEM); }
+    lean_object *out = lean_alloc_sarray(1, sb.len, sb.len);
+    memcpy(lean_sarray_cptr(out), sb.data, sb.len);
+    free(sb.data);
+    return lean_io_result_mk_ok(out);
+}
 #else
 LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_open(b_lean_obj_arg path) { (void)path; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
 LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_close(uint32_t tag) { (void)tag; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
@@ -3712,6 +4029,10 @@ LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_open(b_lean_obj_arg locr_path
 LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_close(uint32_t tag) { (void)tag; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
 LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_reload_lora(b_lean_obj_arg lora_path, uint32_t force) { (void)lora_path; (void)force; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
 LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_run(b_lean_obj_arg img, uint32_t max_tokens, uint32_t max_edge, b_lean_obj_arg lora_override, uint32_t stream_fd) { (void)img; (void)max_tokens; (void)max_edge; (void)lora_override; (void)stream_fd; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_open(b_lean_obj_arg ltei_path) { (void)ltei_path; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_close(uint32_t tag) { (void)tag; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_rerank(b_lean_obj_arg query, b_lean_obj_arg instruction, b_lean_obj_arg docs_packed, uint32_t max_len, uint32_t raw_scores, uint32_t return_text, uint32_t top_n) { (void)query; (void)instruction; (void)docs_packed; (void)max_len; (void)raw_scores; (void)return_text; (void)top_n; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_embed(b_lean_obj_arg docs_packed, b_lean_obj_arg model_name, uint32_t max_len, uint32_t normalize, uint32_t out_format) { (void)docs_packed; (void)model_name; (void)max_len; (void)normalize; (void)out_format; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
 #endif
 #else
 static lean_obj_res resident_absent(void) { return linfer_err("built without a resident engine (-KlinferCuda=1, -KlinferVulkan=1)", ENOTSUP); }
@@ -3737,4 +4058,8 @@ LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_open(b_lean_obj_arg locr_path
 LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_close(uint32_t tag) { (void)tag; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_reload_lora(b_lean_obj_arg lora_path, uint32_t force) { (void)lora_path; (void)force; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_run(b_lean_obj_arg img, uint32_t max_tokens, uint32_t max_edge, b_lean_obj_arg lora_override, uint32_t stream_fd) { (void)img; (void)max_tokens; (void)max_edge; (void)lora_override; (void)stream_fd; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_open(b_lean_obj_arg ltei_path) { (void)ltei_path; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_close(uint32_t tag) { (void)tag; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_rerank(b_lean_obj_arg query, b_lean_obj_arg instruction, b_lean_obj_arg docs_packed, uint32_t max_len, uint32_t raw_scores, uint32_t return_text, uint32_t top_n) { (void)query; (void)instruction; (void)docs_packed; (void)max_len; (void)raw_scores; (void)return_text; (void)top_n; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_embed(b_lean_obj_arg docs_packed, b_lean_obj_arg model_name, uint32_t max_len, uint32_t normalize, uint32_t out_format) { (void)docs_packed; (void)model_name; (void)max_len; (void)normalize; (void)out_format; return resident_absent(); }
 #endif

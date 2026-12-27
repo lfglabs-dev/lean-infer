@@ -34,6 +34,11 @@ MODULES = [
       b"k_ocr_sa_decode_m", b"k_ocr_lora_down", b"k_ocr_lora_up", b"k_ocr_vit_apply_lora",
       b"k_ocr_mtp_concat_norm_fwht64", b"k_ocr_mtp_top2_part", b"k_ocr_mtp_pick", b"k_ocr_argmax_pick",
       b"k_ocr_tree_compact"], (b"9.0", b"sm_121a")),
+    ("qwen3_tei.cu", "321db72a59d14972b9879fbdac7982ab69f039e9bcc67720ad9d328fc31b0e46", "linfer_qwen3_tei_ptx",
+     ["--cuda-gpu-arch=sm_90", "-Xclang", "-target-feature", "-Xclang", "+ptx80", "-ffp-contract=off", "-std=c++17"],
+     [b"k_tei_repack_nvfp4", b"k_tei_rmsnorm_fwht64", b"k_tei_fwht64", b"k_tei_swiglu_fwht64",
+      b"k_tei_gemm_omma64", b"k_tei_gemm_dp4a_4", b"k_tei_qk_norm_rope", b"k_tei_varlen_causal_attn",
+      b"k_tei_pool_head"], (b"9.0", b"sm_121a")),
 ]
 
 

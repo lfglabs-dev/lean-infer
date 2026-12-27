@@ -59,6 +59,7 @@ def defaultCdspUri : String :=
 def usage : String :=
   "Usage: linfer-serve [--host H] [--port N] [--mtp-width W] [--parallel N] [--prefix-entries N] [--max-requests N] " ++
   "[--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH] [--engram PATH] " ++
+  "[--asr-model PATH] [--ocr-model PATH [--vit-model PATH] [--lora-adapter PATH]] [--tei-model PATH] " ++
   "[--paged-moe | --page-expert-banks] [--preload-limit-mib N [--expert-cache-mib N]] " ++
   "[--op-profile NEW_FILE] [--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N] [--ppl-trace NEW_DIR]] " ++
   "[--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]\n" ++
@@ -133,6 +134,9 @@ def main (args : List String) : IO UInt32 := do
     | .ok v => pure v
     | .error msg => IO.eprintln msg; return 1
   let loraAdapterPath? ← match optStringArg args "--lora-adapter" with
+    | .ok v => pure v
+    | .error msg => IO.eprintln msg; return 1
+  let teiModelPath? ← match optStringArg args "--tei-model" with
     | .ok v => pure v
     | .error msg => IO.eprintln msg; return 1
   let pplPath? ← match optStringArg args "--ppl-eval" with
@@ -213,8 +217,8 @@ def main (args : List String) : IO UInt32 := do
     IO.eprintln "[linfer-serve] mtp-width must be between 1 and 8"; return 1
   if parallel < 1 || parallel > 64 then
     IO.eprintln "[linfer-serve] parallel must be between 1 and 64"; return 1
-  if parallel > 1 && ((modelPath?.isNone && asrModelPath?.isNone && ocrModelPath?.isNone) || maxReq > 0 || pplPath?.isSome || tuneOut?.isSome) then
-    IO.eprintln "[linfer-serve] --parallel requires --model, --asr-model, or --ocr-model and excludes --max-requests, --ppl-eval and --tune-out"; return 1
+  if parallel > 1 && ((modelPath?.isNone && asrModelPath?.isNone && ocrModelPath?.isNone && teiModelPath?.isNone) || maxReq > 0 || pplPath?.isSome || tuneOut?.isSome) then
+    IO.eprintln "[linfer-serve] --parallel requires --model, --asr-model, --ocr-model, or --tei-model and excludes --max-requests, --ppl-eval and --tune-out"; return 1
   if (pplPath?.isSome || tuneOut?.isSome) && modelPath?.isNone then
     IO.eprintln "[linfer-serve] --ppl-eval / --tune-out requires --model"; return 1
 
@@ -278,6 +282,14 @@ def main (args : List String) : IO UInt32 := do
         IO.println s!"[linfer-serve] loaded LightOnOCR-3-4B persistent OCR engine ({op})"
         pure true
 
+    let teiReady ← match teiModelPath? with
+      | none => pure false
+      | some tp =>
+        IO.println s!"[linfer-serve] loading tei_model={tp}"
+        teiOpen tp
+        IO.println s!"[linfer-serve] loaded Qwen3-0.6B shared TEI Embeddings + Reranker engine ({tp})"
+        pure true
+
     try
       if let some pplPath := pplPath? then
         let some rt := rt? | return 1
@@ -319,13 +331,15 @@ def main (args : List String) : IO UInt32 := do
         if !(rt?.any (·.resident)) then
           IO.eprintln "[linfer-serve] --parallel requires LINFER_RESIDENT=cuda"; return 1
         residentChats parallel.toUInt32
-      IO.println s!"[linfer-serve] {host}:{port} model={serveModelId} mtp_width={width} model_ready={rt?.isSome || asrReady || ocrReady} asr_ready={asrReady} ocr_ready={ocrReady}"
+      IO.println s!"[linfer-serve] {host}:{port} model={serveModelId} mtp_width={width} model_ready={rt?.isSome || asrReady || ocrReady || teiReady} asr_ready={asrReady} ocr_ready={ocrReady} tei_ready={teiReady}"
       let bound ← serveBound host port.toUInt16
-        { prefixEntries := entries, mtpWidth := width, cdspProbe := probe?, tokenizer := tok?, runtime := rt?, asrReady := asrReady, ocrReady := ocrReady, parallel := parallel } maxReq
+        { prefixEntries := entries, mtpWidth := width, cdspProbe := probe?, tokenizer := tok?, runtime := rt?, asrReady := asrReady, ocrReady := ocrReady, teiReady := teiReady, parallel := parallel } maxReq
       IO.println s!"[linfer-serve] served on {bound}"
       saveProfile
       return 0
     finally
+      if teiReady then
+        try teiClose 0 catch _ => pure ()
       if ocrReady then
         try ocrClose 0 catch _ => pure ()
       if asrReady then

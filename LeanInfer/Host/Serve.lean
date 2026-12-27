@@ -123,6 +123,7 @@ structure ServerConfig where
   runtime : Option Qwen4Runtime := none
   asrReady : Bool := false
   ocrReady : Bool := false
+  teiReady : Bool := false
   /-- Completions that may run at the same time. More than one needs the CUDA session. -/
   parallel : Nat := 1
   deriving Inhabited
@@ -152,9 +153,11 @@ def healthJsonWithTelemetry (cfg : ServerConfig) (tl : LiveTelemetry) : String :
     ",\"hvx_units\":" ++ toString hvx ++
     ",\"vtcm_mb\":" ++ toString vtcm ++
     ",\"tokenizer_ready\":" ++ (if cfg.tokenizer.isSome then "true" else "false") ++
-    ",\"model_ready\":" ++ (if cfg.runtime.isSome || cfg.asrReady || cfg.ocrReady then "true" else "false") ++
+    ",\"model_ready\":" ++ (if cfg.runtime.isSome || cfg.asrReady || cfg.ocrReady || cfg.teiReady then "true" else "false") ++
     ",\"asr_ready\":" ++ (if cfg.asrReady then "true" else "false") ++
     ",\"ocr_ready\":" ++ (if cfg.ocrReady then "true" else "false") ++
+    ",\"tei_ready\":" ++ (if cfg.teiReady then "true" else "false") ++
+    (if cfg.teiReady then ",\"model_id\":\"tomaarsen/Qwen3-Reranker-0.6B-seq-cls\",\"device\":\"cuda\"" else "") ++
     ",\"state\":\"" ++ jsonEscape tl.state ++
     "\",\"phase\":\"" ++ jsonEscape tl.phase ++
     "\",\"tok_s\":" ++ formatTenthsJson tl.tokPerSecTenths ++
@@ -166,8 +169,11 @@ def healthJson (cfg : ServerConfig) : String :=
 def modelsJsonFor (cfg : ServerConfig) : String :=
   let asrExtra := if cfg.asrReady then ["cohere-transcribe", "cohere-transcribe-2.0"] else []
   let ocrExtra := if cfg.ocrReady then ["lighton-ocr-3-4b", "LightOnOCR-3-4B", "thomas-handwriting-specialist"] else []
+  let teiExtra := if cfg.teiReady then
+    ["Qwen3-Embedding-0.6B", "Qwen/Qwen3-Embedding-0.6B", "Qwen3-Reranker-0.6B-seq-cls", "tomaarsen/Qwen3-Reranker-0.6B-seq-cls"]
+  else []
   "{\"object\":\"list\",\"data\":[" ++
-    joinComma ((serveModelId :: (serveAliases ++ asrExtra ++ ocrExtra)).map modelObject) ++ "]}"
+    joinComma ((serveModelId :: (serveAliases ++ asrExtra ++ ocrExtra ++ teiExtra)).map modelObject) ++ "]}"
 
 def modelsJson : String :=
   modelsJsonFor { prefixEntries := 0 }
@@ -928,6 +934,349 @@ private def formatOcrChatCompletionJson (pkt : OcrDecodedPacket) : String :=
   ",\"lora_active\":" ++ (if pkt.loraActive then "true" else "false") ++
   ",\"lora_name\":\"" ++ jsonEscape pkt.loraName ++ "\"}}"
 
+/-! TEI (`/info`, `/rerank`, `/embed`) and OpenAI (`/v1/embeddings`) HTTP handlers for shared Qwen3-0.6B. -/
+
+private def teiSkipWs (b : ByteArray) (idx : Nat) : Nat := Id.run do
+  let mut i := idx
+  while i < b.size do
+    let c := b.get! i
+    if c == 32 || c == 9 || c == 10 || c == 13 then
+      i := i + 1
+    else
+      break
+  return i
+
+private def teiHexDigit? (c : UInt8) : Option Nat :=
+  if 48 ≤ c && c ≤ 57 then some (c.toNat - 48)
+  else if 97 ≤ c && c ≤ 102 then some (c.toNat - 87)
+  else if 65 ≤ c && c ≤ 70 then some (c.toNat - 55)
+  else none
+
+private def teiPushUtf8Codepoint (out : ByteArray) (cp : Nat) : ByteArray :=
+  if cp < 0x80 then
+    out.push cp.toUInt8
+  else if cp < 0x800 then
+    (out.push (0xC0 + (cp >>> 6)).toUInt8).push (0x80 + (cp &&& 0x3F)).toUInt8
+  else if cp < 0x10000 then
+    ((out.push (0xE0 + (cp >>> 12)).toUInt8).push (0x80 + ((cp >>> 6) &&& 0x3F)).toUInt8).push
+      (0x80 + (cp &&& 0x3F)).toUInt8
+  else
+    (((out.push (0xF0 + (cp >>> 18)).toUInt8).push (0x80 + ((cp >>> 12) &&& 0x3F)).toUInt8).push
+      (0x80 + ((cp >>> 6) &&& 0x3F)).toUInt8).push (0x80 + (cp &&& 0x3F)).toUInt8
+
+private def teiParseHex4? (b : ByteArray) (i : Nat) : Option Nat := do
+  if i + 4 > b.size then none
+  let d0 ← teiHexDigit? (b.get! i)
+  let d1 ← teiHexDigit? (b.get! (i + 1))
+  let d2 ← teiHexDigit? (b.get! (i + 2))
+  let d3 ← teiHexDigit? (b.get! (i + 3))
+  some (((d0 * 16 + d1) * 16 + d2) * 16 + d3)
+
+private def teiParseJsonStringAt? (b : ByteArray) (idx : Nat) : Option (String × Nat) := Id.run do
+  let i0 := teiSkipWs b idx
+  if i0 ≥ b.size || b.get! i0 != 34 then return none
+  let mut i := i0 + 1
+  let mut out := ByteArray.empty
+  while i < b.size do
+    let c := b.get! i
+    if c == 34 then
+      return some (String.fromUTF8Lossy out, i + 1)
+    else if c == 92 then
+      if i + 1 ≥ b.size then return none
+      let e := b.get! (i + 1)
+      i := i + 2
+      if e == 34 then out := out.push 34
+      else if e == 92 then out := out.push 92
+      else if e == 47 then out := out.push 47
+      else if e == 98 then out := out.push 8
+      else if e == 102 then out := out.push 12
+      else if e == 110 then out := out.push 10
+      else if e == 114 then out := out.push 13
+      else if e == 116 then out := out.push 9
+      else if e == 117 then
+        let some u1 := teiParseHex4? b i | return none
+        i := i + 4
+        if 0xD800 ≤ u1 && u1 ≤ 0xDBFF && i + 6 ≤ b.size && b.get! i == 92 && b.get! (i + 1) == 117 then
+          if let some u2 := teiParseHex4? b (i + 2) then
+            if 0xDC00 ≤ u2 && u2 ≤ 0xDFFF then
+              i := i + 6
+              let cp := 0x10000 + ((u1 - 0xD800) <<< 10) + (u2 - 0xDC00)
+              out := teiPushUtf8Codepoint out cp
+            else
+              out := teiPushUtf8Codepoint out 0xFFFD
+          else
+            return none
+        else
+          out := teiPushUtf8Codepoint out u1
+      else
+        out := out.push e
+    else
+      out := out.push c
+      i := i + 1
+  return none
+
+private def teiSkipJsonValue? (b : ByteArray) (idx : Nat) : Option Nat := Id.run do
+  let i0 := teiSkipWs b idx
+  if i0 ≥ b.size then return none
+  let c0 := b.get! i0
+  if c0 == 34 then
+    match teiParseJsonStringAt? b i0 with
+    | some (_, nxt) => return some nxt
+    | none => return none
+  if c0 == 123 || c0 == 91 then
+    let mut depth : Nat := 1
+    let mut i := i0 + 1
+    while i < b.size && depth > 0 do
+      let c := b.get! i
+      if c == 34 then
+        match teiParseJsonStringAt? b i with
+        | some (_, nxt) => i := nxt
+        | none => return none
+      else if c == 123 || c == 91 then
+        depth := depth + 1
+        i := i + 1
+      else if c == 125 || c == 93 then
+        depth := depth - 1
+        i := i + 1
+      else
+        i := i + 1
+    if depth == 0 then return some i else return none
+  let mut i := i0
+  while i < b.size do
+    let c := b.get! i
+    if c == 44 || c == 125 || c == 93 || c == 32 || c == 9 || c == 10 || c == 13 then
+      break
+    i := i + 1
+  if i > i0 then return some i else return none
+
+/-- Locate the value byte-offset of a top-level field in a JSON object `{ ... }`.
+    Returns `Except.error` if the outer JSON object is malformed. -/
+private def teiTopLevelFields (b : ByteArray) : Except String (Array (String × Nat)) := Id.run do
+  let i0 := teiSkipWs b 0
+  if i0 ≥ b.size || b.get! i0 != 123 then
+    return .error "JSON object body required"
+  let mut i := teiSkipWs b (i0 + 1)
+  let mut out : Array (String × Nat) := #[]
+  if i < b.size && b.get! i == 125 then
+    let endIdx := teiSkipWs b (i + 1)
+    if endIdx == b.size then return .ok out else return .error "trailing bytes after JSON object"
+  let mut done := false
+  let mut steps : Nat := 0
+  while i < b.size && !done && steps ≤ b.size do
+    steps := steps + 1
+    let some (key, afterKey) := teiParseJsonStringAt? b i
+      | return .error "malformed JSON object key"
+    let colonIdx := teiSkipWs b afterKey
+    if colonIdx ≥ b.size || b.get! colonIdx != 58 then
+      return .error "expected ':' after JSON key"
+    let valIdx := teiSkipWs b (colonIdx + 1)
+    out := out.push (key, valIdx)
+    let some afterVal := teiSkipJsonValue? b valIdx
+      | return .error s!"malformed JSON value for '{key}'"
+    let sepIdx := teiSkipWs b afterVal
+    if sepIdx ≥ b.size then
+      return .error "unterminated JSON object"
+    let sep := b.get! sepIdx
+    if sep == 44 then
+      i := teiSkipWs b (sepIdx + 1)
+    else if sep == 125 then
+      let endIdx := teiSkipWs b (sepIdx + 1)
+      if endIdx != b.size then
+        return .error "trailing bytes after JSON object"
+      done := true
+    else
+      return .error "expected ',' or '}' in JSON object"
+  if done then return .ok out else return .error "unterminated JSON object"
+
+private def teiLookupField? (fields : Array (String × Nat)) (name : String) : Option Nat := Id.run do
+  for (k, v) in fields do
+    if k == name then return some v
+  return none
+
+private def teiMatchesLitAt (b : ByteArray) (idx : Nat) (lit : String) : Bool := Id.run do
+  let lb := lit.toUTF8
+  if idx + lb.size > b.size then return false
+  for k in [:lb.size] do
+    if b.get! (idx + k) != lb.get! k then return false
+  let nxt := idx + lb.size
+  if nxt == b.size then return true
+  let c := b.get! nxt
+  return c == 44 || c == 125 || c == 93 || c == 32 || c == 9 || c == 10 || c == 13
+
+private def teiParseBoolAt? (b : ByteArray) (idx : Nat) : Option Bool :=
+  let i := teiSkipWs b idx
+  if teiMatchesLitAt b i "true" then some true
+  else if teiMatchesLitAt b i "false" then some false
+  else none
+
+private def teiParseNatAt? (b : ByteArray) (idx : Nat) : Option Nat := Id.run do
+  let i0 := teiSkipWs b idx
+  if i0 ≥ b.size then return none
+  let mut i := i0
+  let mut acc : Nat := 0
+  while i < b.size do
+    let c := b.get! i
+    if 48 ≤ c && c ≤ 57 then
+      acc := acc * 10 + (c.toNat - 48)
+      i := i + 1
+    else
+      break
+  if i == i0 then return none
+  return some acc
+
+private def teiParseStringArrayAt? (b : ByteArray) (idx : Nat) : Option (Array String) := Id.run do
+  let i0 := teiSkipWs b idx
+  if i0 ≥ b.size || b.get! i0 != 91 then return none
+  let mut i := teiSkipWs b (i0 + 1)
+  let mut out : Array String := #[]
+  if i < b.size && b.get! i == 93 then
+    return some out
+  let mut steps : Nat := 0
+  while i < b.size && steps ≤ b.size do
+    steps := steps + 1
+    let some (s, afterS) := teiParseJsonStringAt? b i | return none
+    out := out.push s
+    let sepIdx := teiSkipWs b afterS
+    if sepIdx ≥ b.size then return none
+    let sep := b.get! sepIdx
+    if sep == 44 then
+      i := teiSkipWs b (sepIdx + 1)
+    else if sep == 93 then
+      return some out
+    else
+      return none
+  return none
+
+private def teiPushU32LE (ba : ByteArray) (v : UInt32) : ByteArray :=
+  (((ba.push (v &&& 0xFF).toUInt8).push ((v >>> 8) &&& 0xFF).toUInt8).push
+    ((v >>> 16) &&& 0xFF).toUInt8).push ((v >>> 24) &&& 0xFF).toUInt8
+
+private def teiPackStringArray (xs : Array String) : ByteArray := Id.run do
+  let mut out := teiPushU32LE ByteArray.empty xs.size.toUInt32
+  for s in xs do
+    let sb := s.toUTF8
+    out := teiPushU32LE out sb.size.toUInt32
+    out := out ++ sb
+  return out
+
+private def teiInfoJson : String :=
+  "{\"model_id\":\"tomaarsen/Qwen3-Reranker-0.6B-seq-cls\"," ++
+  "\"model_dtype\":\"nvfp4\"," ++
+  "\"model_type\":{\"reranker\":{}}," ++
+  "\"embedding_model_id\":\"Qwen/Qwen3-Embedding-0.6B\"," ++
+  "\"embedding_dim\":1024," ++
+  "\"max_input_length\":2048," ++
+  "\"device\":\"cuda\"}"
+
+private def runTeiInfoHttp (state : ServeState) : HttpResponse :=
+  if !state.teiReady then
+    HttpResponse.json 503 (errorJson "TEI model not loaded (--tei-model)")
+  else
+    HttpResponse.json 200 teiInfoJson
+
+private def runTeiRerankHttp (state : ServeState) (req : HttpRequest) : IO HttpResponse := do
+  if !state.teiReady then
+    return HttpResponse.json 503 (errorJson "TEI model not loaded (--tei-model)")
+  let raw := req.bodySlice.ba.extract req.bodySlice.off (req.bodySlice.off + req.bodySlice.len)
+  let fields ← match teiTopLevelFields raw with
+    | .ok fs => pure fs
+    | .error msg => return HttpResponse.json 400 (errorJson msg)
+  let some qIdx := teiLookupField? fields "query"
+    | return HttpResponse.json 400 (errorJson "'query' must be a string")
+  let some (query, _) := teiParseJsonStringAt? raw qIdx
+    | return HttpResponse.json 400 (errorJson "'query' must be a string")
+  let some tIdx := teiLookupField? fields "texts"
+    | return HttpResponse.json 400 (errorJson "'texts' must be a list of strings")
+  let some texts := teiParseStringArrayAt? raw tIdx
+    | return HttpResponse.json 400 (errorJson "'texts' must be a list of strings")
+  if texts.isEmpty then
+    return HttpResponse.json 200 "[]"
+  let truncate : Bool := match teiLookupField? fields "truncate" with
+    | some idx => (teiParseBoolAt? raw idx).getD true
+    | none => true
+  let returnText : Bool := match teiLookupField? fields "return_text" with
+    | some idx => (teiParseBoolAt? raw idx).getD false
+    | none => false
+  let rawScores : Bool := match teiLookupField? fields "raw_scores" with
+    | some idx => (teiParseBoolAt? raw idx).getD false
+    | none => false
+  let topN : Nat := match teiLookupField? fields "top_n" with
+    | some idx => (teiParseNatAt? raw idx).getD 0
+    | none => 0
+  let instruction : String ← match teiLookupField? fields "instruction" with
+    | none => pure ""
+    | some idx =>
+      if teiMatchesLitAt raw (teiSkipWs raw idx) "null" then
+        pure ""
+      else
+        match teiParseJsonStringAt? raw idx with
+        | some (inst, _) => pure inst
+        | none => return HttpResponse.json 400 (errorJson "'instruction' must be a string when provided")
+  let maxLen : UInt32 := if truncate then 1024 else 2048
+  let packed := teiPackStringArray texts
+  try
+    let jsonBytes ← teiRerank query instruction packed maxLen
+      (if rawScores then 1 else 0) (if returnText then 1 else 0) topN.toUInt32
+    return { status := 200, contentType := "application/json; charset=utf-8", body := jsonBytes }
+  catch e =>
+    return HttpResponse.json 500 (errorJson (toString e))
+
+private def runTeiEmbeddingsHttp (state : ServeState) (req : HttpRequest) (isTeiWire : Bool) : IO HttpResponse := do
+  if !state.teiReady then
+    return HttpResponse.json 503 (errorJson "TEI model not loaded (--tei-model)")
+  let raw := req.bodySlice.ba.extract req.bodySlice.off (req.bodySlice.off + req.bodySlice.len)
+  let fields ← match teiTopLevelFields raw with
+    | .ok fs => pure fs
+    | .error msg => return HttpResponse.json 400 (errorJson msg)
+  let inIdx? :=
+    if isTeiWire then
+      match teiLookupField? fields "inputs" with
+      | some idx => some idx
+      | none => teiLookupField? fields "input"
+    else
+      match teiLookupField? fields "input" with
+      | some idx => some idx
+      | none => teiLookupField? fields "inputs"
+  let some inIdx := inIdx?
+    | return HttpResponse.json 400 (errorJson "missing 'input' or 'inputs' string / list of strings")
+  let texts : Array String ←
+    if let some (single, _) := teiParseJsonStringAt? raw inIdx then
+      pure #[single]
+    else if let some arr := teiParseStringArrayAt? raw inIdx then
+      if arr.isEmpty then
+        return HttpResponse.json 400 (errorJson "'input' list must not be empty")
+      else
+        pure arr
+    else
+      return HttpResponse.json 400 (errorJson "'input' must be a string or list of strings")
+  let modelName : String := match teiLookupField? fields "model" with
+    | some idx => match teiParseJsonStringAt? raw idx with | some (m, _) => m | none => "Qwen/Qwen3-Embedding-0.6B"
+    | none => "Qwen/Qwen3-Embedding-0.6B"
+  let truncate : Bool := match teiLookupField? fields "truncate" with
+    | some idx => (teiParseBoolAt? raw idx).getD true
+    | none => true
+  let normalize : Bool := match teiLookupField? fields "normalize" with
+    | some idx => (teiParseBoolAt? raw idx).getD true
+    | none => true
+  let outFmt : UInt32 ←
+    if isTeiWire then
+      pure 2
+    else
+      match teiLookupField? fields "encoding_format" with
+      | none => pure 0
+      | some idx =>
+        match teiParseJsonStringAt? raw idx with
+        | some ("float", _) => pure 0
+        | some ("base64", _) => pure 1
+        | _ => return HttpResponse.json 400 (errorJson "'encoding_format' must be 'float' or 'base64'")
+  let maxLen : UInt32 := if truncate then 2048 else 2048
+  let packed := teiPackStringArray texts
+  try
+    let jsonBytes ← teiEmbed packed modelName maxLen (if normalize then 1 else 0) outFmt
+    return { status := 200, contentType := "application/json; charset=utf-8", body := jsonBytes }
+  catch e =>
+    return HttpResponse.json 500 (errorJson (toString e))
+
 def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := do
   let body := req.bodySlice.toStringLossy
   if req.method == "GET" && req.path == "/health" then
@@ -935,6 +1284,14 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
     return HttpResponse.json 200 (healthJsonWithTelemetry state tl)
   if req.method == "GET" && req.path == "/v1/models" then
     return HttpResponse.json 200 (modelsJsonFor state)
+  if req.method == "GET" && req.path == "/info" then
+    return runTeiInfoHttp state
+  if req.method == "POST" && req.path == "/rerank" then
+    return (← runTeiRerankHttp state req)
+  if req.method == "POST" && req.path == "/v1/embeddings" then
+    return (← runTeiEmbeddingsHttp state req false)
+  if req.method == "POST" && req.path == "/embed" then
+    return (← runTeiEmbeddingsHttp state req true)
   if req.method == "POST" && req.path == "/v1/audio/transcriptions" then
     let (resp, _) ← runAsrHttp state req
     return resp
@@ -1013,8 +1370,10 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
         else
           let text := decodeIds tok (tokens.toArray.map (·.toUInt32)) true
           return HttpResponse.json 200 (completionTextJson text)
-  if req.path == "/health" || req.path == "/v1/models" || req.path == "/v1/chat/completions" ||
-     req.path == "/v1/audio/transcriptions" || req.path == "/v1/ocr" || req.path == "/v1/lora/reload" then
+  if req.path == "/health" || req.path == "/v1/models" || req.path == "/info" ||
+     req.path == "/v1/chat/completions" || req.path == "/v1/audio/transcriptions" ||
+     req.path == "/v1/ocr" || req.path == "/v1/lora/reload" ||
+     req.path == "/rerank" || req.path == "/v1/embeddings" || req.path == "/embed" then
     return HttpResponse.json 405 (errorJson "method not allowed")
   return HttpResponse.json 404 (errorJson "not found")
 
@@ -1022,10 +1381,14 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
 def serveRoutes (state : ServeState) : Array RouteEntry :=
   #[ { method := "GET", path := "/health", handler := handleRequest state }
    , { method := "GET", path := "/v1/models", handler := handleRequest state }
+   , { method := "GET", path := "/info", handler := handleRequest state }
    , { method := "POST", path := "/v1/chat/completions", handler := handleRequest state }
    , { method := "POST", path := "/v1/audio/transcriptions", handler := handleRequest state }
    , { method := "POST", path := "/v1/ocr", handler := handleRequest state }
-   , { method := "POST", path := "/v1/lora/reload", handler := handleRequest state } ]
+   , { method := "POST", path := "/v1/lora/reload", handler := handleRequest state }
+   , { method := "POST", path := "/rerank", handler := handleRequest state }
+   , { method := "POST", path := "/v1/embeddings", handler := handleRequest state }
+   , { method := "POST", path := "/embed", handler := handleRequest state } ]
 
 /-- In-process dispatch. Unknown paths are 404; a body the parser already rejected is 400. -/
 def dispatchServe (state : ServeState) (req : HttpRequest) : IO HttpResponse :=

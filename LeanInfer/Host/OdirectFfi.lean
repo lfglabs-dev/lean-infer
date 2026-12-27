@@ -203,4 +203,20 @@ opaque ocrReloadLora (loraPath : @& String) (force : UInt32 := 1) : IO String
 opaque ocrRun (img : @& ByteArray) (maxTokens maxEdge : UInt32)
     (loraOverride : @& String) (streamFd : UInt32) : IO ByteArray
 
+/-! GPU-resident shared Qwen3-0.6B (`cuda/qwen3_tei.h`) TEI Embeddings & Reranker session. -/
+
+@[extern "linfer_qwen3_tei_session_open"]
+opaque teiOpen (lteiPath : @& String) : IO Unit
+
+@[extern "linfer_qwen3_tei_session_close"]
+opaque teiClose (tag : UInt32 := 0) : IO Unit
+
+@[extern "linfer_qwen3_tei_session_rerank"]
+opaque teiRerank (query instruction : @& String) (docsPacked : @& ByteArray)
+    (maxLen rawScores returnText topN : UInt32) : IO ByteArray
+
+@[extern "linfer_qwen3_tei_session_embed"]
+opaque teiEmbed (docsPacked : @& ByteArray) (modelName : @& String)
+    (maxLen normalize outFormat : UInt32) : IO ByteArray
+
 end LeanInfer.Host
