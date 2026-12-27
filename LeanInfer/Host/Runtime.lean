@@ -1311,14 +1311,21 @@ def decodeRateTenths (emitted elapsedMs : Nat) : Nat :=
 /-- Smallest probability of a whole draft chain that is still worth verifying (`SPEC_CARDS/CUDA_RESIDENT.md`). -/
 private def residentDraftFloor : Float := 0.5
 
-/-- Positions of a resident session (`RMAXPOS` in `cuda/resident.h`, `VMAXPOS` in `vulkan/resident.h`). -/
-private def residentPositions : Nat := 2048
+/-- Positions of a resident session (`LINFER_MAX_CONTEXT` in `cuda/resident.h`, `VMAXPOS` in `vulkan/resident.h`). -/
+private def getResidentPositions : IO Nat := do
+  match ← IO.getEnv "LINFER_RESIDENT" with
+  | some "vulkan" => pure 2048
+  | _ =>
+    match (← IO.getEnv "LINFER_MAX_CONTEXT").bind String.toNat? with
+    | some n => pure (max 2048 (min n 131072))
+    | none => pure 65536
 
 /-- `generateTokens` on the resident session: greedy tokens, drafts accepted by `verifyMtpDraft` alone.
     When other requests are present (`--parallel`), the chat moves to a slot for good. -/
 private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (promptIds : Array Nat) (maxNewTokens mtpWidth : Nat)
     (isStop : Nat → Bool) (publish : Nat → Nat → IO Unit) : IO (List Nat × RuntimeGenStats) := do
   let width := if rt.hasMtp then max 1 (min mtpWidth mtpMaxTreeNodes) else 1
+  let residentPositions ← getResidentPositions
   let t0 ← IO.monoMsNow
   let crowded := (← residentCrowded 0) != 0
   let first ← residentPrefill (u32ArrayToByteArray (promptIds.map (·.toUInt32))) (if width > 1 then 1 else 0)

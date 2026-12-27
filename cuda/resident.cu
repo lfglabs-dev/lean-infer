@@ -471,7 +471,7 @@ __global__ void k_silu_quant(const float *x, QA *q, int had) {
     quant_group(v, t, g, S.mx, S.q, q + (size_t)m * 4 + g);
 }
 // mean over streams of sigmoid(up) * normed, then quantize plain and rotated. 256 threads per token.
-__global__ void k_hmix(const float *nr, const float *up, float *out, QA *plain, QA *rot) {
+__global__ void k_hmix(const float *nr, const float *up, float *out, float *tap, QA *plain, QA *rot) {
     __shared__ QShared S[4];
     int m = blockIdx.x, t = threadIdx.x, gg = t >> 3, c = gg >> 3, g = gg & 7;
     float v[8];
@@ -480,6 +480,7 @@ __global__ void k_hmix(const float *nr, const float *up, float *out, QA *plain, 
         for (int s = 0; s < HC; ++s) { size_t o = ((size_t)m * HC + s) * H + 8 * t + i; a += sigm(up[o]) * nr[o]; }
         v[i] = a * (1.f / HC);
         if (out) out[(size_t)m * H + 8 * t + i] = v[i];
+        if (tap) tap[(size_t)m * H + 8 * t + i] = v[i];
     }
     if (plain) quant_group(v, t & 7, g, S[c].mx, S[c].q, plain + (size_t)m * 32 + gg);
     if (rot) { __syncthreads(); rotate(v, t & 7, g, S[c].f); quant_group(v, t & 7, g, S[c].mx, S[c].q, rot + (size_t)m * 32 + gg); }
@@ -524,7 +525,7 @@ __global__ void k_hdown(const float *hy, const float *w, Mat down, Mat inj, floa
 }
 // k_hup: block = (output group, token), 256 threads = 4 streams x 64 rows. Finishes down, applies silu,
 // up, sigmoid gate and stream mean, then quantizes the group plain and rotated. A 4-bit up is stored rotated.
-template <int UB> __global__ void k_hup(const float *part, const float *nr, Mat up, int has_inj, float *inj, QA *plain, QA *rot) {
+template <int UB> __global__ void k_hup(const float *part, const float *nr, Mat up, int has_inj, float *inj, float *out, QA *plain, QA *rot) {
     __shared__ float f[256], a4[4][64]; __shared__ QShared S; __shared__ QA qa[4];
     int g = blockIdx.x, m = blockIdx.y, t = threadIdx.x, s = t >> 6, r = t & 63;
     const float *p = part + (size_t)m * PS;
@@ -546,7 +547,10 @@ template <int UB> __global__ void k_hup(const float *part, const float *nr, Mat 
     a4[s][r] = sigm(y) * nv;
     __syncthreads();
     on = t < 8;
-    UNROLL for (int i = 0; i < 8; ++i) v[i] = on ? (a4[0][8 * t + i] + a4[1][8 * t + i] + a4[2][8 * t + i] + a4[3][8 * t + i]) * (1.f / HC) : 0.f;
+    UNROLL for (int i = 0; i < 8; ++i) {
+        v[i] = on ? (a4[0][8 * t + i] + a4[1][8 * t + i] + a4[2][8 * t + i] + a4[3][8 * t + i]) * (1.f / HC) : 0.f;
+        if (out && on) out[(size_t)m * H + g * 64 + 8 * t + i] = v[i];
+    }
     __syncthreads();
     if (plain) quant_group(v, t & 7, 0, S.mx, S.q, plain + (size_t)m * 32 + g, on);
     if (rot) {
@@ -1482,6 +1486,310 @@ __global__ void k_hpick(const float *bv, const int *bi, int nb, int *out) { // t
     if (!t) out[blockIdx.x] = ix[0] < 1 << 30 ? ix[0] : 0; // all NaN: row 0, as in k_argmax
 }
 
+// --- DFlash 2 parallel block-8 diffusion drafter (5L SWA-2048 + 2-tap dynamic conv + rank-256 selector) ---
+DEV float bf16_f32(uint16_t b) { return __builtin_bit_cast(float, (unsigned)b << 16); }
+
+extern "C" __global__ void k_df_pack_taps(const float *taps5, QA *q160) {
+    __shared__ QShared S;
+    int t = threadIdx.x & 7, g = threadIdx.x >> 3, m = blockIdx.y, gg = blockIdx.x * 8 + g;
+    bool on = gg < 160;
+    int sl = gg >> 5, sg = gg & 31;
+    float v[8];
+    UNROLL for (int i = 0; i < 8; ++i)
+        v[i] = on ? taps5[((size_t)sl * MAXM + (size_t)m) * H + sg * 64 + 8 * t + i] : 0.f;
+    quant_group(v, t, g, S.mx, S.q, q160 + (size_t)m * 160 + gg, on);
+}
+
+extern "C" __global__ void k_df_rms_quant(const float *x, const float *w, float *out, QA *q) {
+    __shared__ float ss[256]; __shared__ QShared S[4];
+    int m = blockIdx.x, t = threadIdx.x;
+    float v[8], z = 0.f;
+    const float *src = x + (size_t)m * H + 8 * t, *ww = w + 8 * t;
+    UNROLL for (int i = 0; i < 8; ++i) { v[i] = src[i]; z += v[i] * v[i]; }
+    ss[t] = z;
+    __syncthreads();
+    for (int l = 128; l; l >>= 1) { if (t < l) ss[t] += ss[t + l]; __syncthreads(); }
+    float inv = 1.f / sqrtf(ss[0] * (1.f / (float)H) + 1e-6f);
+    UNROLL for (int i = 0; i < 8; ++i) {
+        v[i] = v[i] * inv * ww[i];
+        if (out) out[(size_t)m * H + 8 * t + i] = v[i];
+    }
+    int gg = t >> 3, c = gg >> 3, g = gg & 7;
+    if (q) quant_group(v, t & 7, g, S[c].mx, S[c].q, q + (size_t)m * 32 + gg);
+}
+
+extern "C" __global__ void k_df_kv_store(const float *kr, const float *vr, const float *kn,
+                                         float *Kc, float *Vc, const Step *st, const float2 *rope128) {
+    __shared__ float x[128], ss[128];
+    int m = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
+    float v = kr[(size_t)m * 256 + h * 128 + i];
+    ss[i] = v * v;
+    __syncthreads();
+    for (int l = 64; l; l >>= 1) { if (i < l) ss[i] += ss[i + l]; __syncthreads(); }
+    v = v / sqrtf(ss[0] * (1.f / 128.f) + 1e-6f) * kn[i];
+    x[i] = v;
+    __syncthreads();
+    int pos = st->pos + m;
+    const float2 w = rope128[(size_t)pos * 64 + (i & 63)];
+    v = i < 64 ? x[i] * w.x - x[i + 64] * w.y : x[i] * w.x + x[i - 64] * w.y;
+    size_t o = ((size_t)(pos & 2047) * 2 + (size_t)h) * 128 + (size_t)i;
+    Kc[o] = v;
+    Vc[o] = vr[(size_t)m * 256 + h * 128 + i];
+}
+
+extern "C" __global__ void k_df_blk_k(const float *kr, const float *kn, float *kb_out,
+                                      const Step *st, const float2 *rope128) {
+    __shared__ float x[128], ss[128];
+    int m = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
+    float v = kr[(size_t)m * 256 + h * 128 + i];
+    ss[i] = v * v;
+    __syncthreads();
+    for (int l = 64; l; l >>= 1) { if (i < l) ss[i] += ss[i + l]; __syncthreads(); }
+    v = v / sqrtf(ss[0] * (1.f / 128.f) + 1e-6f) * kn[i];
+    x[i] = v;
+    __syncthreads();
+    int pos = st->pos + m;
+    const float2 w = rope128[(size_t)pos * 64 + (i & 63)];
+    v = i < 64 ? x[i] * w.x - x[i + 64] * w.y : x[i] * w.x + x[i - 64] * w.y;
+    kb_out[((size_t)m * 2 + (size_t)h) * 128 + (size_t)i] = v;
+}
+
+extern "C" __global__ void k_df_conv_prep(const float *hn, const float *dyn, const float *base, QA *qout) {
+    __shared__ QShared S[4];
+    int m = blockIdx.x, t = threadIdx.x, grp = t >> 1, gg = t >> 3, c = gg >> 3, g = gg & 7;
+    float d0 = dyn[(size_t)m * 512 + grp], d1 = dyn[(size_t)m * 512 + 128 + grp];
+    float v[8];
+    UNROLL for (int i = 0; i < 8; ++i) {
+        int ch = 8 * t + i;
+        float xc = hn[(size_t)m * H + ch];
+        float xp = m > 0 ? hn[(size_t)(m - 1) * H + ch] : 0.f;
+        v[i] = (base[ch] + d0) * xc + (base[H + ch] + d1) * xp;
+    }
+    quant_group(v, t & 7, g, S[c].mx, S[c].q, qout + (size_t)m * 32 + gg);
+}
+
+extern "C" __global__ void k_df_conv_fin_rms(float *h_res, const float *sub, const float *dyn,
+                                             const float *base, const float *norm_w, float *hn_out, QA *qout) {
+    __shared__ float ss[256]; __shared__ QShared S[4];
+    int m = blockIdx.x, t = threadIdx.x, grp = t >> 1, gg = t >> 3, c = gg >> 3, g = gg & 7;
+    float d0 = dyn[(size_t)m * 512 + 256 + grp], d1 = dyn[(size_t)m * 512 + 384 + grp];
+    const float *b1 = base + 2 * H;
+    float v[8], z = 0.f;
+    UNROLL for (int i = 0; i < 8; ++i) {
+        int ch = 8 * t + i;
+        float xc = sub[(size_t)m * H + ch];
+        float xp = m > 0 ? sub[(size_t)(m - 1) * H + ch] : 0.f;
+        float hv = h_res[(size_t)m * H + ch] + (b1[ch] + d0) * xc + (b1[H + ch] + d1) * xp;
+        h_res[(size_t)m * H + ch] = hv;
+        v[i] = hv;
+        z += hv * hv;
+    }
+    ss[t] = z;
+    __syncthreads();
+    for (int l = 128; l; l >>= 1) { if (t < l) ss[t] += ss[t + l]; __syncthreads(); }
+    float inv = 1.f / sqrtf(ss[0] * (1.f / (float)H) + 1e-6f);
+    UNROLL for (int i = 0; i < 8; ++i) {
+        int ch = 8 * t + i;
+        v[i] = v[i] * inv * norm_w[ch];
+        if (hn_out) hn_out[(size_t)m * H + ch] = v[i];
+    }
+    if (qout) quant_group(v, t & 7, g, S[c].mx, S[c].q, qout + (size_t)m * 32 + gg);
+}
+
+extern "C" __global__ void k_df_attn(const float *qr, const float *kb, const float *vb, const float *qn,
+                                     const float *Kc, const float *Vc, const Step *st, const float2 *rope128, QA *qout) {
+    __shared__ float q[128], ss[128], sc[32];
+    __shared__ QShared QS;
+    int hq = blockIdx.x, m = blockIdx.y, i = threadIdx.x, hk = hq >> 3;
+    int bpos = st->pos, qpos = bpos + m;
+    const float *qrow = qr + ((size_t)m * 16 + (size_t)hq) * 128;
+    float v = qrow[i];
+    ss[i] = v * v;
+    __syncthreads();
+    for (int l = 64; l; l >>= 1) { if (i < l) ss[i] += ss[i + l]; __syncthreads(); }
+    q[i] = v = v / sqrtf(ss[0] * (1.f / 128.f) + 1e-6f) * qn[i];
+    __syncthreads();
+    const float2 rw = rope128[(size_t)qpos * 64 + (i & 63)];
+    v = i < 64 ? q[i] * rw.x - q[i + 64] * rw.y : q[i] * rw.x + q[i - 64] * rw.y;
+    __syncthreads();
+    q[i] = v;
+    __syncthreads();
+
+    int p_start = qpos > 2047 ? qpos - 2047 : 0;
+    int n_keys = qpos - p_start + 1;
+    int lane = i & 3, p0 = i >> 2;
+    float ql[32];
+    ld4(ql, q + lane * 32, 32);
+    float mx = -1e30f, sum_e = 0.f, acc = 0.f;
+    for (int it = 0; it <= (n_keys - 1) / 32; ++it) {
+        int base_k = 32 * it, cnt = n_keys - base_k < 32 ? n_keys - base_k : 32;
+        int kpos = p_start + base_k + p0;
+        float d = 0.f;
+        if (p0 < cnt) {
+            const float *kp = (kpos < bpos)
+                ? (Kc + ((size_t)(kpos & 2047) * 2 + (size_t)hk) * 128 + lane * 32)
+                : (kb + ((size_t)(kpos - bpos) * 2 + (size_t)hk) * 128 + lane * 32);
+            float kv[32];
+            ld4(kv, kp, 32);
+            UNROLL for (int t = 0; t < 32; ++t) d += ql[t] * kv[t];
+        }
+        ss[i] = d;
+        __syncthreads();
+        if (lane == 0 && p0 < cnt)
+            sc[p0] = (d + ss[i + 1] + ss[i + 2] + ss[i + 3]) * 0.08838834764831845f;
+        __syncthreads();
+        float tmx = mx, my_sc = i < cnt ? sc[i] : 0.f;
+        for (int t = 0; t < cnt; ++t) tmx = fmaxf(tmx, sc[t]);
+        float alpha = mx > -1e29f ? expf(mx - tmx) : 0.f;
+        mx = tmx;
+        __syncthreads();
+        if (i < cnt) sc[i] = expf(my_sc - mx);
+        __syncthreads();
+        acc *= alpha; sum_e *= alpha;
+        float te = 0.f;
+        for (int t = 0; t < cnt; ++t) {
+            int kp_t = p_start + base_k + t;
+            const float *vp = (kp_t < bpos)
+                ? (Vc + ((size_t)(kp_t & 2047) * 2 + (size_t)hk) * 128)
+                : (vb + ((size_t)(kp_t - bpos) * 2 + (size_t)hk) * 128);
+            float wt = sc[t];
+            te += wt;
+            acc += wt * vp[i];
+        }
+        sum_e += te;
+        __syncthreads();
+    }
+    q[i] = acc * (1.f / sum_e);
+    __syncthreads();
+    bool on = i < 16;
+    int qt = i & 7, qg = i >> 3;
+    float qv[8];
+    UNROLL for (int k = 0; k < 8; ++k) qv[k] = on ? q[qg * 64 + 8 * qt + k] : 0.f;
+    quant_group(qv, qt, qg, QS.mx, QS.q, qout + (size_t)m * 32 + (size_t)hq * 2 + qg, on);
+}
+
+extern "C" __global__ void k_df_swiglu(const float *g0, const float *u0, QA *q96) {
+    __shared__ QShared S;
+    int t = threadIdx.x & 7, g = threadIdx.x >> 3, m = blockIdx.y, gg = blockIdx.x * 8 + g;
+    size_t base = (size_t)m * 6144 + (size_t)gg * 64 + 8 * t;
+    float v[8];
+    UNROLL for (int i = 0; i < 8; ++i) {
+        float gv = g0[base + i];
+        v[i] = (gv * sigm(gv)) * u0[base + i];
+    }
+    quant_group(v, t, g, S.mx, S.q, q96 + (size_t)m * 96 + gg, true);
+}
+
+extern "C" __global__ void k_df_top16_part(const float *lg, int V, float *pvals, int *pids) {
+    __shared__ float sv[256];
+    __shared__ int si[256], st[256], su[256];
+    int bx = blockIdx.x, slot = blockIdx.y, t = threadIdx.x;
+    const float *row = lg + (size_t)slot * (size_t)V;
+    float lv[16]; int li[16];
+    UNROLL for (int u = 0; u < 16; ++u) {
+        int idx = u * 16384 + bx * 256 + t;
+        if (idx < V) {
+            float x = row[idx];
+            lv[u] = usable(x) ? x : -1e30f;
+            li[u] = idx;
+        } else {
+            lv[u] = -1e30f;
+            li[u] = 1 << 30;
+        }
+    }
+    size_t out_base = ((size_t)slot * 64 + (size_t)bx) * 16;
+    for (int k = 0; k < 16; ++k) {
+        float bv = -1e30f; int bi = 1 << 30, bu = 0;
+        UNROLL for (int u = 0; u < 16; ++u) {
+            if (lv[u] > bv || (lv[u] == bv && lv[u] > -1e30f && li[u] < bi)) {
+                bv = lv[u]; bi = li[u]; bu = u;
+            }
+        }
+        sv[t] = bv; si[t] = bi; st[t] = t; su[t] = bu;
+        for (int l = 128; l; l >>= 1) {
+            __syncthreads();
+            if (t < l && (sv[t + l] > sv[t] || (sv[t + l] == sv[t] && sv[t + l] > -1e30f && si[t + l] < si[t]))) {
+                sv[t] = sv[t + l]; si[t] = si[t + l]; st[t] = st[t + l]; su[t] = su[t + l];
+            }
+        }
+        __syncthreads();
+        if (t == 0) {
+            pvals[out_base + k] = sv[0];
+            pids[out_base + k] = si[0] < (1 << 30) ? si[0] : 0;
+        }
+        int wt = st[0], wu = su[0];
+        UNROLL for (int u = 0; u < 16; ++u) if (t == wt && u == wu) lv[u] = -1e30f;
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void k_df_select_walk(const float *pvals, const int *pids, const float *hp,
+                                            const uint16_t *pred_cb, const uint16_t *succ_cb,
+                                            const int *tok_in, int *out_props) {
+    __shared__ float sv[256], c_val[7][16], sh_sc[16];
+    __shared__ int si[256], st[256], su[256], c_id[7][16], sh_pred;
+    int t = threadIdx.x;
+    for (int slot = 0; slot < 7; ++slot) {
+        float lv[4]; int li[4];
+        UNROLL for (int u = 0; u < 4; ++u) {
+            int idx = slot * 1024 + 4 * t + u;
+            lv[u] = pvals[idx];
+            li[u] = pids[idx];
+        }
+        for (int k = 0; k < 16; ++k) {
+            float bv = -1e30f; int bi = 1 << 30, bu = 0;
+            UNROLL for (int u = 0; u < 4; ++u) {
+                if (lv[u] > bv || (lv[u] == bv && lv[u] > -1e30f && li[u] < bi)) {
+                    bv = lv[u]; bi = li[u]; bu = u;
+                }
+            }
+            sv[t] = bv; si[t] = bi; st[t] = t; su[t] = bu;
+            for (int l = 128; l; l >>= 1) {
+                __syncthreads();
+                if (t < l && (sv[t + l] > sv[t] || (sv[t + l] == sv[t] && sv[t + l] > -1e30f && si[t + l] < si[t]))) {
+                    sv[t] = sv[t + l]; si[t] = si[t + l]; st[t] = st[t + l]; su[t] = su[t + l];
+                }
+            }
+            __syncthreads();
+            if (t == 0) {
+                c_val[slot][k] = sv[0];
+                c_id[slot][k] = si[0] < (1 << 30) ? si[0] : 0;
+            }
+            int wt = st[0], wu = su[0];
+            UNROLL for (int u = 0; u < 4; ++u) if (t == wt && u == wu) lv[u] = -1e30f;
+            __syncthreads();
+        }
+    }
+    if (t == 0) sh_pred = tok_in[0];
+    __syncthreads();
+    for (int slot = 0; slot < 7; ++slot) {
+        int pred = sh_pred;
+        float ph = bf16_f32(pred_cb[(size_t)pred * 256 + (size_t)t]) * hp[slot * 256 + t];
+        float best_sc = -1e30f;
+        int best_id = c_id[slot][0];
+        for (int k = 0; k < 16; ++k) {
+            int cid = c_id[slot][k];
+            sv[t] = ph * bf16_f32(succ_cb[(size_t)cid * 256 + (size_t)t]);
+            for (int l = 128; l; l >>= 1) {
+                __syncthreads();
+                if (t < l) sv[t] += sv[t + l];
+            }
+            __syncthreads();
+            float sc = c_val[slot][k] + sv[0];
+            if (t == 0) sh_sc[k] = sc;
+            if (sc > best_sc) { best_sc = sc; best_id = cid; }
+        }
+        if (t == 0) {
+            float sum_p = 0.f;
+            UNROLL for (int k = 0; k < 16; ++k) sum_p += expf(sh_sc[k] - best_sc);
+            sh_pred = best_id;
+            out_props[slot] = best_id;
+            ((float *)out_props)[7 + slot] = sum_p > 0.f ? (1.f / sum_p) : 1.f;
+        }
+        __syncthreads();
+    }
+}
+
 template __global__ void k_gemm<1, 1>(Jobs);
 template __global__ void k_gemm<1, 2>(Jobs);
 template __global__ void k_gemm<1, 4>(Jobs);
@@ -1512,8 +1820,8 @@ template __global__ void k_hscan<4>(const uint8_t *, int, const QA *, int, float
 template __global__ void k_hexact<4>(Mat, const QA *, int, const int *, const int *, int, float *, int *);
 template __global__ void k_hscan<8>(const uint8_t *, int, const QA *, int, float *, float *, int *, int);
 template __global__ void k_hexact<8>(Mat, const QA *, int, const int *, const int *, int, float *, int *);
-template __global__ void k_hup<4>(const float *, const float *, Mat, int, float *, QA *, QA *);
-template __global__ void k_hup<8>(const float *, const float *, Mat, int, float *, QA *, QA *);
+template __global__ void k_hup<4>(const float *, const float *, Mat, int, float *, float *, QA *, QA *);
+template __global__ void k_hup<8>(const float *, const float *, Mat, int, float *, float *, QA *, QA *);
 template __global__ void k_repack<2>(uint8_t *);
 template __global__ void k_repack<3>(uint8_t *);
 template __global__ void k_repack<4>(uint8_t *);

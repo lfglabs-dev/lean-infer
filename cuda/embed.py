@@ -10,10 +10,10 @@ import tempfile
 MODULES = [
     ("projection.cu", "f4496ed1ae4f2147ba242ac7fbdaa17db757f47cfab3f07541b2489c3961b311", "linfer_cuda_ptx",
      ["--cuda-gpu-arch=sm_75", "-ffp-contract=off"], [b"linfer_projection", b"linfer_grouped_projection"], None),
-    ("resident.cu", "0f71f5d7040c54953004abfa935e2077ddc6d5d08fed962eb1cf5a297add049b", "linfer_resident_ptx",
+    ("resident.cu", "de38491f662fc2621224207648925e24d3802f24cc2b16c243ef81510102ccba", "linfer_resident_ptx",
      ["--cuda-gpu-arch=sm_90", "-Xclang", "-target-feature", "-Xclang", "+ptx80", "-ffp-contract=off", "-std=c++17"],
-     [b"_Z6k_gemmILi4ELi1EEv4Jobs", b"_Z7k_hpickPKfPKiiPi", b"_Z5k_hupILi4EEvPKfS1_3MatiPfP2QAS5_", b"_Z8k_repackILi7EEvPh",
-      b"_Z9k_gemm_tcILi32EEv4Jobs", b"_Z13k_expertw_tc7PKhmiifPKiPK2QAiPf"], None),
+     [b"_Z6k_gemmILi4ELi1EEv4Jobs", b"_Z7k_hpickPKfPKiiPi", b"_Z5k_hupILi4EEvPKfS1_3MatiPfS3_P2QAS5_", b"_Z8k_repackILi7EEvPh",
+      b"_Z9k_gemm_tcILi32EEv4Jobs", b"_Z13k_expertw_tc7PKhmiifPKiPK2QAiPf", b"k_df_select_walk"], None),
     ("sm121a.cu", "e1c3b590a81a8d81ed346ab0142c258df2b626943bf9a0474e4bde042c06b040", "linfer_sm121a_ptx",
      ["--cuda-gpu-arch=sm_90", "-Xclang", "-target-feature", "-Xclang", "+ptx80", "-ffp-contract=off", "-std=c++17"],
      [b"k_quant_fp4", b"k_gemm_omma32", b"k_expertw_omma"], (b"9.0", b"sm_121a")),
