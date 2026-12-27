@@ -1101,10 +1101,19 @@ private def testNvfp4PackAndImport : IO Bool := do
       let sc := UInt8.ofNat (0x34 + ((r + b) % 8))
       basalt36 := basalt36.push sc
       bScales := bScales.push sc
-    for k in [0:32] do
-      let nb := UInt8.ofNat (((r * 3 + k) % 16) + 16 * ((r * 5 + k + 1) % 16))
-      basalt36 := basalt36.push nb
-      bNibs := bNibs.push nb
+    for b in [0:4] do
+      for j in [0:8] do
+        let cLo := (r * 3 + b * 16 + j) % 16
+        let cHi := (r * 5 + b * 16 + 8 + j) % 16
+        basalt36 := basalt36.push (UInt8.ofNat (cLo + 16 * cHi))
+      for j in [0:4] do
+        let c0 := (r * 3 + b * 16 + 2 * j) % 16
+        let c1 := (r * 3 + b * 16 + 2 * j + 1) % 16
+        bNibs := bNibs.push (UInt8.ofNat (c0 + 16 * c1))
+      for j in [0:4] do
+        let c0 := (r * 5 + b * 16 + 8 + 2 * j) % 16
+        let c1 := (r * 5 + b * 16 + 8 + 2 * j + 1) % 16
+        bNibs := bNibs.push (UInt8.ofNat (c0 + 16 * c1))
   let expScales : Array UInt32 := #[f32Bits 0.01, f32Bits 0.02, f32Bits 0.03, f32Bits 0.04]
   let row4Scales : Array UInt32 := Array.ofFn (n := 16) fun g4 => expScales[g4.val / 4]!
   match importBasaltNvfp4Groups? basalt36 expScales 64 64 true,

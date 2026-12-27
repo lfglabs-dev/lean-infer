@@ -697,7 +697,8 @@ def importBasaltNvfp4Groups?
     (groups36B : ByteArray)
     (subMatrixScale2Bits : Array UInt32)
     (rows cols : Nat)
-    (scalesFirst : Bool := true) : Option ByteArray := Id.run do
+    (scalesFirst : Bool := true)
+    (splitBlock16Nibbles : Bool := true) : Option ByteArray := Id.run do
   if rows == 0 || cols == 0 || cols % 64 != 0 || subMatrixScale2Bits.isEmpty then return none
   let eCount := subMatrixScale2Bits.size
   if rows % eCount != 0 then return none
@@ -714,8 +715,20 @@ def importBasaltNvfp4Groups?
       let nbOff := if scalesFirst then srcOff + 4 else srcOff
       for b in [0:4] do
         mscales := mscales.set! (r * (cols / 16) + g * 4 + b) (groups36B.get! (scOff + b))
-      for k in [0:32] do
-        nibs := nibs.set! (r * (cols / 2) + g * 32 + k) (groups36B.get! (nbOff + k))
+      if splitBlock16Nibbles then
+        -- Basalt v2 stores each 16-weight sub-block (8 bytes b[0..7]) in GGML Q4_0 split order:
+        -- low nibbles b[0..7] & 0xF hold cols 0..7; high nibbles b[0..7] >> 4 hold cols 8..15.
+        for b in [0:4] do
+          let subSrc := nbOff + b * 8
+          let subDst := r * (cols / 2) + g * 32 + b * 8
+          for j in [0:4] do
+            let b0 := (groups36B.get! (subSrc + 2 * j)).toNat
+            let b1 := (groups36B.get! (subSrc + 2 * j + 1)).toNat
+            nibs := nibs.set! (subDst + j)      (UInt8.ofNat ((b0 % 16) + 16 * (b1 % 16)))
+            nibs := nibs.set! (subDst + 4 + j)  (UInt8.ofNat ((b0 / 16) + 16 * (b1 / 16)))
+      else
+        for k in [0:32] do
+          nibs := nibs.set! (r * (cols / 2) + g * 32 + k) (groups36B.get! (nbOff + k))
   let pr := QuantFormat.padTo64 rows
   let scale2PerRow4 : Array UInt32 :=
     if eCount == 1 then #[subMatrixScale2Bits[0]!]

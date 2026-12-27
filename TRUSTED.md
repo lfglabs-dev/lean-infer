@@ -306,7 +306,7 @@ addressing. PTX compilation alone leaves GPU execution and parity unverified.
 ## Optional Linux CUDA driver adapter
 
 `cuda/driver.h`, 239 lines, fnv1a64=0x840bcce2ec4f7702
-`cuda/embed.py`, 48 lines, fnv1a64=0x4de25e6d01e85f85
+`cuda/embed.py`, 48 lines, fnv1a64=0x5630b61c4eb47991
 `tests/cuda_driver.c`, 207 lines, fnv1a64=0x55342fb95f3f9520
 
 The driver adapter is excluded unless `LINFER_ENABLE_CUDA` is defined. The
@@ -335,14 +335,14 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 
 ## Optional GPU-resident Qwen4 engine
 
-`cuda/resident.cu`, 865 lines, fnv1a64=0x0d1acae2b274bebc
-`cuda/resident.h`, 549 lines, fnv1a64=0x3d896f2560cf0b6b
+`cuda/resident.cu`, 1000 lines, fnv1a64=0x7eaab7c0b25238a1
+`cuda/resident.h`, 620 lines, fnv1a64=0xc285506274a5637a
 `cuda/share.h`, 60 lines, fnv1a64=0x010e312190a7dad7
 `tests/cuda_resident.c`, 213 lines, fnv1a64=0x08e482851aeb56c6
 `tests/cuda_head.c`, 99 lines, fnv1a64=0x02daa88a4edf33a6
 `tests/cuda_attention.c`, 41 lines, fnv1a64=0xb465abd81ae62525
-`tests/cuda_experts.c`, 42 lines, fnv1a64=0xfd54e2c53bbe73a4
-`tests/cuda_parallel.c`, 83 lines, fnv1a64=0xd5ac3081a32e2b97
+`tests/cuda_experts.c`, 55 lines, fnv1a64=0xa58de119e763760a
+`tests/cuda_parallel.c`, 83 lines, fnv1a64=0x02329b88ba79db48
 
 Excluded unless `LINFER_ENABLE_CUDA` is defined, and idle unless
 `LINFER_CUDA_RESIDENT=1`. Trust the kernels, Clang NVPTX, the driver JIT and the

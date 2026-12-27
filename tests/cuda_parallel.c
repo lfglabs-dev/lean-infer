@@ -51,15 +51,15 @@ int main(void) {
         copy(crec + o * REC, rec[c], REC); copy(cpend + o * PEND, pend[c], PEND); copy(cK + o * KV, K[c], KV); copy(cV + o * KV, V[c], KV);
         for (int i = 0; i < 3; ++i) copy(ccv + (o * RCR + ((p - 3 + i) & (RCR - 1)) * 4) * RHW, cvs[c] + i * RHW * 4, RHW);
         for (int i = 0; i < 9; ++i) copy(cple + (o * RPR + ((p - 9 + i) & (RPR - 1)) * 4) * RHW, ples[c] + i * RHW * 4, RHW); }
-    int32_t one = 1, zero = 0; Dev none = 0;
+    int32_t one = 1, zero = 0, pmax = PMAX; Dev none = 0;
     for (int s = 0; s < STEPS; ++s) {
         RRow w[ROWS]; int32_t M = 0, first[CHATS], n[CHATS]; for (int c = 0; c < CHATS; ++c) { first[c] = M; n[c] = 1 + (s * 3 + c * 5) % RSTEP; for (int i = 0; i < n[c]; ++i) w[M++] = (RRow){ { pos[c] + i, np[c], np[c] >= RPEND }, slot[c], i, i ? 0 : n[c] }; }
         copy(hy1, hy, M * RHW); copy(hyp, hy, M * RHW); DO(cuStreamSynchronize(r->s)); DO(cuMemcpyHtoD_v2(row, w, M * sizeof *w));
-        r_go(r, RK_kvp, M, 2, 256, (void *[]){ &kr, &vr, &kn, &cK, &cV, &row, &rope });
+        r_go(r, RK_kvp, M, 2, 256, (void *[]){ &kr, &vr, &kn, &cK, &cV, &row, &rope, &pmax });
         r_go(r, RK_ple_outp, M * RHW / 256, 1, 256, (void *[]){ &hyp, &gv, &eng, &pcw, &M, &row, &cple });
         for (int k = 0; k < 2; ++k) { /* attention, then the recurrent layer */
             if (k) r_go(r, RK_deltanetp, 32, M, 512, (void *[]){ &qkv, &cw, &a, &b, &z, &alog, &dtb, &dn, &crec, &cpend, &row, &one, &outp, &one, &ccv });
-            else r_go(r, RK_attnp, 16, M, 256, (void *[]){ &qg, &qn, &cK, &cV, &outp, &row, &zero, &rope });
+            else r_go(r, RK_attnp, 16, M, 256, (void *[]){ &qg, &qn, &cK, &cV, &outp, &row, &rope, &pmax });
             for (int c = 0; c < CHATS; ++c) {
 #define ROW(d, n) &(Dev){ d + (uint64_t)first[c] * (n) * 4 }
                 DO(cuStreamSynchronize(r->s)); DO(cuMemcpyHtoD_v2(st, &w[first[c]].s, sizeof(RStep))); const Dev o = out1 + (uint64_t)first[c] * 4096 * 4; const int at = pos[c] - start[c];

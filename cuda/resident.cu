@@ -50,6 +50,17 @@ DEV int dp4_us(unsigned a, unsigned b, int c) { int r; asm("dp4a.u32.s32 %0, %1,
 DEV int dp4_ss1(unsigned x) { int r; asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(x), "r"(0x01010101), "r"(0)); return r; }
 DEV int dp4_ss(unsigned a, unsigned b, int c) { int r; asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c)); return r; }
 DEV float f16(uint16_t h) { float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h)); return f; }
+DEV unsigned e2m1x4_s8x4(unsigned n) { // 4 E2M1 nibbles in low 4 bits of each byte -> 4 signed int8 (exact 2 * E2M1)
+    unsigned mag = n & 0x07070707u, pos, neg;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pos) : "r"(0x03020100u), "r"(0x0c080604u), "r"(mag));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(neg) : "r"(0xfdfeff00u), "r"(0xf4f8fafcu), "r"(mag));
+    unsigned m = ((n & 0x08080808u) >> 3) * 0xffu;
+    return (pos & ~m) | (neg & m);
+}
+DEV float ue4m3_f32(uint8_t b) {
+    unsigned e = (b >> 3) & 15u, m = b & 7u;
+    return e ? (float)(8u + m) * __builtin_bit_cast(float, (e + 117u) << 23) : (float)m * (1.f / 512.f);
+}
 // 4n consecutive floats through 16-byte loads and stores; p must be 16-byte aligned.
 DEV void ld4(float *v, const float *p, int n) { UNROLL for (int i = 0; i < n; i += 4) { float4 x = *(const float4 *)(p + i); v[i] = x.x; v[i + 1] = x.y; v[i + 2] = x.z; v[i + 3] = x.w; } }
 DEV void st4(float *p, const float *v, int n) { UNROLL for (int i = 0; i < n; i += 4) *(float4 *)(p + i) = make_float4(v[i], v[i + 1], v[i + 2], v[i + 3]); }
@@ -69,7 +80,7 @@ DEV const uint8_t *chunk(const uint8_t *b, int r, int c, int row_bytes, int cs) 
 #endif
 struct Grp { ulonglong2 u[4]; }; // one row group of 64 weights as loaded
 template <int bits> DEV void group_load(Grp &w, const uint8_t *b, int r) {
-    if (bits == 4) for (int c = 0; c < 2; ++c) w.u[c] = *(const ulonglong2 *)chunk(b, r, c, 32, 16);
+    if (bits == 4 || bits == 7) for (int c = 0; c < 2; ++c) w.u[c] = *(const ulonglong2 *)chunk(b, r, c, 32, 16);
     else if (bits == 8) for (int c = 0; c < 4; ++c) w.u[c] = *(const ulonglong2 *)chunk(b, r, c, 64, 16);
     else { w.u[0].x = *(const unsigned long long *)chunk(b, r, 0, 8 * bits, 8); w.u[0].y = *(const unsigned long long *)chunk(b, r, 1, 8 * bits, 8); w.u[1].x = bits == 3 ? *(const unsigned long long *)chunk(b, r, 2, 8 * bits, 8) : 0; }
 }
@@ -107,6 +118,50 @@ template <int bits, int T> DEV void group_acc(const Grp &w, const QA *q, const i
 }
 
 template <int bits, int T> DEV void group_dot(const uint8_t *b, int r, const QA *q, const int *mi, int *acc) { Grp w; group_load<bits>(w, b, r); group_acc<bits, T>(w, q, mi, acc); }
+
+template <int T> DEV void row_sum_nvfp4(const uint8_t *w, int groups, int row, int seg, int nseg,
+                                        const QA *q, const int *mi, float *s) {
+    enum { TST = 2432 };
+    const int rt = row >> 6, r = row & 63;
+    Grp cur[LA + 1]; unsigned cms[LA + 1]; float cs2[LA + 1];
+    const uint8_t *b0 = w + (size_t)rt * groups * TST;
+    UNROLL for (int i = 0; i < LA; ++i) {
+        int g = seg + i * nseg;
+        if (g < groups) {
+            const uint8_t *b = b0 + (size_t)g * TST;
+            group_load<7>(cur[i], b, r);
+            cms[i] = ((const unsigned *)(b + 2048))[r];
+            cs2[i] = ((const float *)(b + 2304))[r >> 2];
+        }
+    }
+    for (int g = seg; g < groups; g += nseg) {
+        const int gn = g + LA * nseg;
+        if (gn < groups) {
+            const uint8_t *b = b0 + (size_t)gn * TST;
+            group_load<7>(cur[LA], b, r);
+            cms[LA] = ((const unsigned *)(b + 2048))[r];
+            cs2[LA] = ((const float *)(b + 2304))[r >> 2];
+        }
+        const unsigned long long a[4] = { cur[0].u[0].x, cur[0].u[0].y, cur[0].u[1].x, cur[0].u[1].y };
+        const unsigned ms4 = cms[0];
+        const float s2 = 0.5f * cs2[0];
+        float acc[T];
+        UNROLL for (int m = 0; m < T; ++m) acc[m] = 0.f;
+        UNROLL for (int blk = 0; blk < 4; ++blk) {
+            unsigned v = (unsigned)a[blk], z = (unsigned)(a[blk] >> 32);
+            unsigned e0 = e2m1x4_s8x4(v & 0x0f0f0f0fu), o0 = e2m1x4_s8x4((v >> 4) & 0x0f0f0f0fu);
+            unsigned e1 = e2m1x4_s8x4(z & 0x0f0f0f0fu), o1 = e2m1x4_s8x4((z >> 4) & 0x0f0f0f0fu);
+            float bsc = ue4m3_f32((uint8_t)(ms4 >> (8 * blk)));
+            UNROLL for (int m = 0; m < T; ++m) {
+                uint4 x = *(const uint4 *)(q[g + mi[m]].nb + 4 * blk);
+                int d = dp4_ss(o1, x.w, dp4_ss(e1, x.z, dp4_ss(o0, x.y, dp4_ss(e0, x.x, 0))));
+                acc[m] = fmaf((float)d, bsc, acc[m]);
+            }
+        }
+        UNROLL for (int i = 0; i < LA; ++i) { cur[i] = cur[i + 1]; cms[i] = cms[i + 1]; cs2[i] = cs2[i + 1]; }
+        UNROLL for (int m = 0; m < T; ++m) s[m] = fmaf(s2 * q[g + mi[m]].xs, acc[m], s[m]);
+    }
+}
 
 template <int bits, int T> DEV void row_sum(const uint8_t *w, int groups, float off, int row, int seg, int nseg,
                                      const QA *q, const int *mi, float *s, float *mag = nullptr) { // mag: sum of the absolute terms
@@ -148,6 +203,7 @@ template <int SEG, int NT> __global__ void k_gemm(Jobs J) {
     UNROLL for (int m = 0; m < NT; ++m) { s[m] = 0.f; mi[m] = min(m0 + m, J.M - 1) * j.qstride; }
     if (row < j.m.rows) {
         if (j.m.bits == 8) row_sum<8, NT>(j.m.w, j.m.groups, j.m.off, row, seg, SEG, j.q, mi, s);
+        else if (j.m.bits == 7) row_sum_nvfp4<NT>(j.m.w, j.m.groups, row, seg, SEG, j.q, mi, s);
         else if (j.m.bits == 2) row_sum<2, NT>(j.m.w, j.m.groups, j.m.off, row, seg, SEG, j.q, mi, s);
         else if (j.m.bits == 3) row_sum<3, NT>(j.m.w, j.m.groups, j.m.off, row, seg, SEG, j.q, mi, s);
         else row_sum<4, NT>(j.m.w, j.m.groups, j.m.off, row, seg, SEG, j.q, mi, s);
@@ -208,9 +264,9 @@ DEV void rotate(float *v, int t, int g, float (*f)[64], bool on = true) {
 }
 // Repack one tile per block in place and losslessly: HQ8 planes become bytes, then rows interleave.
 template <int bits> __global__ void k_repack(uint8_t *w) {
-    int r = threadIdx.x; enum { WD = 2 * bits };
-    uint8_t *b = w + (size_t)blockIdx.x * (512 * bits + 128); unsigned a[WD];
-    for (int i = 0; i < WD; ++i) a[i] = ((unsigned *)(b + r * 8 * bits))[i];
+    int r = threadIdx.x; enum { WD = bits == 7 ? 8 : 2 * bits, RB = bits == 7 ? 32 : 8 * bits, TST = bits == 7 ? 2432 : 512 * bits + 128 };
+    uint8_t *b = w + (size_t)blockIdx.x * TST; unsigned a[WD];
+    for (int i = 0; i < WD; ++i) a[i] = ((unsigned *)(b + r * RB))[i];
     if (bits == 8) {
         unsigned o[WD];
         for (int h = 0; h < 2; ++h) { // source word 2*plane + h
@@ -225,7 +281,7 @@ template <int bits> __global__ void k_repack(uint8_t *w) {
     }
     __syncthreads();
     const int cs = bits <= 3 ? 8 : 16;
-    for (int i = 0; i < WD; ++i) *(unsigned *)((uint8_t *)chunk(b, r, i * 4 / cs, 8 * bits, cs) + i * 4 % cs) = a[i];
+    for (int i = 0; i < WD; ++i) *(unsigned *)((uint8_t *)chunk(b, r, i * 4 / cs, RB, cs) + i * 4 % cs) = a[i];
 }
 // x: M rows of `cols`. plain and rot may each be null.
 __global__ void k_quant(const float *x, int stride, int groups, QA *plain, QA *rot) {
@@ -426,10 +482,9 @@ template <int PC> __global__ void k_deltanet(const float *cv, const float *cw, c
 DEV float inv_freq(int k) { return expf(-(float)(2 * k) / 64.f * 16.11809565f); }
 // k: normalize and rotate, write K and V rows at pos. One block per (token, kv head), 256 threads.
 // cos and sin of position / 1e7^(2k/64), k = 0..31
-template <int PC> __global__ void k_kv(const float *kr, const float *vr, const float *kn, float *Kc, float *Vc, const Step *st, const float2 *rope) {
+DEV void kv_body(const float *kr, const float *vr, const float *kn, float *Kc, float *Vc, int pos, size_t part, const float2 *rope) {
     __shared__ float x[256], ss[256];
     int m = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
-    const Row *w0 = (const Row *)st + m; const int pos = PC ? w0->s.pos : st->pos + m; const size_t part = PC ? (size_t)w0->slot * MAXPOS : 0;
     float v = kr[(size_t)m * 512 + h * 256 + i];
     ss[i] = v * v;
     __syncthreads();
@@ -444,11 +499,18 @@ template <int PC> __global__ void k_kv(const float *kr, const float *vr, const f
     size_t o = ((part + pos) * 2 + h) * 256 + i;
     Kc[o] = v; Vc[o] = vr[(size_t)m * 512 + h * 256 + i];
 }
-// One block per (query head, token). All positions < pos+m+1 are visible (valid up to the index budget).
-template <int PC> __global__ void k_attn(const float *qg, const float *qn, const float *Kc, const float *Vc, float *out, const Step *st, int off, const float2 *rope) {
-    __shared__ float q[256], ss[256], sc[MAXPOS];
-    int hq = blockIdx.x, m = blockIdx.y, i = threadIdx.x, hk = hq >> 3;
-    const Row *w0 = (const Row *)st + m; const int pos = PC ? w0->s.pos : st->pos + off + m, L = pos + 1; if (PC) { const size_t part = (size_t)w0->slot * MAXPOS * 512; Kc += part; Vc += part; }
+template <int PC> __global__ void k_kv(const float *kr, const float *vr, const float *kn, float *Kc, float *Vc, const Step *st, const float2 *rope) {
+    const Row *w0 = (const Row *)st + blockIdx.x;
+    kv_body(kr, vr, kn, Kc, Vc, PC ? w0->s.pos : st->pos + blockIdx.x, PC ? (size_t)w0->slot * MAXPOS : 0, rope);
+}
+__global__ void k_kv_par(const float *kr, const float *vr, const float *kn, float *Kc, float *Vc, const Step *st, const float2 *rope, int maxpos) {
+    const Row *w0 = (const Row *)st + blockIdx.x;
+    kv_body(kr, vr, kn, Kc, Vc, w0->s.pos, (size_t)w0->slot * maxpos, rope);
+}
+// One block per (query head, token). Online 32-position tiled FlashAttention (zero MAXPOS shared-memory cap).
+DEV void attn_body(const float *qg, const float *qn, const float *Kc, const float *Vc, float *out, int pos, const float2 *rope) {
+    __shared__ float q[256], ss[256], sc[32];
+    int hq = blockIdx.x, m = blockIdx.y, i = threadIdx.x, hk = hq >> 3, L = pos + 1;
     const float *qr = qg + ((size_t)m * 16 + hq) * 512;
     float v = qr[i];
     ss[i] = v * v;
@@ -463,38 +525,46 @@ template <int PC> __global__ void k_attn(const float *qg, const float *qn, const
     __syncthreads();
     q[i] = v;
     __syncthreads();
-    float mx = -1e30f;
-    // 8 threads share a position, 32 dims each.
+    float mx = -1e30f, sum_e = 0.f, acc = 0.f;
     int lane = i & 7, p0 = i >> 3;
-    for (int it = 0; it <= (L - 1) / 32; ++it) { // every thread runs the same number of barriers
-        int p = p0 + 32 * it;
+    for (int it = 0; it <= (L - 1) / 32; ++it) {
+        int pBase = 32 * it, p = pBase + p0, cnt = L - pBase < 32 ? L - pBase : 32;
         float d = 0.f;
         if (p < L) { const float *kp = Kc + ((size_t)p * 2 + hk) * 256 + lane * 32; float kv[32]; ld4(kv, kp, 32); UNROLL for (int t = 0; t < 32; ++t) d += q[lane * 32 + t] * kv[t]; }
         ss[i] = d;
         __syncthreads();
-        if (lane == 0 && p < L) { for (int t = 1; t < 8; ++t) d += ss[i + t]; d *= 1.f / 16.f; sc[p] = d; mx = fmaxf(mx, d); }
+        if (lane == 0 && p0 < cnt) { for (int t = 1; t < 8; ++t) d += ss[i + t]; sc[p0] = d * (1.f / 16.f); }
+        __syncthreads();
+        float tmx = mx, my_sc = i < cnt ? sc[i] : 0.f;
+        for (int t = 0; t < cnt; ++t) tmx = fmaxf(tmx, sc[t]);
+        float alpha = mx > -1e29f ? expf(mx - tmx) : 0.f;
+        mx = tmx;
+        __syncthreads();
+        if (i < cnt) sc[i] = expf(my_sc - mx);
+        __syncthreads();
+        acc *= alpha; sum_e *= alpha;
+        float te = 0.f;
+        for (int t = 0; t < cnt; ++t) { float w = sc[t]; te += w; acc += w * Vc[((size_t)(pBase + t) * 2 + hk) * 256 + i]; }
+        sum_e += te;
         __syncthreads();
     }
-    ss[i] = mx;
-    __syncthreads();
-    for (int l = 128; l; l >>= 1) { if (i < l) ss[i] = fmaxf(ss[i], ss[i + l]); __syncthreads(); }
-    mx = ss[0];
-    __syncthreads();
-    float e = 0.f;
-    for (int p = i; p < L; p += 256) { sc[p] = expf(sc[p] - mx); e += sc[p]; }
-    ss[i] = e;
-    __syncthreads();
-    for (int l = 128; l; l >>= 1) { if (i < l) ss[i] += ss[i + l]; __syncthreads(); }
-    float inv = 1.f / ss[0], acc = 0.f;
-    for (int p = 0; p < L; ++p) acc += sc[p] * Vc[((size_t)p * 2 + hk) * 256 + i];
-    out[((size_t)m * 16 + hq) * 256 + i] = acc * inv * sigm(qr[256 + i]);
+    out[((size_t)m * 16 + hq) * 256 + i] = acc * (1.f / sum_e) * sigm(qr[256 + i]);
 }
-// k_attn for prompt chunks: one block per (four query heads, token). The heads share one key and value head, so each cached key and value is read once for
-// four queries. Every sum keeps k_attn's order, so the results are the same bits. Used without an offset.
+template <int PC> __global__ void k_attn(const float *qg, const float *qn, const float *Kc, const float *Vc, float *out, const Step *st, int off, const float2 *rope) {
+    const Row *w0 = (const Row *)st + blockIdx.y;
+    const size_t part = PC ? (size_t)w0->slot * MAXPOS * 512 : 0;
+    attn_body(qg, qn, Kc + part, Vc + part, out, PC ? w0->s.pos : st->pos + off + blockIdx.y, rope);
+}
+__global__ void k_attn_par(const float *qg, const float *qn, const float *Kc, const float *Vc, float *out, const Step *st, const float2 *rope, int maxpos) {
+    const Row *w0 = (const Row *)st + blockIdx.y;
+    const size_t part = (size_t)w0->slot * maxpos * 512;
+    attn_body(qg, qn, Kc + part, Vc + part, out, w0->s.pos, rope);
+}
+// k_attn for prompt chunks: one block per (four query heads, token). Every sum keeps k_attn's order, so the results are the same bits.
 enum { AQ = 4 };
 __global__ void k_attnw(const float *qg, const float *qn, const float *Kc, const float *Vc, float *out, const Step *st, const float2 *rope) {
     const int pos = st->pos;
-    __shared__ __align__(16) float q[AQ][256]; __shared__ float ss[AQ][256], sc[AQ][MAXPOS];
+    __shared__ __align__(16) float q[AQ][256]; __shared__ float ss[AQ][256], sc[AQ][32];
     const int m = blockIdx.y, i = threadIdx.x, L = pos + m + 1, hk = blockIdx.x * AQ >> 3;
     const float *qr = qg + ((size_t)m * 16 + blockIdx.x * AQ) * 512;
     float v[AQ];
@@ -510,11 +580,13 @@ __global__ void k_attnw(const float *qg, const float *qn, const float *Kc, const
     __syncthreads();
     UNROLL for (int n = 0; n < AQ; ++n) q[n][i] = v[n];
     __syncthreads();
-    float mx[AQ]; UNROLL for (int n = 0; n < AQ; ++n) mx[n] = -1e30f;
-    const int lane = i & 7, p0 = i >> 3; // 8 threads share a position, 32 dims each
+    float mx[AQ], sum_e[AQ], acc[AQ];
+    UNROLL for (int n = 0; n < AQ; ++n) { mx[n] = -1e30f; sum_e[n] = 0.f; acc[n] = 0.f; }
+    const int lane = i & 7, p0 = i >> 3;
     float ql[AQ][32]; UNROLL for (int n = 0; n < AQ; ++n) ld4(ql[n], q[n] + lane * 32, 32);
+    const float *vp = Vc + hk * 256 + i;
     for (int it = 0; it <= (L - 1) / 32; ++it) {
-        const int p = p0 + 32 * it;
+        const int pBase = 32 * it, p = pBase + p0, cnt = L - pBase < 32 ? L - pBase : 32;
         float d[AQ]; UNROLL for (int n = 0; n < AQ; ++n) d[n] = 0.f;
         if (p < L) {
             float kv[32]; ld4(kv, Kc + ((size_t)p * 2 + hk) * 256 + lane * 32, 32);
@@ -522,25 +594,29 @@ __global__ void k_attnw(const float *qg, const float *qn, const float *Kc, const
         }
         UNROLL for (int n = 0; n < AQ; ++n) ss[n][i] = d[n];
         __syncthreads();
-        if (lane == 0 && p < L) UNROLL for (int n = 0; n < AQ; ++n) { UNROLL for (int t = 1; t < 8; ++t) d[n] += ss[n][i + t]; d[n] *= 1.f / 16.f; sc[n][p] = d[n]; mx[n] = fmaxf(mx[n], d[n]); }
+        if (lane == 0 && p0 < cnt) UNROLL for (int n = 0; n < AQ; ++n) { UNROLL for (int t = 1; t < 8; ++t) d[n] += ss[n][i + t]; sc[n][p0] = d[n] * (1.f / 16.f); }
+        __syncthreads();
+        float tmx[AQ], alpha[AQ], my_sc[AQ];
+        UNROLL for (int n = 0; n < AQ; ++n) {
+            my_sc[n] = i < cnt ? sc[n][i] : 0.f;
+            tmx[n] = mx[n];
+            for (int t = 0; t < cnt; ++t) tmx[n] = fmaxf(tmx[n], sc[n][t]);
+            alpha[n] = mx[n] > -1e29f ? expf(mx[n] - tmx[n]) : 0.f;
+            mx[n] = tmx[n];
+        }
+        __syncthreads();
+        if (i < cnt) UNROLL for (int n = 0; n < AQ; ++n) sc[n][i] = expf(my_sc[n] - mx[n]);
+        __syncthreads();
+        float te[AQ];
+        UNROLL for (int n = 0; n < AQ; ++n) { acc[n] *= alpha[n]; sum_e[n] *= alpha[n]; te[n] = 0.f; }
+        for (int t = 0; t < cnt; ++t) {
+            const float x = vp[(size_t)(pBase + t) * 512];
+            UNROLL for (int n = 0; n < AQ; ++n) { float w = sc[n][t]; te[n] += w; acc[n] += w * x; }
+        }
+        UNROLL for (int n = 0; n < AQ; ++n) sum_e[n] += te[n];
         __syncthreads();
     }
-    UNROLL for (int n = 0; n < AQ; ++n) ss[n][i] = mx[n];
-    __syncthreads();
-    for (int l = 128; l; l >>= 1) { if (i < l) UNROLL for (int n = 0; n < AQ; ++n) ss[n][i] = fmaxf(ss[n][i], ss[n][i + l]); __syncthreads(); }
-    UNROLL for (int n = 0; n < AQ; ++n) mx[n] = ss[n][0];
-    __syncthreads();
-    UNROLL for (int n = 0; n < AQ; ++n) { float e = 0.f; for (int p = i; p < L; p += 256) { sc[n][p] = expf(sc[n][p] - mx[n]); e += sc[n][p]; } ss[n][i] = e; }
-    __syncthreads();
-    for (int l = 128; l; l >>= 1) { if (i < l) UNROLL for (int n = 0; n < AQ; ++n) ss[n][i] += ss[n][i + l]; __syncthreads(); }
-    float acc[AQ]; UNROLL for (int n = 0; n < AQ; ++n) acc[n] = 0.f;
-    const float *vp = Vc + hk * 256 + i; int p = 0;
-    for (; p + 8 <= L; p += 8) { // the eight loads are issued together
-        float x[8]; UNROLL for (int t = 0; t < 8; ++t) x[t] = vp[(size_t)(p + t) * 512];
-        UNROLL for (int t = 0; t < 8; ++t) UNROLL for (int n = 0; n < AQ; ++n) acc[n] += sc[n][p + t] * x[t];
-    }
-    for (; p < L; ++p) { const float x = vp[(size_t)p * 512]; UNROLL for (int n = 0; n < AQ; ++n) acc[n] += sc[n][p] * x; }
-    UNROLL for (int n = 0; n < AQ; ++n) out[((size_t)m * 16 + blockIdx.x * AQ + n) * 256 + i] = acc[n] * (1.f / ss[n][0]) * sigm(qr[n * 512 + 256 + i]);
+    UNROLL for (int n = 0; n < AQ; ++n) out[((size_t)m * 16 + blockIdx.x * AQ + n) * 256 + i] = acc[n] * (1.f / sum_e[n]) * sigm(qr[n * 512 + 256 + i]);
 }
 
 // --- mixture of experts ---------------------------------------------------------------------------
@@ -567,7 +643,9 @@ template <int bits, int SEG> __global__ void k_expert(const uint8_t *w, size_t p
     int h = blockIdx.y, r = threadIdx.x & 63, seg = threadIdx.x >> 6, row = blockIdx.x * 64 + r;
     const QA *x = q + (size_t)(per_hit ? h : h / TK) * groups;
     float s[TB]; s[0] = 0.f;
-    const int mi = 0; row_sum<bits, 1>(w + pitch * sel[h], groups, off, row, seg, SEG, x, &mi, s);
+    const int mi = 0;
+    if (bits == 7) row_sum_nvfp4<1>(w + pitch * sel[h], groups, row, seg, SEG, x, &mi, s);
+    else row_sum<bits, 1>(w + pitch * sel[h], groups, off, row, seg, SEG, x, &mi, s);
     sh[seg][r] = s[0];
     __syncthreads();
     if (!seg) { float t = 0.f; for (int k = 0; k < SEG; ++k) t += sh[k][r]; y[(size_t)h * rows + row] = t; }
@@ -614,22 +692,74 @@ template <int bits, int SEG, int T> DEV void item_rows(const uint8_t *w, int row
     __syncthreads();
     if (!seg) for (int m = 0; m < n; ++m) UNROLL for (int k = 0; k < RW; ++k) { float t = 0.f; UNROLL for (int a = 0; a < SEG; ++a) t += sh[a][r0 + k][m]; y[(size_t)it[2 + m] * rows + rt * 64 + r0 + k] = t; }
 }
+template <int SEG, int T> DEV void item_rows_nvfp4(const uint8_t *w, int rows, int groups, const QA *q, const int *it, int per_hit, int rt, int r0, int seg, float (*sh)[64][GN], float *y) {
+    enum { TST = 2432 };
+    const int n = it[1]; const uint8_t *b0 = w + (size_t)rt * groups * TST; int mi[T]; float s[RW][T];
+    UNROLL for (int m = 0; m < T; ++m) { const int h = it[2 + (m < n ? m : 0)]; mi[m] = (per_hit ? h : h / TK) * groups; UNROLL for (int k = 0; k < RW; ++k) s[k][m] = 0.f; }
+    Grp c[RW], nx[RW]; unsigned cms[RW], nms[RW]; float cs2[RW], ns2[RW];
+    auto get = [&](int g) {
+        const uint8_t *b = b0 + (size_t)g * TST;
+        UNROLL for (int k = 0; k < RW; ++k) {
+            group_load<7>(nx[k], b, r0 + k);
+            nms[k] = ((const unsigned *)(b + 2048))[r0 + k];
+            ns2[k] = ((const float *)(b + 2304))[(r0 + k) >> 2];
+        }
+    };
+    get(seg);
+    for (int g = seg; g < groups; g += SEG) {
+        UNROLL for (int k = 0; k < RW; ++k) { c[k] = nx[k]; cms[k] = nms[k]; cs2[k] = ns2[k]; }
+        if (g + SEG < groups) get(g + SEG);
+        float acc[RW][T]; UNROLL for (int k = 0; k < RW; ++k) UNROLL for (int m = 0; m < T; ++m) acc[k][m] = 0.f;
+        UNROLL for (int blk = 0; blk < 4; ++blk) {
+            unsigned e0[RW], o0[RW], e1[RW], o1[RW]; float bsc[RW];
+            UNROLL for (int k = 0; k < RW; ++k) {
+                unsigned long long w64 = blk < 2 ? (blk == 0 ? c[k].u[0].x : c[k].u[0].y) : (blk == 2 ? c[k].u[1].x : c[k].u[1].y);
+                unsigned v = (unsigned)w64, z = (unsigned)(w64 >> 32);
+                e0[k] = e2m1x4_s8x4(v & 0x0f0f0f0fu); o0[k] = e2m1x4_s8x4((v >> 4) & 0x0f0f0f0fu);
+                e1[k] = e2m1x4_s8x4(z & 0x0f0f0f0fu); o1[k] = e2m1x4_s8x4((z >> 4) & 0x0f0f0f0fu);
+                bsc[k] = ue4m3_f32((uint8_t)(cms[k] >> (8 * blk)));
+            }
+            UNROLL for (int m = 0; m < T; ++m) {
+                const uint4 x = *(const uint4 *)(q[g + mi[m]].nb + 4 * blk);
+                UNROLL for (int k = 0; k < RW; ++k) {
+                    int d = dp4_ss(o1[k], x.w, dp4_ss(e1[k], x.z, dp4_ss(o0[k], x.y, dp4_ss(e0[k], x.x, 0))));
+                    acc[k][m] = fmaf((float)d, bsc[k], acc[k][m]);
+                }
+            }
+        }
+        UNROLL for (int m = 0; m < T; ++m) {
+            const float xs = 0.5f * q[g + mi[m]].xs;
+            UNROLL for (int k = 0; k < RW; ++k) s[k][m] = fmaf(cs2[k] * xs, acc[k][m], s[k][m]);
+        }
+    }
+    UNROLL for (int k = 0; k < RW; ++k) UNROLL for (int m = 0; m < T; ++m) sh[seg][r0 + k][m] = s[k][m];
+    __syncthreads();
+    if (!seg) for (int m = 0; m < n; ++m) UNROLL for (int k = 0; k < RW; ++k) { float t = 0.f; UNROLL for (int a = 0; a < SEG; ++a) t += sh[a][r0 + k][m]; y[(size_t)it[2 + m] * rows + rt * 64 + r0 + k] = t; }
+}
 template <int bits, int SEG> __global__ void k_expertw(const uint8_t *w, size_t pitch, int rows, int groups, float off, const int *items, const QA *q, int per_hit, float *y) {
     __shared__ float sh[SEG][64][GN]; const int *it = items + blockIdx.y * GW; const int n = it[1]; if (!n) return;
     const int t = threadIdx.x, seg = t / (64 / RW), r0 = t % (64 / RW) * RW, rt = blockIdx.x; w += pitch * it[0]; // SEG * 64 / RW threads
+    if (bits == 7) {
+        if (n == 1) item_rows_nvfp4<SEG, 1>(w, rows, groups, q, it, per_hit, rt, r0, seg, sh, y);
+        else if (n == 2) item_rows_nvfp4<SEG, 2>(w, rows, groups, q, it, per_hit, rt, r0, seg, sh, y);
+        else if (n <= 4) item_rows_nvfp4<SEG, 4>(w, rows, groups, q, it, per_hit, rt, r0, seg, sh, y);
+        else if (n <= 8) item_rows_nvfp4<SEG, 8>(w, rows, groups, q, it, per_hit, rt, r0, seg, sh, y);
+        else item_rows_nvfp4<SEG, 16>(w, rows, groups, q, it, per_hit, rt, r0, seg, sh, y);
+        return;
+    }
     if (n == 1) item_rows<bits, SEG, 1>(w, rows, groups, off, q, it, per_hit, rt, r0, seg, sh, y);
     else if (n == 2) item_rows<bits, SEG, 2>(w, rows, groups, off, q, it, per_hit, rt, r0, seg, sh, y);
     else if (n <= 4) item_rows<bits, SEG, 4>(w, rows, groups, off, q, it, per_hit, rt, r0, seg, sh, y);
     else if (n <= 8) item_rows<bits, SEG, 8>(w, rows, groups, off, q, it, per_hit, rt, r0, seg, sh, y);
     else item_rows<bits, SEG, 16>(w, rows, groups, off, q, it, per_hit, rt, r0, seg, sh, y);
 }
-// silu(g) * u over `n` values per row with g and u separate, then rotate and quantize. 64 threads per row.
-__global__ void k_swiglu(const float *g0, const float *u0, int stride, QA *q) {
+// silu(g) * u over `n` values per row with g and u separate, then optionally rotate and quantize. 64 threads per row.
+__global__ void k_swiglu(const float *g0, const float *u0, int stride, QA *q, int rot) {
     __shared__ QShared S;
     int h = blockIdx.x, t = threadIdx.x & 7, g = threadIdx.x >> 3;
     float v[8];
     UNROLL for (int i = 0; i < 8; ++i) { size_t o = (size_t)h * stride + g * 64 + 8 * t + i; float a = g0[o]; v[i] = a * sigm(a) * u0[o]; }
-    rotate(v, t, g, S.f);
+    if (rot) rotate(v, t, g, S.f);
     quant_group(v, t, g, S.mx, S.q, q + (size_t)h * 8 + g);
 }
 // hy += 2*sigmoid(inj/4) * (sigmoid(gate)*shared + sum w*expert)
@@ -650,15 +780,15 @@ __global__ void k_embed(const uint8_t *w, const int *tok, int M, float *out, int
     float v = f16(((const uint16_t *)(b + 2048))[r & 63]) * hq4_at(b + (r & 63) * 32, c & 63);
     for (int s = 0; s < rep; ++s) out[((size_t)m * rep + s) * H + c] = v;
 }
-// 16 rows of 128 nibbles per token from HQ_PAGE pages, then rotate and quantize. 256 threads per token.
-__global__ void k_engram(const uint8_t *pages, const long long *rows, QA *q) {
+// 16 rows of 128 nibbles per token from HQ_PAGE pages, then optionally rotate and quantize. 256 threads per token.
+__global__ void k_engram(const uint8_t *pages, const long long *rows, QA *q, int rot) {
     __shared__ QShared S[4];
     int m = blockIdx.x, t = threadIdx.x, c0 = 8 * t, gg = t >> 3, c = gg >> 3, g = gg & 7;
     long long row = rows[m * 16 + (c0 >> 7)]; int col = c0 & 127, slot = (int)(row % 60);
     const uint8_t *pg = pages + (row / 60) * 4096;
     float sc = f16(((const uint16_t *)(pg + 3840))[slot * 2 + (col >> 6)]), v[8];
     for (int i = 0; i < 8; ++i) { unsigned b = pg[slot * 64 + ((col + i) >> 1)]; v[i] = sc * ((float)(i & 1 ? b >> 4 : b & 15) - 8.f); }
-    rotate(v, t & 7, g, S[c].f);
+    if (rot) rotate(v, t & 7, g, S[c].f);
     quant_group(v, t & 7, g, S[c].mx, S[c].q, q + (size_t)m * 32 + gg);
 }
 // gate per stream: sign-sqrt of the scaled dot of the two normalized tensors; gv = sigmoid(gate) * v.
@@ -846,15 +976,20 @@ template __global__ void k_hup<8>(const float *, const float *, Mat, int, float 
 template __global__ void k_repack<2>(uint8_t *);
 template __global__ void k_repack<3>(uint8_t *);
 template __global__ void k_repack<4>(uint8_t *);
+template __global__ void k_repack<7>(uint8_t *);
 template __global__ void k_repack<8>(uint8_t *);
 template __global__ void k_expert<2, 4>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
 template __global__ void k_expert<2, 2>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
 template __global__ void k_expert<3, 4>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
 template __global__ void k_expert<3, 2>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
+template __global__ void k_expert<7, 4>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
+template __global__ void k_expert<7, 2>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
 template __global__ void k_expertw<2, 4>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
 template __global__ void k_expertw<2, 2>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
 template __global__ void k_expertw<3, 4>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
 template __global__ void k_expertw<3, 2>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
+template __global__ void k_expertw<7, 4>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
+template __global__ void k_expertw<7, 2>(const uint8_t *, size_t, int, int, float, const int *, const QA *, int, float *);
 template __global__ void k_kv<0>(const float *, const float *, const float *, float *, float *, const Step *, const float2 *);
 template __global__ void k_attn<0>(const float *, const float *, const float *, const float *, float *, const Step *, int, const float2 *);
 template __global__ void k_deltanet<0>(const float *, const float *, const float *, const float *, const float *, const float *, const float *, const float *, float *, float *, const Step *, int, float *, int, float *);
