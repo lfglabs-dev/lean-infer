@@ -176,4 +176,16 @@ opaque residentKeep (slot n : UInt32) : IO Unit
 @[extern "linfer_resident_session_drop"]
 opaque residentDrop (slot : UInt32) : IO Unit
 
+/-! GPU-resident Cohere Transcribe 2.0 (`cuda/cohere_asr.h`) Speech-to-Text session. -/
+
+@[extern "linfer_cohere_asr_session_open"]
+opaque asrOpen (path : @& String) : IO Unit
+
+@[extern "linfer_cohere_asr_session_close"]
+opaque asrClose (tag : UInt32 := 0) : IO Unit
+
+@[extern "linfer_cohere_asr_session_transcribe"]
+opaque asrTranscribe (audio : @& ByteArray) (lang : @& String)
+    (cleanMode wantWords streamFd : UInt32) : IO ByteArray
+
 end LeanInfer.Host

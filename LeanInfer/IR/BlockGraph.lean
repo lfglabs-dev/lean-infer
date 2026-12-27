@@ -119,6 +119,14 @@ inductive SequenceMixOp where
   | windowedCausalAttn
       (numQHeads numKvHeads headDim window : Nat) (useRope : Bool)
       (projQuant : QuantFormat)
+  /-- Bidirectional Conformer self-attention + GLU-depthwise-conv module (Cohere Transcribe 2.0 encoder). -/
+  | conformerBiAttnConv
+      (numHeads headDim convKernel : Nat)
+      (attnQuant convQuant : QuantFormat)
+  /-- Causal GQA self-attention + cross-attention over encoder hidden states (Cohere Transcribe 2.0 decoder). -/
+  | causalCrossAttn
+      (numQHeads numKvHeads numCrossKvHeads headDim : Nat)
+      (projQuant : QuantFormat)
   deriving Repr, DecidableEq, Inhabited, BEq
 
 /-- Feed-forward / Mixture-of-Experts operator kind inside a decoder block. -/

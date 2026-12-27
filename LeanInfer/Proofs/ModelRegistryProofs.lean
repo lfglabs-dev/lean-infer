@@ -36,6 +36,22 @@ theorem lookupModel_sound (id : String) (p : ModelPlugin)
 theorem registry_lookup_llama : (lookupModel "llama-3-8b").map ModelPlugin.arch = some llama3_8b := by
   decide
 
+theorem registry_lookup_cohere_asr :
+    (lookupModel "cohere-transcribe-2.0").map ModelPlugin.arch = some cohereTranscribe2_0 := by
+  decide
+
+theorem registry_lookup_lighton_ocr3 :
+    (lookupModel "lighton-ocr-3-4b").map ModelPlugin.arch = some lightOnOcr3_4b := by
+  decide
+
+theorem registry_lookup_qwen3_embed :
+    (lookupModel "qwen3-embedding-0.6b").map ModelPlugin.arch = some qwen3Embedding0_6b := by
+  decide
+
+theorem registry_lookup_qwen3_rerank :
+    (lookupModel "qwen3-reranker-0.6b-seq-cls").map ModelPlugin.arch = some qwen3Reranker0_6b := by
+  decide
+
 theorem registry_unknown : lookupModel "unknown" = none := by decide
 
 theorem duplicate_registry_rejected :

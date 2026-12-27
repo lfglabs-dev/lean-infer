@@ -121,6 +121,7 @@ structure ServerConfig where
   cdspProbe : Option CdspProbeReceipt := none
   tokenizer : Option Qwen4Tokenizer := none
   runtime : Option Qwen4Runtime := none
+  asrReady : Bool := false
   /-- Completions that may run at the same time. More than one needs the CUDA session. -/
   parallel : Nat := 1
   deriving Inhabited
@@ -150,7 +151,8 @@ def healthJsonWithTelemetry (cfg : ServerConfig) (tl : LiveTelemetry) : String :
     ",\"hvx_units\":" ++ toString hvx ++
     ",\"vtcm_mb\":" ++ toString vtcm ++
     ",\"tokenizer_ready\":" ++ (if cfg.tokenizer.isSome then "true" else "false") ++
-    ",\"model_ready\":" ++ (if cfg.runtime.isSome then "true" else "false") ++
+    ",\"model_ready\":" ++ (if cfg.runtime.isSome || cfg.asrReady then "true" else "false") ++
+    ",\"asr_ready\":" ++ (if cfg.asrReady then "true" else "false") ++
     ",\"state\":\"" ++ jsonEscape tl.state ++
     "\",\"phase\":\"" ++ jsonEscape tl.phase ++
     "\",\"tok_s\":" ++ formatTenthsJson tl.tokPerSecTenths ++
@@ -159,9 +161,13 @@ def healthJsonWithTelemetry (cfg : ServerConfig) (tl : LiveTelemetry) : String :
 def healthJson (cfg : ServerConfig) : String :=
   healthJsonWithTelemetry cfg {}
 
-def modelsJson : String :=
+def modelsJsonFor (cfg : ServerConfig) : String :=
+  let extra := if cfg.asrReady then ["cohere-transcribe", "cohere-transcribe-2.0"] else []
   "{\"object\":\"list\",\"data\":[" ++
-    joinComma ((serveModelId :: serveAliases).map modelObject) ++ "]}"
+    joinComma ((serveModelId :: (serveAliases ++ extra)).map modelObject) ++ "]}"
+
+def modelsJson : String :=
+  modelsJsonFor { prefixEntries := 0 }
 
 def errorJson (msg : String) : String :=
   "{\"error\":{\"message\":\"" ++ jsonEscape msg ++ "\",\"type\":\"invalid_request_error\"}}"
@@ -477,13 +483,231 @@ def decodeTokensSeeded (promptIds : Array UInt32) (width count : Nat)
 
 abbrev ServeState := ServerConfig
 
+structure AsrFormRequest where
+  fileBytes      : ByteArray := ByteArray.empty
+  language       : String := ""
+  responseFormat : String := "json"
+  wantWords      : Bool := false
+  cleanMode      : Bool := false
+  stream         : Bool := false
+
+structure AsrTimedWord where
+  word    : String
+  startCs : Nat
+  endCs   : Nat
+
+structure AsrDecodedPacket where
+  wasAuto      : Bool
+  durationMs   : Nat
+  detectedLang : String
+  text         : String
+  words        : Array AsrTimedWord
+
+private def readU32LE (ba : ByteArray) (off : Nat) : Nat :=
+  if off + 4 > ba.size then 0
+  else
+    (ba.get! off).toNat +
+    ((ba.get! (off + 1)).toNat <<< 8) +
+    ((ba.get! (off + 2)).toNat <<< 16) +
+    ((ba.get! (off + 3)).toNat <<< 24)
+
+private def decodeAsrPacket (pkt : ByteArray) : AsrDecodedPacket := Id.run do
+  if pkt.size < 20 then
+    return { wasAuto := true, durationMs := 0, detectedLang := "en", text := "", words := #[] }
+  let wasAuto := readU32LE pkt 0 != 0
+  let durMs := readU32LE pkt 4
+  let langLen := readU32LE pkt 8
+  let textLen := readU32LE pkt 12
+  let nWords := readU32LE pkt 16
+  let mut off := 20
+  let lang :=
+    if off + langLen ≤ pkt.size then String.fromUTF8Lossy (pkt.extract off (off + langLen)) else "en"
+  off := off + langLen
+  let txt :=
+    if off + textLen ≤ pkt.size then String.fromUTF8Lossy (pkt.extract off (off + textLen)) else ""
+  off := off + textLen
+  let mut words : Array AsrTimedWord := #[]
+  for _ in [:nWords] do
+    if off + 12 ≤ pkt.size then
+      let scs := readU32LE pkt off
+      let ecs := readU32LE pkt (off + 4)
+      let wl := readU32LE pkt (off + 8)
+      off := off + 12
+      if off + wl ≤ pkt.size then
+        let w := String.fromUTF8Lossy (pkt.extract off (off + wl))
+        words := words.push { word := w, startCs := scs, endCs := ecs }
+        off := off + wl
+  return { wasAuto := wasAuto, durationMs := durMs, detectedLang := lang, text := txt, words := words }
+
+private def formatCentisec (cs : Nat) : String :=
+  let s := cs / 100
+  let rem := cs % 100
+  let pad := if rem < 10 then "0" else ""
+  s!"{s}.{pad}{rem}"
+
+private def formatMillisec (ms : Nat) : String :=
+  let s := ms / 1000
+  let rem := ms % 1000
+  let pad := if rem < 10 then "00" else if rem < 100 then "0" else ""
+  s!"{s}.{pad}{rem}"
+
+private def findSubBytes? (hay needle : ByteArray) (start : Nat) : Option Nat := Id.run do
+  if needle.isEmpty || start + needle.size > hay.size then return none
+  let b0 := needle.get! 0
+  let last := hay.size - needle.size
+  for i in [start : last + 1] do
+    if hay.get! i == b0 then
+      let mut ok := true
+      for j in [1 : needle.size] do
+        if hay.get! (i + j) != needle.get! j then
+          ok := false
+          break
+      if ok then return some i
+  return none
+
+private def extractMultipartBoundary? (headers : Array (String × String)) : Option String := Id.run do
+  for (k, v) in headers do
+    if asciiEqIgnoreCase k "content-type" then
+      let parts := v.splitOn "boundary="
+      match parts with
+      | _ :: b :: _ =>
+        let raw := (b.splitOn ";" |>.headD b).trimAscii.toString
+        let clean :=
+          if raw.startsWith "\"" && raw.endsWith "\"" && raw.length ≥ 2 then
+            ((raw.drop 1).dropEnd 1).toString
+          else raw
+        if !clean.isEmpty then return some clean
+      | _ => pure ()
+  return none
+
+private def extractFormFieldName? (partHeaders : String) : Option String := Id.run do
+  for ln in partHeaders.splitOn "\r\n" do
+    let low := ln.toLower
+    if low.startsWith "content-disposition:" then
+      match ln.splitOn "name=\"" with
+      | _ :: rest :: _ =>
+        let nm := rest.splitOn "\"" |>.headD ""
+        if !nm.isEmpty then return some nm
+      | _ => pure ()
+  return none
+
+private def parseAsrMultipart? (headers : Array (String × String)) (rawBody : ByteArray) : Option AsrFormRequest := Id.run do
+  let some boundary := extractMultipartBoundary? headers | return none
+  let delim := ("--" ++ boundary).toUTF8
+  let crlf2 := "\r\n\r\n".toUTF8
+  let some firstPos := findSubBytes? rawBody delim 0 | return none
+  let mut pos := firstPos + delim.size
+  let mut out : AsrFormRequest := {}
+  let mut safety := 0
+  while pos + 2 ≤ rawBody.size && safety < 64 do
+    safety := safety + 1
+    if rawBody.get! pos == 45 && rawBody.get! (pos + 1) == 45 then
+      break
+    if rawBody.get! pos == 13 && rawBody.get! (pos + 1) == 10 then
+      pos := pos + 2
+    let some hdrEnd := findSubBytes? rawBody crlf2 pos | break
+    let hdrStr := String.fromUTF8Lossy (rawBody.extract pos hdrEnd)
+    let valStart := hdrEnd + 4
+    let nextDelim? := findSubBytes? rawBody delim valStart
+    let valEndRaw := match nextDelim? with | some nd => nd | none => rawBody.size
+    let valEnd :=
+      if valEndRaw ≥ valStart + 2 &&
+         rawBody.get! (valEndRaw - 2) == 13 &&
+         rawBody.get! (valEndRaw - 1) == 10 then
+        valEndRaw - 2
+      else valEndRaw
+    if let some name := extractFormFieldName? hdrStr then
+      let sliceBytes := rawBody.extract valStart valEnd
+      if name == "file" then
+        out := { out with fileBytes := sliceBytes }
+      else
+        let vStr := (String.fromUTF8Lossy sliceBytes).trimAscii.toString
+        if name == "language" then
+          out := { out with language := vStr }
+        else if name == "response_format" then
+          out := { out with responseFormat := vStr.toLower }
+        else if name == "timestamp_granularities[]" || name == "timestamp_granularities" then
+          if vStr.toLower == "word" then out := { out with wantWords := true }
+        else if name == "transcript_mode" then
+          if vStr.toLower == "clean" then out := { out with cleanMode := true }
+        else if name == "stream" then
+          let vl := vStr.toLower
+          if vl == "true" || vl == "1" then out := { out with stream := true }
+    match nextDelim? with
+    | some nd => pos := nd + delim.size
+    | none => break
+  if out.fileBytes.isEmpty then return none
+  if out.responseFormat == "verbose_json" then
+    out := { out with wantWords := true }
+  return some out
+
+private def asrSparkHeaders (pkt : AsrDecodedPacket) : Array (String × String) :=
+  let src := if pkt.wasAuto then "auto" else "explicit"
+  let base := #[
+    ("X-Spark-Language-Source", src),
+    ("X-Spark-Audio-Duration-Seconds", formatMillisec pkt.durationMs)
+  ]
+  if pkt.detectedLang.isEmpty then base
+  else #[("X-Spark-Detected-Language", pkt.detectedLang)] ++ base
+
+private def formatAsrBody (form : AsrFormRequest) (pkt : AsrDecodedPacket) : (String × String) :=
+  if form.responseFormat == "text" then
+    ("text/plain; charset=utf-8", pkt.text)
+  else if form.responseFormat == "verbose_json" || form.wantWords then
+    let wordsJson := joinComma (pkt.words.toList.map fun w =>
+      "{\"word\":\"" ++ jsonEscape w.word ++
+      "\",\"start\":" ++ formatCentisec w.startCs ++
+      ",\"end\":" ++ formatCentisec w.endCs ++ "}")
+    let durStr := formatMillisec pkt.durationMs
+    let body :=
+      "{\"task\":\"transcribe\",\"language\":\"" ++ jsonEscape pkt.detectedLang ++
+      "\",\"duration\":" ++ durStr ++
+      ",\"text\":\"" ++ jsonEscape pkt.text ++
+      "\",\"words\":[" ++ wordsJson ++ "]" ++
+      ",\"usage\":{\"type\":\"duration\",\"seconds\":" ++ durStr ++ "}}"
+    ("application/json", body)
+  else
+    ("application/json", "{\"text\":\"" ++ jsonEscape pkt.text ++ "\"}")
+
+private def runAsrHttp (state : ServeState) (req : HttpRequest) : IO (HttpResponse × Array (String × String)) := do
+  if !state.asrReady then
+    return (HttpResponse.json 503 (errorJson "ASR model not loaded (--asr-model)"), #[])
+  let rawBytes := req.bodySlice.ba.extract req.bodySlice.off (req.bodySlice.off + req.bodySlice.len)
+  let some form := parseAsrMultipart? req.headers rawBytes
+    | return (HttpResponse.json 400 (errorJson "expected multipart/form-data with non-empty 'file'"), #[])
+  try
+    let pktRaw ← asrTranscribe form.fileBytes form.language
+      (if form.cleanMode then 1 else 0) (if form.wantWords then 1 else 0) 0
+    let pkt := decodeAsrPacket pktRaw
+    let (ctype, bodyStr) := formatAsrBody form pkt
+    return ({ status := 200, contentType := ctype, body := bodyStr.toUTF8 }, asrSparkHeaders pkt)
+  catch e =>
+    return (HttpResponse.json 400 (errorJson (toString e)), #[])
+
+private def writeResponseWithExtraHeaders (fd : Fd) (resp : HttpResponse) (extra : Array (String × String)) : IO Unit := do
+  if extra.isEmpty then
+    discard <| writeAll fd resp.toWireBytes false
+  else
+    let statusText := if resp.status == 200 then "OK" else "Bad Request"
+    let mut head :=
+      s!"HTTP/1.1 {resp.status} {statusText}\r\n" ++
+      s!"Content-Type: {resp.contentType}\r\n" ++
+      s!"Content-Length: {resp.body.size}\r\n"
+    for (k, v) in extra do
+      head := head ++ s!"{k}: {v}\r\n"
+    head := head ++ "Connection: close\r\n\r\n"
+    discard <| writeAll fd (head.toUTF8 ++ resp.body) false
+
 def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := do
   let body := req.bodySlice.toStringLossy
   if req.method == "GET" && req.path == "/health" then
     let tl ← readLiveTelemetry
     return HttpResponse.json 200 (healthJsonWithTelemetry state tl)
   if req.method == "GET" && req.path == "/v1/models" then
-    return HttpResponse.json 200 modelsJson
+    return HttpResponse.json 200 (modelsJsonFor state)
+  if req.method == "POST" && req.path == "/v1/audio/transcriptions" then
+    let (resp, _) ← runAsrHttp state req
+    return resp
   if req.method == "POST" && req.path == "/v1/chat/completions" then
     if req.bodySlice.len > maxServeBodyBytes then
       return HttpResponse.json 413 (errorJson "request body too large")
@@ -537,7 +761,8 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
         else
           let text := decodeIds tok (tokens.toArray.map (·.toUInt32)) true
           return HttpResponse.json 200 (completionTextJson text)
-  if req.path == "/health" || req.path == "/v1/models" || req.path == "/v1/chat/completions" then
+  if req.path == "/health" || req.path == "/v1/models" || req.path == "/v1/chat/completions" ||
+     req.path == "/v1/audio/transcriptions" then
     return HttpResponse.json 405 (errorJson "method not allowed")
   return HttpResponse.json 404 (errorJson "not found")
 
@@ -545,7 +770,8 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
 def serveRoutes (state : ServeState) : Array RouteEntry :=
   #[ { method := "GET", path := "/health", handler := handleRequest state }
    , { method := "GET", path := "/v1/models", handler := handleRequest state }
-   , { method := "POST", path := "/v1/chat/completions", handler := handleRequest state } ]
+   , { method := "POST", path := "/v1/chat/completions", handler := handleRequest state }
+   , { method := "POST", path := "/v1/audio/transcriptions", handler := handleRequest state } ]
 
 /-- In-process dispatch. Unknown paths are 404; a body the parser already rejected is 400. -/
 def dispatchServe (state : ServeState) (req : HttpRequest) : IO HttpResponse :=
@@ -808,6 +1034,40 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
     let errChunk := "data: " ++ errorJson (toString e) ++ "\n\ndata: [DONE]\n\n"
     discard <| writeAll clientFd errChunk.toUTF8 false
 
+private def handleAsrConnectionFd (clientFd : Fd) (state : ServeState) (req : HttpRequest) : IO Unit := do
+  if !state.asrReady then
+    let resp := HttpResponse.json 503 (errorJson "ASR model not loaded (--asr-model)")
+    discard <| writeAll clientFd resp.toWireBytes false
+    return
+  let rawBytes := req.bodySlice.ba.extract req.bodySlice.off (req.bodySlice.off + req.bodySlice.len)
+  let some form := parseAsrMultipart? req.headers rawBytes
+    | do
+      let resp := HttpResponse.json 400 (errorJson "expected multipart/form-data with non-empty 'file'")
+      discard <| writeAll clientFd resp.toWireBytes false
+      return
+  if form.stream then
+    let sseHead :=
+      "HTTP/1.1 200 OK\r\n" ++
+      "Content-Type: text/event-stream; charset=utf-8\r\n" ++
+      "Cache-Control: no-cache\r\n" ++
+      "X-Accel-Buffering: no\r\n" ++
+      "Connection: close\r\n\r\n"
+    match ← writeAll clientFd sseHead.toUTF8 false with
+    | .error _ => return
+    | .ok _ => pure ()
+    try
+      discard <| asrTranscribe form.fileBytes form.language
+        (if form.cleanMode then 1 else 0) 0 clientFd.raw
+      let doneWire :=
+        "data: {\"id\":\"chatcmpl-asr\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+      discard <| writeAll clientFd doneWire.toUTF8 false
+    catch e =>
+      let errWire := "data: " ++ errorJson (toString e) ++ "\n\ndata: [DONE]\n\n"
+      discard <| writeAll clientFd errWire.toUTF8 false
+  else
+    let (resp, hdrs) ← runAsrHttp state req
+    writeResponseWithExtraHeaders clientFd resp hdrs
+
 /-- Daemon accept loop: serves `GET /health` and `GET /v1/models` immediately on the accept thread
     while running at most `state.parallel` `POST` generations on dedicated background tasks,
     with 64 MiB request support and incremental per-step SSE socket flushing. -/
@@ -834,23 +1094,26 @@ private def serveDaemonConcurrent (listenFd : Fd) (state : ServeState) : IO Unit
               active ← active.filterM fun t => return !(← IO.hasFinished t)
             let t ← IO.asTask (prio := .dedicated) do
               try
-                let bodyStr := req.bodySlice.toStringLossy
-                match state.runtime with
-                | some rt =>
-                  if req.path == "/v1/chat/completions" && jsonStreamFlag bodyStr then
-                    streamChatCompletionFd clientFd state rt bodyStr
-                  else
+                if req.path == "/v1/audio/transcriptions" then
+                  handleAsrConnectionFd clientFd state req
+                else
+                  let bodyStr := req.bodySlice.toStringLossy
+                  match state.runtime with
+                  | some rt =>
+                    if req.path == "/v1/chat/completions" && jsonStreamFlag bodyStr then
+                      streamChatCompletionFd clientFd state rt bodyStr
+                    else
+                      let resp ← try
+                        dispatchServe state req
+                      catch e =>
+                        pure (HttpResponse.json 500 (errorJson (toString e)))
+                      discard <| writeAll clientFd resp.toWireBytes false
+                  | none =>
                     let resp ← try
                       dispatchServe state req
                     catch e =>
                       pure (HttpResponse.json 500 (errorJson (toString e)))
                     discard <| writeAll clientFd resp.toWireBytes false
-                | none =>
-                  let resp ← try
-                    dispatchServe state req
-                  catch e =>
-                    pure (HttpResponse.json 500 (errorJson (toString e)))
-                  discard <| writeAll clientFd resp.toWireBytes false
               finally
                 discard <| closeFd clientFd
             active := active.push t

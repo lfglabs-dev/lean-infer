@@ -2,6 +2,9 @@ import LeanInfer.Models.Qwen4
 import LeanInfer.Models.Llama
 import LeanInfer.Models.DeepSeekV3
 import LeanInfer.Models.Gemma
+import LeanInfer.Models.CohereAsr
+import LeanInfer.Models.LightOnOcr3
+import LeanInfer.Models.Qwen3EmbedRerank
 
 namespace LeanInfer.Models
 open LeanInfer.IR
@@ -32,6 +35,10 @@ def validSequenceMix : SequenceMixOp → Bool
   | .qwenSparseAttn nq nk hd rd _ ih id bt ab _ =>
     decide (0 < nq ∧ 0 < nk ∧ nq % nk = 0 ∧ 0 < hd ∧ rd ≤ hd ∧
       0 < ih ∧ 0 < id ∧ 0 < bt ∧ 0 < ab)
+  | .conformerBiAttnConv nh hd ck _ _ =>
+    decide (0 < nh ∧ 0 < hd ∧ 0 < ck ∧ ck % 2 = 1)
+  | .causalCrossAttn nq nk nck hd _ =>
+    decide (0 < nq ∧ 0 < nk ∧ 0 < nck ∧ nq % nk = 0 ∧ nq % nck = 0 ∧ 0 < hd)
 
 def validChannelMix (hidden : Nat) : ChannelMixOp → Bool
   | .denseSwiGlu h i _ | .denseGeGlu h i _ => decide (h = hidden ∧ 0 < i)
@@ -49,6 +56,11 @@ def ModelPlugin.isValid (p : ModelPlugin) : Bool :=
 def modelRegistry : List ModelPlugin := [
   ⟨"qwen3-8b", "Qwen3", "Qwen/Qwen3-8B", qwen3_8b⟩,
   ⟨"qwen4-35b-a3b-engram20b-mtp", "Qwen4", "Qwen/Qwen4-35B-A3B", qwen4_35b_a3b⟩,
+  ⟨"cohere-transcribe-2.0", "CohereAsrV2", "CohereLabs/cohere-transcribe-2.0", cohereTranscribe2_0⟩,
+  ⟨"cohere-transcribe-2.0-encoder", "CohereAsrV2Encoder", "CohereLabs/cohere-transcribe-2.0", cohereTranscribe2_0Encoder⟩,
+  ⟨"lighton-ocr-3-4b", "Qwen3_5VL", "lightonai/LightOnOCR-3-4B", lightOnOcr3_4b⟩,
+  ⟨"qwen3-embedding-0.6b", "Qwen3Embed", "Qwen/Qwen3-Embedding-0.6B", qwen3Embedding0_6b⟩,
+  ⟨"qwen3-reranker-0.6b-seq-cls", "Qwen3Rerank", "tomaarsen/Qwen3-Reranker-0.6B-seq-cls", qwen3Reranker0_6b⟩,
   ⟨"llama-3-8b", "Llama3", "meta-llama/Meta-Llama-3-8B", llama3_8b⟩,
   ⟨"llama-4-scout", "Llama4", "meta-llama/Llama-4-Scout-17B-16E", llama4Scout⟩,
   ⟨"deepseek-v3", "DeepSeekV3", "deepseek-ai/DeepSeek-V3", deepSeekV3⟩,

@@ -20,6 +20,10 @@ MODULES = [
     ("vit.cu", "afe7a5fd7a5ecfadb12d58c5f3c5c93e5d4c5b5de5e3ae32a54826d81244d8f8", "linfer_vit_ptx",
      ["--cuda-gpu-arch=sm_90", "-Xclang", "-target-feature", "-Xclang", "+ptx80", "-ffp-contract=off", "-std=c++17"],
      [b"k_vit_patch_pos", b"k_vit_ln_bf16", b"k_vit_gemm_bf16", b"k_vit_rope2d", b"k_vit_flash_attn_bf16"], None),
+    ("cohere_asr.cu", "f5ce5439ca85d28347dd158cd857d4f3bc417b94e2f23fc0f2d90b8f0257069d", "linfer_cohere_asr_ptx",
+     ["--cuda-gpu-arch=sm_90", "-Xclang", "-target-feature", "-Xclang", "+ptx80", "-ffp-contract=off", "-std=c++17"],
+     [b"k_cas_rmsnorm", b"k_cas_fwht64", b"k_cas_gemm_nvfp4", b"k_cas_gemm_bf16", b"k_cas_gemv_nvfp4",
+      b"k_cas_flash_attn_bf16", b"k_cas_dec_self_attn_2", b"k_cas_dec_cross_attn_1", b"k_cas_wb_proj"], (b"9.0", b"sm_121a")),
 ]
 
 

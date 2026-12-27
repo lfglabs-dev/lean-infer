@@ -123,6 +123,9 @@ def main (args : List String) : IO UInt32 := do
   let engramPath? ← match optStringArg args "--engram" with
     | .ok v => pure v
     | .error msg => IO.eprintln msg; return 1
+  let asrModelPath? ← match optStringArg args "--asr-model" with
+    | .ok v => pure v
+    | .error msg => IO.eprintln msg; return 1
   let pplPath? ← match optStringArg args "--ppl-eval" with
     | .ok v => pure v
     | .error msg => IO.eprintln msg; return 1
@@ -201,8 +204,8 @@ def main (args : List String) : IO UInt32 := do
     IO.eprintln "[linfer-serve] mtp-width must be between 1 and 8"; return 1
   if parallel < 1 || parallel > 64 then
     IO.eprintln "[linfer-serve] parallel must be between 1 and 64"; return 1
-  if parallel > 1 && (modelPath?.isNone || maxReq > 0 || pplPath?.isSome || tuneOut?.isSome) then
-    IO.eprintln "[linfer-serve] --parallel requires --model and excludes --max-requests, --ppl-eval and --tune-out"; return 1
+  if parallel > 1 && ((modelPath?.isNone && asrModelPath?.isNone) || maxReq > 0 || pplPath?.isSome || tuneOut?.isSome) then
+    IO.eprintln "[linfer-serve] --parallel requires --model or --asr-model and excludes --max-requests, --ppl-eval and --tune-out"; return 1
   if (pplPath?.isSome || tuneOut?.isSome) && modelPath?.isNone then
     IO.eprintln "[linfer-serve] --ppl-eval / --tune-out requires --model"; return 1
 
@@ -248,6 +251,14 @@ def main (args : List String) : IO UInt32 := do
         IO.println s!"[linfer-serve] loaded layers={rt.dims.numLayers} hidden={rt.dims.hiddenDim} vocab={rt.dims.vocabSize} mtp={rt.hasMtp}"
         pure (some { rt with profile? })
 
+    let asrReady ← match asrModelPath? with
+      | none => pure false
+      | some ap =>
+        IO.println s!"[linfer-serve] loading asr_model={ap}"
+        asrOpen ap
+        IO.println s!"[linfer-serve] loaded Cohere Transcribe 2.0 ASR engine ({ap})"
+        pure true
+
     try
       if let some pplPath := pplPath? then
         let some rt := rt? | return 1
@@ -285,17 +296,19 @@ def main (args : List String) : IO UInt32 := do
           IO.eprintln s!"[linfer-serve] tune-out wrote {outJsonPath} but no run passed safety gate"
           return 1
 
-      if parallel > 1 then
+      if parallel > 1 && rt?.isSome then
         if !(rt?.any (·.resident)) then
           IO.eprintln "[linfer-serve] --parallel requires LINFER_RESIDENT=cuda"; return 1
         residentChats parallel.toUInt32
-      IO.println s!"[linfer-serve] {host}:{port} model={serveModelId} mtp_width={width} model_ready={rt?.isSome}"
+      IO.println s!"[linfer-serve] {host}:{port} model={serveModelId} mtp_width={width} model_ready={rt?.isSome || asrReady} asr_ready={asrReady}"
       let bound ← serveBound host port.toUInt16
-        { prefixEntries := entries, mtpWidth := width, cdspProbe := probe?, tokenizer := tok?, runtime := rt?, parallel := parallel } maxReq
+        { prefixEntries := entries, mtpWidth := width, cdspProbe := probe?, tokenizer := tok?, runtime := rt?, asrReady := asrReady, parallel := parallel } maxReq
       IO.println s!"[linfer-serve] served on {bound}"
       saveProfile
       return 0
     finally
+      if asrReady then
+        try asrClose 0 catch _ => pure ()
       if let some rt := rt? then
         rt.close
   catch e =>

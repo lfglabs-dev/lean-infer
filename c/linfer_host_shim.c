@@ -3235,6 +3235,7 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
 /* GPU-resident sessions (SPEC_CARDS/CUDA_RESIDENT.md, SPEC_CARDS/VULKAN_RESIDENT.md): at most one per process. */
 #ifdef LINFER_ENABLE_CUDA
 #include "../cuda/share.h"
+#include "../cuda/cohere_asr.h"
 #endif
 #ifdef LINFER_ENABLE_VULKAN
 #include "../vulkan/resident.h"
@@ -3449,6 +3450,122 @@ static int resident_step(uint32_t slot, uint32_t tok, uint32_t width, lean_objec
 RESIDENT_CHAT(linfer_resident_session_step, (uint32_t slot, uint32_t tok, uint32_t width), lean_object *, ((void)slot, (void)tok, (void)width, SHARED(resident_step(slot, tok, width, &out), ENOTSUP)), out ? out : lean_box(0))
 RESIDENT_CHAT(linfer_resident_session_keep, (uint32_t slot, uint32_t n), int, ((void)slot, (void)n, SHARED(slot < RCHATS && n <= RSTEP ? linfer_resident_keep(g_share.r, (int)slot, (int)n) : EINVAL, ENOTSUP)), ((void)out, lean_box(0)))
 RESIDENT_CHAT(linfer_resident_session_drop, (uint32_t slot), int, ((void)slot, SHARED(slot < RCHATS ? s_drop(&g_share, (int)slot) : EINVAL, ENOTSUP)), ((void)out, lean_box(0)))
+
+#ifdef LINFER_ENABLE_CUDA
+static LinferCohereAsr g_cohere_asr;
+static int g_cohere_asr_open = 0;
+static pthread_mutex_t g_cohere_asr_open_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void asr_sse_piece_cb(const char *piece, size_t len, void *user) {
+    int fd = *(const int *)user;
+    if (fd <= 0 || len == 0) return;
+    char esc[1024];
+    size_t eo = 0;
+    for (size_t i = 0; i < len && eo + 8 < sizeof(esc); ++i) {
+        unsigned char c = (unsigned char)piece[i];
+        if (c == '"') { esc[eo++] = '\\'; esc[eo++] = '"'; }
+        else if (c == '\\') { esc[eo++] = '\\'; esc[eo++] = '\\'; }
+        else if (c == '\n') { esc[eo++] = '\\'; esc[eo++] = 'n'; }
+        else if (c == '\r') { esc[eo++] = '\\'; esc[eo++] = 'r'; }
+        else if (c == '\t') { esc[eo++] = '\\'; esc[eo++] = 't'; }
+        else if (c >= 0x20u) { esc[eo++] = (char)c; }
+    }
+    esc[eo] = '\0';
+    char pkt[1280];
+    int n = snprintf(
+        pkt, sizeof(pkt),
+        "data: {\"id\":\"chatcmpl-asr\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"}}]}\n\n",
+        esc
+    );
+    if (n <= 0) return;
+    size_t total = (size_t)n < sizeof(pkt) ? (size_t)n : sizeof(pkt) - 1u;
+    size_t off = 0;
+    while (off < total) {
+        ssize_t w = send(fd, pkt + off, total - off, MSG_NOSIGNAL);
+        if (w > 0) off += (size_t)w;
+        else if (w < 0 && errno == EINTR) continue;
+        else break;
+    }
+}
+
+LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_open(b_lean_obj_arg path) {
+    if (strlen(lean_string_cstr(path)) + 1 != lean_string_size(path))
+        return linfer_err("cohere asr open: NUL in path", EINVAL);
+    pthread_mutex_lock(&g_cohere_asr_open_mu);
+    if (g_cohere_asr_open) {
+        pthread_mutex_unlock(&g_cohere_asr_open_mu);
+        return linfer_err("cohere asr session already open", EBUSY);
+    }
+    int rc = linfer_cohere_asr_open(&g_cohere_asr, lean_string_cstr(path));
+    if (rc == 0) g_cohere_asr_open = 1;
+    pthread_mutex_unlock(&g_cohere_asr_open_mu);
+    return rc ? linfer_err("cohere asr open", rc) : lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_close(uint32_t tag) {
+    (void)tag;
+    pthread_mutex_lock(&g_cohere_asr_open_mu);
+    if (g_cohere_asr_open) {
+        linfer_cohere_asr_close(&g_cohere_asr);
+        g_cohere_asr_open = 0;
+    }
+    pthread_mutex_unlock(&g_cohere_asr_open_mu);
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_transcribe(
+    b_lean_obj_arg audio, b_lean_obj_arg lang, uint32_t clean_mode, uint32_t want_words, uint32_t stream_fd
+) {
+    if (!g_cohere_asr_open) return linfer_err("cohere asr not open", EINVAL);
+    if (!lean_is_sarray(audio)) return linfer_err("cohere asr audio is not ByteArray", EINVAL);
+    const uint8_t *abuf = lean_sarray_cptr(audio);
+    size_t alen = lean_sarray_size(audio);
+    const char *lstr = lean_string_cstr(lang);
+    int sfd = (int)stream_fd;
+    LinferAsrResult res;
+    int rc = linfer_cohere_asr_transcribe(
+        &g_cohere_asr, abuf, alen, lstr, clean_mode != 0, want_words != 0,
+        sfd > 0 ? asr_sse_piece_cb : NULL, sfd > 0 ? &sfd : NULL, &res
+    );
+    if (rc != 0) return linfer_err("cohere asr transcribe", rc);
+
+    uint32_t lang_len = (uint32_t)strlen(res.detected_lang);
+    uint32_t text_len = res.text ? (uint32_t)strlen(res.text) : 0u;
+    uint32_t n_words = (uint32_t)(res.n_words > 0 ? res.n_words : 0);
+    size_t words_bytes = 0;
+    for (uint32_t i = 0; i < n_words; ++i) {
+        words_bytes += 12u + strlen(res.words[i].word);
+    }
+    size_t total = 20u + (size_t)lang_len + (size_t)text_len + words_bytes;
+    lean_object *out = lean_alloc_sarray(1, total, total);
+    uint8_t *p = lean_sarray_cptr(out);
+    uint32_t was_auto = (uint32_t)(res.lang_was_auto ? 1u : 0u);
+    uint32_t dur_ms = (uint32_t)(res.duration_s >= 0.f ? (res.duration_s * 1000.f + 0.5f) : 0.f);
+    memcpy(p + 0, &was_auto, 4);
+    memcpy(p + 4, &dur_ms, 4);
+    memcpy(p + 8, &lang_len, 4);
+    memcpy(p + 12, &text_len, 4);
+    memcpy(p + 16, &n_words, 4);
+    size_t o = 20u;
+    if (lang_len) { memcpy(p + o, res.detected_lang, lang_len); o += lang_len; }
+    if (text_len) { memcpy(p + o, res.text, text_len); o += text_len; }
+    for (uint32_t i = 0; i < n_words; ++i) {
+        uint32_t scs = (uint32_t)(res.words[i].start_s >= 0.f ? (res.words[i].start_s * 100.f + 0.5f) : 0.f);
+        uint32_t ecs = (uint32_t)(res.words[i].end_s >= 0.f ? (res.words[i].end_s * 100.f + 0.5f) : 0.f);
+        uint32_t wl = (uint32_t)strlen(res.words[i].word);
+        memcpy(p + o, &scs, 4); o += 4;
+        memcpy(p + o, &ecs, 4); o += 4;
+        memcpy(p + o, &wl, 4);  o += 4;
+        if (wl) { memcpy(p + o, res.words[i].word, wl); o += wl; }
+    }
+    linfer_cohere_asr_free_result(&res);
+    return lean_io_result_mk_ok(out);
+}
+#else
+LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_open(b_lean_obj_arg path) { (void)path; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_close(uint32_t tag) { (void)tag; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_transcribe(b_lean_obj_arg audio, b_lean_obj_arg lang, uint32_t clean_mode, uint32_t want_words, uint32_t stream_fd) { (void)audio; (void)lang; (void)clean_mode; (void)want_words; (void)stream_fd; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+#endif
 #else
 static lean_obj_res resident_absent(void) { return linfer_err("built without a resident engine (-KlinferCuda=1, -KlinferVulkan=1)", ENOTSUP); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_open(b_lean_obj_arg model, b_lean_obj_arg engram, b_lean_obj_arg rope) { (void)model; (void)engram; (void)rope; return resident_absent(); }
@@ -3466,4 +3583,7 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_move(uint32_t n) { (void)n; ret
 LEAN_EXPORT lean_obj_res linfer_resident_session_drop(uint32_t n) { (void)n; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_step(uint32_t slot, uint32_t tok, uint32_t width) { (void)slot; (void)tok; (void)width; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_keep(uint32_t slot, uint32_t n) { (void)slot; (void)n; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_open(b_lean_obj_arg path) { (void)path; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_close(uint32_t tag) { (void)tag; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_transcribe(b_lean_obj_arg audio, b_lean_obj_arg lang, uint32_t clean_mode, uint32_t want_words, uint32_t stream_fd) { (void)audio; (void)lang; (void)clean_mode; (void)want_words; (void)stream_fd; return resident_absent(); }
 #endif

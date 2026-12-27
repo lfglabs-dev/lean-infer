@@ -136,6 +136,12 @@ private def seqMixWeightBytes (h : Nat) : SequenceMixOp → Nat
     fmt.tiledBytes h qr + fmt.tiledBytes qr (nh * (nd + rd)) +
     fmt.tiledBytes h (kr + rd) + fmt.tiledBytes kr (nh * (nd + vd)) +
     fmt.tiledBytes (nh * vd) h
+  | .conformerBiAttnConv nh hd ck afmt cfmt =>
+    4 * afmt.tiledBytes h (nh * hd) +
+    cfmt.tiledBytes (2 * h) h + cfmt.tiledBytes h ck + cfmt.tiledBytes h h
+  | .causalCrossAttn nq nkv nckv hd fmt =>
+    fmt.tiledBytes h (nq * hd) + 2 * fmt.tiledBytes h (nkv * hd) + fmt.tiledBytes (nq * hd) h +
+    fmt.tiledBytes h (nq * hd) + 2 * fmt.tiledBytes h (nckv * hd) + fmt.tiledBytes (nq * hd) h
 
 private def hcBridgeBytes (h streams lowRank : Nat) : Nat :=
   if streams ≤ 1 || lowRank == 0 then 0
