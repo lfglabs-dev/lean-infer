@@ -5,6 +5,7 @@ import LeanInfer.Host.PrefixCache
 import LeanInfer.Host.Runtime
 import LeanInfer.Host.Serve
 import LeanInfer.Pack.LinferFormat
+import LeanInfer.Targets.AcceleratorBackend
 import LeanInfer.Contracts.TuneReceipts
 
 /-!
@@ -426,6 +427,22 @@ private def synthTensorPayload (seed : Nat) (fmt : QuantFormat) (rows cols : Nat
       vals := vals.push (s * 0.02)
     let raw := floatsToByteArray vals
     return raw ++ ByteArray.mk (Array.replicate (nBytes - raw.size) 0)
+  else if fmt == .nvfp4Tile then
+    let pb := 2048
+    let tst := 2432
+    let nTiles := nBytes / tst
+    let mut out := ByteArray.mk (Array.replicate nBytes 0)
+    for t in [:nTiles] do
+      let base := t * tst
+      for b in [:pb] do
+        out := out.set! (base + b) (((seed * 29 + t * 11 + b * 7) % 251).toUInt8)
+      for s in [:256] do
+        out := out.set! (base + 2048 + s) ((0x28 + (t * 7 + s * 3) % 17).toUInt8)
+      for g4 in [:16] do
+        -- IEEE binary32 0.09375f = 0x3DC00000 (little-endian: 00 00 C0 3D)
+        out := out.set! (base + 2304 + 4 * g4 + 2) 0xC0
+        out := out.set! (base + 2304 + 4 * g4 + 3) 0x3D
+    return out
   else
     let bits := match fmt with | .hq8Tile => 8 | .hq4Tile => 4 | .hq3Had => 3 | _ => 2
     let pb := 64 * 8 * bits
@@ -822,6 +839,67 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
                 IO.eprintln s!"[SIMD mismatch] {tName} r={r} m={m} rawDiff={rawDiff} hadDiff={diff}"
                 allFmtOk := false
       results := results.push (← check "SIMD bankGemm matches bankEmbedRow across HQ8, HQ4, HQ3_HAD, HQ2_HAD" allFmtOk)
+      -- Blackwell sm_121a nvfp4Tile (fmt_tag = 7) manifest validation + bankGemm vs bankEmbedRow (hadBlock = 0, 64, 128)
+      let nvPay := synthTensorPayload 42 .nvfp4Tile 64 128
+      let nvBank := pad4k nvPay
+      let nvDirOff := 4096
+      let nvEntry : LinferTensorEntry := {
+        name := "b.0.moe.exp_dn", layerIdx := 0, fmt := .nvfp4Tile, hadBlock := 64,
+        rows := 64, cols := 128, bankId := 0, inBankOffset := 0,
+        byteLen := nvPay.size, payloadCrc32 := crc32Slice nvPay 0 nvPay.size }
+      let nvManifest : LinferManifest := {
+        flags := 0, dataOffset := nvDirOff,
+        banks := [{ bankId := 0, firstLayer := 0, lastLayer := 0, hostFileOffset := nvDirOff,
+                    totalBytes := nvBank.size, residency := .pinnedRpcmem }],
+        tensors := [nvEntry] }
+      let nvDirBytes := pad4k ((encodeLinferDirectory? nvManifest).getD ByteArray.empty)
+      let nvPath := dir / "mini_nvfp4.linfer"
+      let nvOk ← try
+        IO.FS.writeBinFile nvPath (nvDirBytes ++ nvBank)
+        let manOk := (decodeAndValidateLinferDirectory? TargetProfile.gb10BlackwellSm121a nvDirBytes).isSome &&
+          cpuArm64Backend.eligible .denseGemm 1 .nvfp4Tile true &&
+          !cdspHexagonV79Backend.eligible .denseGemm 1 .nvfp4Tile true &&
+          verifyLinferPayloadsBool nvManifest (nvDirBytes ++ nvBank)
+        let nvBh ← bankOpen nvPath.toString nvDirOff.toUInt64 nvBank.size.toUInt64 0 0
+        try
+          let mut xNv : Array Float := Array.mkEmpty (3 * 128)
+          for m in [:3] do
+            for k in [:128] do
+              let q : Float := if k % 64 == 0 then 127.0 else (Float.ofNat (((m * 37 + k * 19) % 253)) - 126.0)
+              xNv := xNv.push (q * 0.125)
+          let xNvBa := floatsToByteArray xNv
+          let mut ok := manOk
+          for hb in [0, 64, 128] do
+            let yNv := byteArrayToFloats (← bankGemm 0 nvBh 0 7 3 64 128 hb.toUInt32 xNvBa)
+            for r in [0, 17, 63] do
+              let wNv := byteArrayToFloats (← bankEmbedRow nvBh 0 7 64 128 hb.toUInt32 r.toUInt32)
+              for m in [:3] do
+                let mut refDot := 0.0
+                for k in [:128] do
+                  refDot := refDot + wNv[k]! * xNv[m * 128 + k]!
+                let got := yNv[m * 64 + r]!
+                let diff := if got >= refDot then got - refDot else refDot - got
+                let tol := if hb == 0 then 0.01 else 0.75
+                if diff > tol then
+                  IO.eprintln s!"[NVFP4 mismatch] hb={hb} r={r} m={m} diff={diff}"
+                  ok := false
+          -- Verify fail-closed rejection on UE4M3 NaN micro-scale (0x7F)
+          let mut badBank := nvBank
+          badBank := badBank.set! 2048 0x7F
+          IO.FS.writeBinFile nvPath (nvDirBytes ++ badBank)
+          let badBh ← bankOpen nvPath.toString nvDirOff.toUInt64 badBank.size.toUInt64 0 0
+          let nanRejected ← try
+            let r1 ← fails (bankEmbedRow badBh 0 7 64 128 0 0)
+            let r2 ← fails (bankGemm 0 badBh 0 7 1 64 128 0 (floatsToByteArray (Array.replicate 128 1.0)))
+            pure (r1 && r2)
+          finally
+            bankClose badBh
+          pure (ok && nanRejected)
+        finally
+          bankClose nvBh
+      finally
+        try IO.FS.removeFile nvPath catch _ => pure ()
+      results := results.push (← check "gb10BlackwellSm121a nvfp4Tile bankGemm/bankEmbedRow (had0/64/128) & 0x7F NaN fail-closed" nvOk)
       let rtPaged ← Qwen4Runtime.openModel linferPath.toString (some hqPagePath.toString) 0 true
       let toksPaged ← try
         let (tp, _) ← rtPaged.generateTokens #[1, 2, 3, 4, 5] 5 1 none 4 2 false

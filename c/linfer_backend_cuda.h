@@ -27,7 +27,7 @@ static const LinferBackendVtable g_linfer_backend_cuda = {
         .tile_align_bytes      = 128u,
         .dma_granularity_bytes = 4096u,
         .m_threshold           = 1u,
-        .quant_mask            = LINFER_QMASK_ALL,
+        .quant_mask            = LINFER_QMASK_ALL | LINFER_QMASK_NVFP4,
         .flags                 = LINFER_BFLAG_PERSISTENT_VA | LINFER_BFLAG_UNIFIED_MEM,
     },
     .available = linfer_cuda_plugin_available,

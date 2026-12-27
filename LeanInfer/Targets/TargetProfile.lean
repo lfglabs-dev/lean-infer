@@ -96,6 +96,14 @@ def nvidiaCudaPtx8 : TargetProfile := {
   llvmTriple     := "nvptx64-nvidia-cuda"
 }
 
+/-- NVIDIA DGX Spark GB10 Blackwell (`sm_121a`, 128 GB unified LPDDR5X, 1 PFLOPS FP4 Tensor Cores). -/
+def gb10BlackwellSm121a : TargetProfile := {
+  nvidiaCudaPtx8 with
+  name                 := "gb10-blackwell-sm121a"
+  vaWindowBytes        := 128 * 1024 * 1024 * 1024
+  maxPinnedRpcmemBytes := 112 * 1024 * 1024 * 1024
+}
+
 end TargetProfile
 
 end LeanInfer.Targets

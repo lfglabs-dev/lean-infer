@@ -1029,6 +1029,42 @@ static void host_fwht64(float *x) {
             }
     for (uint32_t i = 0; i < 64u; i++) x[i] *= 0.125f;
 }
+static void host_fwht_n(float *x, uint32_t n) {
+    if (n == 64u) { host_fwht64(x); return; }
+    for (uint32_t len = 1; len < n; len <<= 1)
+        for (uint32_t i = 0; i < n; i += (len << 1))
+            for (uint32_t j = 0; j < len; j++) {
+                float a = x[i + j], b = x[i + j + len]; x[i + j] = a + b; x[i + j + len] = a - b;
+            }
+    float sc = 1.f / sqrtf((float)n);
+    for (uint32_t i = 0; i < n; i++) x[i] *= sc;
+}
+static inline float host_e2m1_to_f32(uint32_t c) {
+    static const float lut[8] = { 0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f };
+    float v = lut[c & 7u];
+    return (c & 8u) ? -v : v;
+}
+static inline float host_e4m3_to_f32(uint8_t b, int *ok) {
+    uint32_t em = b & 0x7Fu;
+    if (em == 0x7Fu) { if (ok) *ok = 0; return 0.f; }
+    uint32_t e = em >> 3, m = em & 7u;
+    float v = e ? ldexpf(1.f + (float)m * 0.125f, (int)e - 7) : ldexpf((float)m, -9);
+    return (b & 0x80u) ? -v : v;
+}
+static int validate_nvfp4_tiles(const uint8_t *w_ptr, uint32_t row_tiles, uint32_t col_tiles) {
+    size_t n_st = (size_t)row_tiles * col_tiles;
+    for (size_t t = 0; t < n_st; ++t) {
+        const uint8_t *st = w_ptr + t * 2432u;
+        for (uint32_t i = 0; i < 256u; ++i)
+            if ((st[2048u + i] & 0x7Fu) == 0x7Fu) return EINVAL;
+        for (uint32_t g = 0; g < 16u; ++g) {
+            uint32_t u;
+            memcpy(&u, st + 2304u + g * 4u, 4u);
+            if ((u & 0x7F800000u) == 0x7F800000u) return EINVAL;
+        }
+    }
+    return 0;
+}
 
 LEAN_EXPORT lean_obj_res linfer_bank_read_f32(uint64_t bank_id, uint64_t in_bank_off, uint32_t count, uint32_t dtype_tag) {
     if (count == 0u || count > (64u << 20)) return linfer_err("invalid read count", EINVAL);
@@ -1124,12 +1160,12 @@ LEAN_EXPORT lean_obj_res linfer_bank_embed_row(uint64_t bank_id, uint64_t in_ban
         if (delta > UINT64_MAX - in_bank_off) return linfer_err("embed_row offset overflow", EOVERFLOW);
         return linfer_bank_read_f32(bank_id, in_bank_off + delta, cols, fmt_tag);
     }
-    if (fmt_tag > 3u) return linfer_err("unsupported embed fmt_tag", EINVAL);
+    if (fmt_tag > 3u && fmt_tag != 7u) return linfer_err("unsupported embed fmt_tag", EINVAL);
     pthread_once(&g_gemm_once, gemm_init_once);
-    uint32_t cdsp_fmt = 3u - fmt_tag;
-    uint32_t bits = (cdsp_fmt == 0u) ? 8u : (cdsp_fmt == 1u) ? 4u : (cdsp_fmt == 2u) ? 3u : 2u;
+    uint32_t cdsp_fmt = (fmt_tag <= 3u) ? (3u - fmt_tag) : 0u;
+    uint32_t bits = (fmt_tag == 7u) ? 4u : ((cdsp_fmt == 0u) ? 8u : (cdsp_fmt == 1u) ? 4u : (cdsp_fmt == 2u) ? 3u : 2u);
     float offset = (cdsp_fmt == 0u) ? -128.f : (cdsp_fmt == 1u) ? -8.f : (cdsp_fmt == 2u) ? -4.f : -1.5f;
-    uint32_t gb = 8u * bits, pb = 64u * gb, total_st = pb + 128u;
+    uint32_t gb = 8u * bits, pb = 64u * gb, total_st = (fmt_tag == 7u) ? 2432u : (pb + 128u);
     uint32_t pad_rows = (rows + 63u) & ~63u, pad_cols = (cols + 63u) & ~63u;
     uint32_t col_tiles = pad_cols >> 6, rt = row_idx >> 6, lr = row_idx & 63u;
     uint64_t need_w = (uint64_t)(pad_rows >> 6) * col_tiles * total_st;
@@ -1147,16 +1183,39 @@ LEAN_EXPORT lean_obj_res linfer_bank_embed_row(uint64_t bank_id, uint64_t in_ban
         if (rrc != 0) { free(tmp); bank_release(b); return linfer_err("paged embed pread failed", rrc); }
         rt_ptr = tmp;
     } else rt_ptr = b->ptr + rt_off;
+    if (fmt_tag == 7u && validate_nvfp4_tiles(rt_ptr, 1u, col_tiles) != 0) {
+        if (tmp) free(tmp);
+        bank_release(b);
+        return linfer_err("nvfp4Tile NaN/non-finite scale rejected", EINVAL);
+    }
     float *row_pad = (float *)calloc(pad_cols, sizeof(float));
     if (!row_pad) { if (tmp) free(tmp); bank_release(b); return linfer_err("calloc failed", ENOMEM); }
     uint8_t u64[64];
-    for (uint32_t cg = 0; cg < col_tiles; cg++) {
-        const uint8_t *st = rt_ptr + (size_t)cg * total_st, *gp = st + lr * gb;
-        uint16_t sb = (uint16_t)st[pb + lr * 2u] | ((uint16_t)st[pb + lr * 2u + 1u] << 8);
-        float sc = host_fp16_to_f32(sb), *dst = row_pad + (cg << 6);
-        unpack_group64(gp, cdsp_fmt, bits, u64);
-        for (uint32_t k = 0; k < 64u; k++) dst[k] = sc * ((float)u64[k] + offset);
-        if (had_block == 64u && fmt_tag <= 2u) host_fwht64(dst);
+    if (fmt_tag == 7u) {
+        for (uint32_t cg = 0; cg < col_tiles; cg++) {
+            const uint8_t *st = rt_ptr + (size_t)cg * 2432u, *gp = st + lr * 32u, *ms = st + 2048u + lr * 4u;
+            float s2, *dst = row_pad + (cg << 6);
+            memcpy(&s2, st + 2304u + (lr >> 2) * 4u, 4u);
+            for (uint32_t blk = 0; blk < 4u; blk++) {
+                float eff = s2 * host_e4m3_to_f32(ms[blk], NULL);
+                for (uint32_t k = 0; k < 8u; k++) {
+                    uint8_t nb = gp[blk * 8u + k];
+                    dst[blk * 16u + 2u * k]      = eff * host_e2m1_to_f32(nb & 15u);
+                    dst[blk * 16u + 2u * k + 1u] = eff * host_e2m1_to_f32(nb >> 4);
+                }
+            }
+        }
+        if (had_block >= 64u && (had_block & (had_block - 1u)) == 0u && (cols % had_block) == 0u)
+            for (uint32_t off = 0; off < cols; off += had_block) host_fwht_n(row_pad + off, had_block);
+    } else {
+        for (uint32_t cg = 0; cg < col_tiles; cg++) {
+            const uint8_t *st = rt_ptr + (size_t)cg * total_st, *gp = st + lr * gb;
+            uint16_t sb = (uint16_t)st[pb + lr * 2u] | ((uint16_t)st[pb + lr * 2u + 1u] << 8);
+            float sc = host_fp16_to_f32(sb), *dst = row_pad + (cg << 6);
+            unpack_group64(gp, cdsp_fmt, bits, u64);
+            for (uint32_t k = 0; k < 64u; k++) dst[k] = sc * ((float)u64[k] + offset);
+            if (had_block == 64u && fmt_tag <= 2u) host_fwht64(dst);
+        }
     }
     if (tmp) free(tmp);
     bank_release(b);
@@ -1416,6 +1475,53 @@ static void host_gemm_range(const HostGemmCtx *c, uint32_t r0, uint32_t r1) {
         }
         return;
     }
+    if (c->fmt_tag == 7u) {
+        uint32_t ct = c->col_tiles;
+        for (uint32_t r = r0; r < r1; r++) {
+            uint32_t rt = r >> 6, lr = r & 63u;
+            for (uint32_t m = 0; m < c->m_tok; m++) {
+                float acc = 0.f;
+                const float *xm = c->x_raw ? (c->x_raw + (size_t)m * c->cols) : NULL;
+                for (uint32_t cg = 0; cg < ct; cg++) {
+                    const uint8_t *st = c->w_ptr + (size_t)(rt * ct + cg) * 2432u;
+                    const uint8_t *gp = st + lr * 32u, *ms = st + 2048u + lr * 4u;
+                    float s2, tile_acc = 0.f;
+                    memcpy(&s2, st + 2304u + (lr >> 2) * 4u, 4u);
+                    if (xm) {
+                        uint32_t base_c = cg << 6;
+                        for (uint32_t blk = 0; blk < 4u; blk++) {
+                            float blk_acc = 0.f, msf = host_e4m3_to_f32(ms[blk], NULL);
+                            uint32_t bc = base_c + (blk << 4);
+                            for (uint32_t k = 0; k < 8u; k++) {
+                                uint8_t nb = gp[blk * 8u + k];
+                                uint32_t c0 = bc + 2u * k;
+                                float x0 = (c0 < c->cols) ? xm[c0] : 0.f;
+                                float x1 = (c0 + 1u < c->cols) ? xm[c0 + 1u] : 0.f;
+                                blk_acc += host_e2m1_to_f32(nb & 15u) * x0 + host_e2m1_to_f32(nb >> 4) * x1;
+                            }
+                            tile_acc += msf * blk_acc;
+                        }
+                        acc += s2 * tile_acc;
+                    } else {
+                        size_t idx = (size_t)m * ct + cg;
+                        const int8_t *xq = c->xq_all + idx * 64u;
+                        for (uint32_t blk = 0; blk < 4u; blk++) {
+                            float blk_acc = 0.f, msf = host_e4m3_to_f32(ms[blk], NULL);
+                            for (uint32_t k = 0; k < 8u; k++) {
+                                uint8_t nb = gp[blk * 8u + k];
+                                blk_acc += host_e2m1_to_f32(nb & 15u) * (float)xq[blk * 16u + 2u * k] +
+                                           host_e2m1_to_f32(nb >> 4)  * (float)xq[blk * 16u + 2u * k + 1u];
+                            }
+                            tile_acc += msf * blk_acc;
+                        }
+                        acc += s2 * tile_acc * c->xs_all[idx];
+                    }
+                }
+                c->y_out[(size_t)m * c->rows + r] = acc;
+            }
+        }
+        return;
+    }
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     if (g_use_avx2) { host_gemm_quant_range_avx2(c, r0, r1); return; }
 #elif defined(LINFER_ARM_DOT)
@@ -1516,7 +1622,11 @@ static void quant_act_tiles(const float *x_in, uint32_t m_tok, uint32_t cols, ui
     for (uint32_t m = 0; m < m_tok; m++) {
         if (pad_cols > cols) memset(x_work + cols, 0, (size_t)(pad_cols - cols) * 4u);
         memcpy(x_work, x_in + (size_t)m * cols, (size_t)cols * 4u);
-        if (do_fwht) for (uint32_t cg = 0; cg < ct; cg++) host_fwht64(x_work + (cg << 6));
+        if (do_fwht >= 64u) {
+            for (uint32_t off = 0; off < cols; off += do_fwht) host_fwht_n(x_work + off, do_fwht);
+        } else if (do_fwht) {
+            for (uint32_t cg = 0; cg < ct; cg++) host_fwht64(x_work + (cg << 6));
+        }
         for (uint32_t cg = 0; cg < ct; cg++) {
             const float *xg = x_work + (cg << 6);
             float amax = 0.f;
@@ -1557,7 +1667,7 @@ static int quant_acts_make(const LinferGemmDesc *d, QuantActs *q) {
     q->bias = (float *)malloc(tiles * sizeof(float));
     float *work = (float *)calloc(pad_cols, sizeof(float));
     if (!q->xq || !q->xs || !q->bias || !work) { quant_acts_free(q); free(work); return ENOMEM; }
-    quant_act_tiles(d->x_in, d->m_tokens, d->cols, d->had_block == 64u, d->offset, q->xq, q->xs, q->bias, work);
+    quant_act_tiles(d->x_in, d->m_tokens, d->cols, d->had_block, d->offset, q->xq, q->xs, q->bias, work);
     free(work);
     return 0;
 }
@@ -1573,14 +1683,32 @@ static int cpu_gemm_run(const LinferGemmDesc *d) {
         if (rc) { free(tmp_w); return rc; }
         w_ptr = tmp_w;
     } else w_ptr = d->bank_ptr + d->in_bank_off;
+    uint32_t ct = (d->cols + 63u) >> 6;
+    if (d->fmt_tag == 7u && validate_nvfp4_tiles(w_ptr, (d->rows + 63u) >> 6, ct) != 0) {
+        free(tmp_w);
+        return EINVAL;
+    }
     QuantActs q = {0};
     if (d->fmt_tag <= 3u) {
         int rc = quant_acts_make(d, &q);
         if (rc) { free(tmp_w); return rc; }
     }
+    float *x_rot = NULL;
+    const float *x_use = d->x_in;
+    if (d->fmt_tag == 7u && d->had_block >= 64u) {
+        size_t x_cnt = (size_t)d->m_tokens * d->cols;
+        x_rot = (float *)malloc(x_cnt * sizeof(float));
+        if (!x_rot) { free(tmp_w); return ENOMEM; }
+        memcpy(x_rot, d->x_in, x_cnt * sizeof(float));
+        for (uint32_t m = 0; m < d->m_tokens; ++m)
+            for (uint32_t off = 0; off < d->cols; off += d->had_block)
+                host_fwht_n(x_rot + (size_t)m * d->cols + off, d->had_block);
+        x_use = x_rot;
+    }
     uint32_t gb = 8u * d->bits, pb = 64u * gb, rows = d->rows, m_tokens = d->m_tokens;
-    HostGemmCtx ctx = { d->fmt_tag, d->cdsp_fmt, d->bits, gb, pb, pb + 128u, m_tokens, rows, d->cols,
-                        (d->cols + 63u) >> 6, w_ptr, d->x_in, q.xs, q.bias, q.xq, d->y_out };
+    uint32_t tst = (d->fmt_tag == 7u) ? 2432u : (pb + 128u);
+    HostGemmCtx ctx = { d->fmt_tag, d->cdsp_fmt, d->bits, gb, pb, tst, m_tokens, rows, d->cols,
+                        ct, w_ptr, x_use, q.xs, q.bias, q.xq, d->y_out };
     if ((uint64_t)rows * d->cols * m_tokens < 262144ULL) {
         host_gemm_range(&ctx, 0u, rows);
     } else if (rows < 64u && m_tokens >= 4u) {
@@ -1591,6 +1719,7 @@ static int cpu_gemm_run(const LinferGemmDesc *d) {
         GemmStealCtx sctx = { ctx, 0u, step, 0u };
         par_run((rows + step - 1u) / step, host_gemm_steal_par, &sctx);
     }
+    free(x_rot);
     quant_acts_free(&q);
     free(tmp_w);
     return 0;
@@ -1616,7 +1745,7 @@ static int linfer_cdsp_gemm(const LinferGemmDesc *d, int *rc) {
 #ifdef LINFER_ENABLE_CUDA
 static int linfer_cuda_gemm(const LinferGemmDesc *d, int *rc) {
     const char *mib = getenv("LINFER_CUDA_MIB");
-    if (!mib || d->cdsp_h64 || d->fmt_tag > 3u) return 0;
+    if (!mib || d->cdsp_h64 || (d->fmt_tag > 3u && d->fmt_tag != 7u)) return 0;
     QuantActs q = {0};
     if ((*rc = quant_acts_make(d, &q))) return 1;
     *rc = cuda_projection(mib, (LinferBank *)d->bank, d->bank_id, d->in_bank_off, d->need_w, q.xq, q.xs, q.bias,
@@ -1630,25 +1759,29 @@ LEAN_EXPORT lean_obj_res linfer_bank_gemm(uint64_t cdsp_h64, uint64_t src_bank_i
     if (!lean_is_sarray(x_obj)) return linfer_err("x_f32 is not a ByteArray", EINVAL);
     if (!m_tokens || m_tokens > 4096u || !rows || rows > 300000u || !cols || cols > 65536u)
         return linfer_err("gemm shape rejected", EINVAL);
-    if (fmt_tag > 6u || fmt_tag == 4u) return linfer_err("unsupported gemm fmt_tag", EINVAL);
+    if (fmt_tag > 7u || fmt_tag == 4u) return linfer_err("unsupported gemm fmt_tag", EINVAL);
     pthread_once(&g_gemm_once, gemm_init_once);
     uint64_t x_need = (uint64_t)m_tokens * cols * 4u, y_need = (uint64_t)m_tokens * rows * 4u;
     if (lean_sarray_size(x_obj) != x_need) return linfer_err("x_f32 byte length mismatch", EINVAL);
     uint32_t cdsp_fmt = (fmt_tag <= 3u) ? (3u - fmt_tag) : 0u;
-    uint32_t bits = (cdsp_fmt == 0u) ? 8u : (cdsp_fmt == 1u) ? 4u : (cdsp_fmt == 2u) ? 3u : 2u;
-    float offset = (cdsp_fmt == 0u) ? -128.f : (cdsp_fmt == 1u) ? -8.f : (cdsp_fmt == 2u) ? -4.f : -1.5f;
+    uint32_t bits = (fmt_tag == 7u) ? 7u : ((cdsp_fmt == 0u) ? 8u : (cdsp_fmt == 1u) ? 4u : (cdsp_fmt == 2u) ? 3u : 2u);
+    float offset = (fmt_tag == 7u) ? 0.f : ((cdsp_fmt == 0u) ? -128.f : (cdsp_fmt == 1u) ? -8.f : (cdsp_fmt == 2u) ? -4.f : -1.5f);
     uint32_t pad_rows = (rows + 63u) & ~63u, ct = (cols + 63u) >> 6;
-    uint64_t need_w = (fmt_tag <= 3u) ? ((uint64_t)(pad_rows >> 6) * ct * (512u * bits + 128u))
+    uint64_t need_w = (fmt_tag == 7u) ? ((uint64_t)(pad_rows >> 6) * ct * 2432ULL)
+                    : (fmt_tag <= 3u) ? ((uint64_t)(pad_rows >> 6) * ct * (512u * bits + 128u))
                                       : ((uint64_t)rows * cols * ((fmt_tag == 5u) ? 2u : 4u));
     LinferBank *b = bank_acquire(src_bank_id);
     if (!b) return linfer_err("invalid src_bank_id", EINVAL);
     if (in_bank_off > b->byte_len || need_w > b->byte_len - in_bank_off) {
         bank_release(b); return linfer_err("gemm weight slice out of bounds", EINVAL);
     }
+    uint32_t eff_had = (fmt_tag == 7u && had_block >= 64u && (had_block & (had_block - 1u)) == 0u && (cols % had_block) == 0u)
+                     ? had_block
+                     : ((had_block == 64u && fmt_tag <= 2u) ? 64u : 0u);
     lean_object *y_ba = lean_alloc_sarray(1, (size_t)y_need, (size_t)y_need);
     LinferGemmDesc d = {
         .fmt_tag = fmt_tag, .cdsp_fmt = cdsp_fmt, .bits = bits,
-        .had_block = (had_block == 64u && fmt_tag <= 2u) ? 64u : 0u,
+        .had_block = eff_had,
         .m_tokens = m_tokens, .rows = rows, .cols = cols, .offset = offset,
         .bank = b, .bank_ptr = b->paged ? NULL : b->ptr, .bank_id = src_bank_id,
         .bank_bytes = b->byte_len, .bank_slot = (uint32_t)(b - g_banks),
@@ -2290,6 +2423,10 @@ static void moe_routed_par(const void *vctx, uint32_t tid, uint32_t nth) {
         int rc = gu_w && dn_w ? 0 : ENOMEM;
         if (!rc && !hit && c->b_gu->paged) rc = moe_read_expert(c->b_gu, gu, gu_w, (size_t)c->gu_one);
         if (!rc && !hit && c->b_dn->paged) rc = moe_read_expert(c->b_dn, dn, dn_w, (size_t)c->dn_one);
+        if (!rc && c->fmt_tag == 7u) {
+            rc = validate_nvfp4_tiles(gu_w, gu_rows >> 6, ct_h);
+            if (!rc) rc = validate_nvfp4_tiles(dn_w, c->h_dim >> 6, ct_ei);
+        }
         if (rc) {
             if (slot) moe_cache_release(slot, 0);
             __atomic_store_n(&c->err_rc, rc, __ATOMIC_RELAXED);
@@ -2928,14 +3065,14 @@ LEAN_EXPORT lean_obj_res linfer_cdsp_close(uint64_t h64) {
 /* Host and CUDA experts share quantized inputs. The CDSP reads the floats. */
 static int moe_acts_make(const LinferMoeDesc *d, MoeRoutedCtx *c, QuantActs *q) {
     LinferGemmDesc g = { .x_in = d->x_in, .m_tokens = d->m_tokens, .cols = c->h_dim,
-                         .had_block = c->do_fwht ? 64u : 0u, .offset = c->offset };
+                         .had_block = c->do_fwht, .offset = c->offset };
     int rc = quant_acts_make(&g, q);
     if (!rc) { c->xq_in = q->xq; c->xs_in = q->xs; c->bias_in = q->bias; }
     return rc;
 }
 
 static int linfer_cdsp_moe(const LinferMoeDesc *d, int *rc) {
-    if (!d->cdsp_h64 || (d->paged && d->m_tokens < cdsp_m_threshold())) return 0;
+    if (!d->cdsp_h64 || d->fmt_tag > 3u || (d->paged && d->m_tokens < cdsp_m_threshold())) return 0;
     *rc = moe_routed_cdsp(d->cdsp_h64, (const MoeRoutedCtx *)d->ctx, d->x_in);
     return 1;
 }
@@ -2969,7 +3106,7 @@ static int linfer_cpu_moe(const LinferMoeDesc *d, int *rc) {
 LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off, uint64_t dn_bank_id, uint64_t dn_off, uint32_t fmt_tag, uint32_t had_block, uint32_t m_tok, uint32_t h_dim, uint32_t num_exp, uint32_t top_k, uint32_t ei, b_lean_obj_arg x_obj, b_lean_obj_arg rlog_obj, b_lean_obj_arg sh_out_obj, b_lean_obj_arg sh_gate_obj, uint64_t expert_cdsp) {
     if (!lean_is_sarray(x_obj) || !lean_is_sarray(rlog_obj) || !lean_is_sarray(sh_out_obj) || !lean_is_sarray(sh_gate_obj))
         return linfer_err("moe_routed arg is not ByteArray", EINVAL);
-    if (fmt_tag > 3u || !m_tok || m_tok > 4096u || h_dim < 64u || h_dim > 16384u || (h_dim & 63u) ||
+    if ((fmt_tag > 3u && fmt_tag != 7u) || !m_tok || m_tok > 4096u || h_dim < 64u || h_dim > 16384u || (h_dim & 63u) ||
         !num_exp || num_exp > 1024u || !top_k || top_k > num_exp || top_k > 32u ||
         ei < 64u || ei > 16384u || (ei & 63u))
         return linfer_err("moe_routed shape rejected", EINVAL);
@@ -2986,10 +3123,14 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
     if (use_cuda) return linfer_err("CUDA experts not compiled", ENOTSUP);
 #endif
     pthread_once(&g_gemm_once, gemm_init_once);
-    uint32_t cdsp_fmt = 3u - fmt_tag;
-    uint32_t bits = (cdsp_fmt == 0u) ? 8u : (cdsp_fmt == 1u) ? 4u : (cdsp_fmt == 2u) ? 3u : 2u;
-    float offset = (cdsp_fmt == 0u) ? -128.f : (cdsp_fmt == 1u) ? -8.f : (cdsp_fmt == 2u) ? -4.f : -1.5f;
-    uint32_t gb = 8u * bits, pb = 64u * gb, tst = pb + 128u, do_fwht = (had_block == 64u && fmt_tag <= 2u) ? 1u : 0u;
+    uint32_t cdsp_fmt = (fmt_tag <= 3u) ? (3u - fmt_tag) : 0u;
+    uint32_t bits = (fmt_tag == 7u) ? 7u : ((cdsp_fmt == 0u) ? 8u : (cdsp_fmt == 1u) ? 4u : (cdsp_fmt == 2u) ? 3u : 2u);
+    float offset = (fmt_tag == 7u) ? 0.f : ((cdsp_fmt == 0u) ? -128.f : (cdsp_fmt == 1u) ? -8.f : (cdsp_fmt == 2u) ? -4.f : -1.5f);
+    uint32_t gb = 8u * ((fmt_tag == 7u) ? 4u : bits), pb = 64u * gb;
+    uint32_t tst = (fmt_tag == 7u) ? 2432u : (pb + 128u);
+    uint32_t do_fwht = (fmt_tag == 7u && had_block >= 64u && (had_block & (had_block - 1u)) == 0u && (h_dim % had_block) == 0u && (ei % had_block) == 0u)
+                     ? had_block
+                     : ((had_block == 64u && fmt_tag <= 2u) ? 64u : 0u);
     uint32_t ct_h = h_dim >> 6, ct_ei = ei >> 6, gu_rows = 2u * ei;
     uint64_t gu_one = (uint64_t)(gu_rows >> 6) * ct_h * tst, dn_one = (uint64_t)ct_h * ct_ei * tst;
     LinferBank *b_gu = bank_acquire(gu_bank_id);

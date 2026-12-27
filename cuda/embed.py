@@ -8,7 +8,7 @@ import tempfile
 
 # source, SHA-256, C array, GPU target flags, entry points that must exist
 MODULES = [
-    ("projection.cu", "43540ac6d377c07c6b24139a8e4ab4ef94e32791745927ce5c47fbc766357faf", "linfer_cuda_ptx",
+    ("projection.cu", "f4496ed1ae4f2147ba242ac7fbdaa17db757f47cfab3f07541b2489c3961b311", "linfer_cuda_ptx",
      ["--cuda-gpu-arch=sm_75", "-ffp-contract=off"], [b"linfer_projection", b"linfer_grouped_projection"]),
     ("resident.cu", "30a2fe2a8d9c7a4e5976599008df1c2f3c22d0b97ec4870c3af2d999adcdca17", "linfer_resident_ptx",
      ["--cuda-gpu-arch=sm_90", "-Xclang", "-target-feature", "-Xclang", "+ptx80", "-ffp-contract=off", "-std=c++17"],

@@ -9,8 +9,10 @@ import LeanInfer.Planner.VaBanks
 import LeanInfer.Planner.DirectIo
 import LeanInfer.Models.Registry
 import LeanInfer.Pack.LayoutTranscode
+import LeanInfer.Pack.Nvfp4Math
 import LeanInfer.Spec
 import LeanInfer.Contracts.Wave2
+import LeanInfer.Contracts.Nvfp4Tile
 import LeanInfer.Contracts.LinferManifest
 import LeanInfer.Contracts.Doorbell
 import LeanInfer.Contracts.VtcmMoe

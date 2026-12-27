@@ -1,4 +1,5 @@
 import LeanInfer.Pack.SwizzleMath
+import LeanInfer.Pack.Nvfp4Math
 import LeanInfer.Cpu.TileRef
 
 /-!
@@ -24,7 +25,9 @@ namespace LeanInfer.Cpu
 
 open LeanInfer.Pack (multiSuperTileGemvHmx multiSuperTileGemvRef superTileRowDot
   hmxFourSubtileRowDot hmxSubtile32x32CroutonRow packHq4Group64 unpackHq4Group64
-  packHq3Group64 unpackHq3Group64 packHq2Group64 unpackHq2Group64)
+  packHq3Group64 unpackHq3Group64 packHq2Group64 unpackHq2Group64
+  packNvfp4Group64 unpackNvfp4Group64 decodeE2m1Twice decodeUe4m3Dyadic
+  nvfp4SuperTileRowDot sm121aWarpStorageRowDot layoutDecode storageRow storageCol)
 
 /-- Deterministic splitmix-style 64-bit mix, so every check below is bit-reproducible. -/
 private def mix64 (seed i : UInt64) : UInt64 :=
@@ -165,6 +168,43 @@ def testCodecDifferential : IO Bool := do
   let swapped := Array.ofFn (n := 32) fun i => (codes[2 * i.val + 1]! % 16) + 16 * (codes[2 * i.val]! % 16)
   ok := (← checkP "negative control: swapped-nibble HQ4 bytes must differ from TileRef"
     (swapped != (packGroup64 .hq4 codes).map (·.toNat))) && ok
+  -- NVFP4 differential check tying `Nvfp4Math` pure definitions to `TileRef.Nvfp4` executable codecs
+  let e2m1Exact := (List.range 16).all fun c =>
+    Nvfp4.e2m1ToFloat c == Float.ofInt (decodeE2m1Twice ⟨c % 16, Nat.mod_lt _ (by decide)⟩) * 0.5
+  let ue4m3Exact := (List.range 127).all fun b =>
+    Nvfp4.e4m3ToFloat? (UInt8.ofNat b) == some (Float.ofNat (decodeUe4m3Dyadic b) / 512.0)
+  ok := (← checkP "NVFP4 E2M1 (16 codes) & UE4M3 (127 bytes) pure dyadic == Float reference"
+    (e2m1Exact && ue4m3Exact && (Nvfp4.e4m3ToFloat? 0x7F).isNone)) && ok
+  let mut nvPackMis := 0
+  for g in List.range 256 do
+    let cs : Array Nat := Array.ofFn (n := 64) fun i => (intNoise (UInt64.ofNat (9500 + g)) i.val 0 15).toNat
+    let pureB := Array.ofFn (packNvfp4Group64 (fun i => ⟨cs[i.val]! % 16, Nat.mod_lt _ (by decide)⟩))
+    let refB := (Nvfp4.packGroup64 cs).map (·.toNat)
+    let refU := Nvfp4.unpackGroup64 (ByteArray.mk (pureB.map UInt8.ofNat)) 0
+    let pureU := Array.ofFn (fun i : Fin 64 => (unpackNvfp4Group64 (fun b => refB[b.val]!) i).val)
+    if pureB != refB || refU != cs || pureU != cs then nvPackMis := nvPackMis + 1
+  ok := (← checkP "NVFP4 pure packNvfp4Group64/unpackNvfp4Group64 == TileRef.Nvfp4 (256 groups)"
+    (nvPackMis == 0) s!"mismatches={nvPackMis}") && ok
+  -- Executable sm_121a warp-quad schedule parity on real packed NVFP4 super-tile bytes
+  let wNv := gaussians 8888 (64 * 64)
+  match Nvfp4.quantizeTileWeighted? wNv (Array.replicate 4096 1.0) 64 64 0 with
+  | none => ok := (← checkP "NVFP4 sm_121a schedule parity quantize" false) && ok
+  | some nvBytes =>
+    let codesFn : Fin 64 → Fin 64 → Fin 16 := fun r c =>
+      let rowC := Nvfp4.unpackGroup64 nvBytes (r.val * 32)
+      ⟨rowC[c.val]! % 16, Nat.mod_lt _ (by decide)⟩
+    let msFn : Fin 64 → Fin 4 → Int := fun r blk =>
+      Int.ofNat (decodeUe4m3Dyadic (nvBytes.get! (2048 + r.val * 4 + blk.val)).toNat)
+    let s2Fn : Fin 16 → Int := fun g4 => intNoise 991 g4.val 1 8
+    let xInt : Fin 64 → Int := fun c => intNoise 992 c.val (-15) 15
+    let phys : Fin 4096 → Fin 16 := fun p =>
+      let logI := layoutDecode .sm121aMmaFp4 p
+      codesFn (storageRow logI) (storageCol logI)
+    let nvPairs := Array.ofFn (n := 64) fun (r : Fin 64) =>
+      (sm121aWarpStorageRowDot phys msFn s2Fn xInt r, nvfp4SuperTileRowDot codesFn msFn s2Fn xInt r)
+    let (nvMis, nvMax) := rowStats nvPairs
+    ok := (← checkP "NVFP4 sm_121a m16n8k64 warp-quad schedule == row-major block-16 dot on packed bytes"
+      (nvMis == 0) s!"{nvMis}/64 rows differ, max|Δ|={nvMax}") && ok
   return ok
 
 /-- Int8 quantization of one activation, matching `quant_x64` in `c/linfer_cdsp_skel.c`. -/

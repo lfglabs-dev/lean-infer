@@ -74,11 +74,11 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 3303 lines, fnv1a64=0x3e755cdde285b6c5
-`c/linfer_backend.h`, 149 lines, fnv1a64=0x29eb174e7e2fc9fe
-`c/linfer_backend_cpu.h`, 28 lines, fnv1a64=0xabdc863058bf8cf9
+`c/linfer_host_shim.c`, 3444 lines, fnv1a64=0xec369a98940376a7
+`c/linfer_backend.h`, 150 lines, fnv1a64=0x89babca6ff1ccf2e
+`c/linfer_backend_cpu.h`, 28 lines, fnv1a64=0x85bf43c0c8f8b916
 `c/linfer_backend_cdsp.h`, 30 lines, fnv1a64=0xf96c68f0c1e0ac3f
-`c/linfer_backend_cuda.h`, 42 lines, fnv1a64=0xb71490e86f900adb
+`c/linfer_backend_cuda.h`, 42 lines, fnv1a64=0x37d905752a4268f6
 `c/linfer_backend_amx.h`, 209 lines, fnv1a64=0x1b09d601569856a1
 `c/linfer_backend_ane.h`, 131 lines, fnv1a64=0x01343d2d2095d4b0
 `c/linfer_backend_gpu.h`, 691 lines, fnv1a64=0x732a9545c8daaf36
@@ -225,7 +225,7 @@ parity in a standalone Linux executable.
 `tests/expert_dsp.c`, 254 lines, fnv1a64=0xca0c446fcc8d253a
 `tests/backend_vtable.c`, 144 lines, fnv1a64=0x759f01fc6fddb56e
 `tests/apple_silicon.c`, 87 lines, fnv1a64=0x3fa8e1460d5fc386
-`tests/diff_oracle.c`, 179 lines, fnv1a64=0x88075f02ea96152a
+`tests/diff_oracle.c`, 255 lines, fnv1a64=0xa5b74b3882be1439
 
 `tests/expert_dsp.sh` compares the exported host and CDSP expert paths
 using the scalar skeleton behind a mock provider in an isolated executable.
@@ -291,7 +291,7 @@ about the Float-free integer models in `LeanInfer/Pack/SwizzleMath.lean`. The fo
 
 ## Optional CUDA projection probe
 
-`cuda/projection.cu`, 118 lines, fnv1a64=0x15d551b6a179f198
+`cuda/projection.cu`, 168 lines, fnv1a64=0xb6c9f56083ba82ae
 `tests/cuda_projection.c`, 53 lines, fnv1a64=0x99fdb8182b2288d8
 `tests/cuda_grouped.c`, 136 lines, fnv1a64=0x99090659e6e6d8a1
 
@@ -305,8 +305,8 @@ addressing. PTX compilation alone leaves GPU execution and parity unverified.
 
 ## Optional Linux CUDA driver adapter
 
-`cuda/driver.h`, 238 lines, fnv1a64=0xfe4d461023b860cd
-`cuda/embed.py`, 48 lines, fnv1a64=0x92155523e290f622
+`cuda/driver.h`, 239 lines, fnv1a64=0x840bcce2ec4f7702
+`cuda/embed.py`, 48 lines, fnv1a64=0x4de25e6d01e85f85
 `tests/cuda_driver.c`, 207 lines, fnv1a64=0x55342fb95f3f9520
 
 The driver adapter is excluded unless `LINFER_ENABLE_CUDA` is defined. The

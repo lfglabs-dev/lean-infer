@@ -55,6 +55,119 @@ private theorem row_digits (a b c d : Nat) (hb : b < 2) (hc : c < 32) (hd : d < 
   dsimp
   omega
 
+private theorem div_mod_step (q m r : Nat) (hm : 0 < m) (hr : r < m) :
+    (q * m + r) / m = q ∧ (q * m + r) % m = r := by
+  constructor
+  · rw [Nat.mul_comm q m, Nat.mul_add_div hm, Nat.div_eq_of_lt hr, Nat.add_zero]
+  · rw [Nat.mul_comm q m, Nat.mul_add_mod, Nat.mod_eq_of_lt hr]
+
+private theorem sm121a_phys_extract (a b c d e f : Nat)
+    (hb : b < 2) (hc : c < 8) (hd : d < 2) (he : e < 4) (hf : f < 8) :
+    let p := a * 1024 + (c * 128 + (e * 32 + (d * 16 + (b * 8 + f))))
+    p / 1024 = a ∧ (p % 1024) / 128 = c ∧ (p % 128) / 32 = e ∧
+    (p % 32) / 16 = d ∧ (p % 16) / 8 = b ∧ p % 8 = f := by
+  intro p
+  have s8 := div_mod_step b 8 f (by decide) hf
+  have s16 := div_mod_step d 16 (b * 8 + f) (by decide) (by omega)
+  have s32 := div_mod_step e 32 (d * 16 + (b * 8 + f)) (by decide) (by omega)
+  have s128 := div_mod_step c 128 (e * 32 + (d * 16 + (b * 8 + f))) (by decide) (by omega)
+  have s1024 := div_mod_step a 1024 (c * 128 + (e * 32 + (d * 16 + (b * 8 + f)))) (by decide) (by omega)
+  have m128 : p % 128 = e * 32 + (d * 16 + (b * 8 + f)) := by
+    have : p = (a * 8 + c) * 128 + (e * 32 + (d * 16 + (b * 8 + f))) := by dsimp [p]; omega
+    rw [this]; exact (div_mod_step (a * 8 + c) 128 _ (by decide) (by omega)).2
+  have m32 : p % 32 = d * 16 + (b * 8 + f) := by
+    have : p = (a * 32 + c * 4 + e) * 32 + (d * 16 + (b * 8 + f)) := by dsimp [p]; omega
+    rw [this]; exact (div_mod_step (a * 32 + c * 4 + e) 32 _ (by decide) (by omega)).2
+  have m16 : p % 16 = b * 8 + f := by
+    have : p = (a * 64 + c * 8 + e * 2 + d) * 16 + (b * 8 + f) := by dsimp [p]; omega
+    rw [this]; exact (div_mod_step (a * 64 + c * 8 + e * 2 + d) 16 _ (by decide) (by omega)).2
+  have m8 : p % 8 = f := by
+    have : p = (a * 128 + c * 16 + e * 4 + d * 2 + b) * 8 + f := by dsimp [p]; omega
+    rw [this]; exact (div_mod_step (a * 128 + c * 16 + e * 4 + d * 2 + b) 8 _ (by decide) hf).2
+  exact ⟨s1024.1, by rw [s1024.2, s128.1], by rw [m128, s32.1], by rw [m32, s16.1], by rw [m16, s8.1], m8⟩
+
+private theorem sm121a_log_extract (a b c d e f : Nat)
+    (hb : b < 2) (hc : c < 8) (hd : d < 2) (he : e < 4) (hf : f < 8) :
+    let n := a * 1024 + (b * 512 + (c * 64 + (d * 32 + (e * 8 + f))))
+    n / 1024 = a ∧ (n / 64) % 8 = c ∧ ((n / 64) % 16) / 8 = b ∧
+    (n % 64) / 32 = d ∧ (n % 32) / 8 = e ∧ n % 8 = f := by
+  intro n
+  have s8 := div_mod_step e 8 f (by decide) hf
+  have s32 := div_mod_step d 32 (e * 8 + f) (by decide) (by omega)
+  have s1024 := div_mod_step a 1024 (b * 512 + (c * 64 + (d * 32 + (e * 8 + f)))) (by decide) (by omega)
+  have d64 : n / 64 = a * 16 + (b * 8 + c) ∧ n % 64 = d * 32 + (e * 8 + f) := by
+    have : n = (a * 16 + (b * 8 + c)) * 64 + (d * 32 + (e * 8 + f)) := by dsimp [n]; omega
+    rw [this]; exact div_mod_step (a * 16 + (b * 8 + c)) 64 _ (by decide) (by omega)
+  have r16 : (a * 16 + (b * 8 + c)) % 16 = b * 8 + c :=
+    (div_mod_step a 16 (b * 8 + c) (by decide) (by omega)).2
+  have r8 : (a * 16 + (b * 8 + c)) % 8 = c := by
+    have : a * 16 + (b * 8 + c) = (a * 2 + b) * 8 + c := by omega
+    rw [this]; exact (div_mod_step (a * 2 + b) 8 c (by decide) hc).2
+  have rb : (b * 8 + c) / 8 = b := (div_mod_step b 8 c (by decide) hc).1
+  have m32 : n % 32 = e * 8 + f := by
+    have : n = (a * 32 + b * 16 + c * 2 + d) * 32 + (e * 8 + f) := by dsimp [n]; omega
+    rw [this]; exact (div_mod_step (a * 32 + b * 16 + c * 2 + d) 32 _ (by decide) (by omega)).2
+  have m8 : n % 8 = f := by
+    have : n = (a * 128 + b * 64 + c * 8 + d * 4 + e) * 8 + f := by dsimp [n]; omega
+    rw [this]; exact (div_mod_step (a * 128 + b * 64 + c * 8 + d * 4 + e) 8 _ (by decide) hf).2
+  exact ⟨s1024.1, by rw [d64.1, r8], by rw [d64.1, r16, rb], by rw [d64.2, s32.1], by rw [m32, s8.1], m8⟩
+
+private theorem sm121a_reconstruct_log (k : Nat) :
+    (k / 1024) * 1024 + (((k / 64) % 16) / 8) * 512 + ((k / 64) % 8) * 64 +
+    ((k % 64) / 32) * 32 + ((k % 32) / 8) * 8 + (k % 8) = k := by
+  let q := k / 64
+  let r := k % 64
+  have hk : k = q * 64 + r := by dsimp [q, r]; have := Nat.div_add_mod k 64; omega
+  have hrlt : r < 64 := Nat.mod_lt k (by decide)
+  have h1024 : k / 1024 = q / 16 := by
+    have : 1024 = 64 * 16 := rfl
+    rw [this, ← Nat.div_div_eq_div_mul]
+  have h32 : k % 32 = r % 32 := by rw [hk, Nat.mul_comm q 64]; omega
+  have h8 : k % 8 = r % 8 := by rw [hk]; omega
+  rw [h1024, h32, h8]
+  change (q / 16) * 1024 + ((q % 16) / 8) * 512 + (q % 8) * 64 +
+    (r / 32) * 32 + ((r % 32) / 8) * 8 + (r % 8) = k
+  have hq : (q / 16) * 1024 + ((q % 16) / 8) * 512 + (q % 8) * 64 = q * 64 := by
+    have hq16 := Nat.div_add_mod q 16
+    have u16 : q % 16 < 16 := Nat.mod_lt q (by decide)
+    generalize q / 16 = qa at hq16
+    generalize q % 16 = qr at hq16 u16
+    have hqr : (qr / 8) * 512 + (qr % 8) * 64 = qr * 64 ∧ q % 8 = qr % 8 := by
+      have : q % 8 = (16 * qa + qr) % 8 := by rw [hq16]
+      omega
+    rw [hqr.2]
+    omega
+  have hr : (r / 32) * 32 + ((r % 32) / 8) * 8 + (r % 8) = r := by omega
+  omega
+
+private theorem sm121a_reconstruct_phys (k : Nat) :
+    (k / 1024) * 1024 + ((k % 1024) / 128) * 128 + ((k % 128) / 32) * 32 +
+    ((k % 32) / 16) * 16 + ((k % 16) / 8) * 8 + (k % 8) = k := by
+  let q := k / 128
+  let r := k % 128
+  have hk : k = q * 128 + r := by dsimp [q, r]; have := Nat.div_add_mod k 128; omega
+  have hrlt : r < 128 := Nat.mod_lt k (by decide)
+  have h1024 : k / 1024 = q / 8 := by
+    have : 1024 = 128 * 8 := rfl
+    rw [this, ← Nat.div_div_eq_div_mul]
+  have hm1024 : (k % 1024) / 128 = q % 8 := by
+    have hq8 := Nat.div_add_mod q 8
+    have : k = (q / 8) * 1024 + ((q % 8) * 128 + r) := by omega
+    have hlt : (q % 8) * 128 + r < 1024 := by have := Nat.mod_lt q (by decide : 0 < 8); omega
+    rw [this, (div_mod_step (q / 8) 1024 _ (by decide) hlt).2,
+      (div_mod_step (q % 8) 128 r (by decide) hrlt).1]
+  have h32 : k % 32 = r % 32 := by rw [hk]; omega
+  have h16 : k % 16 = r % 16 := by rw [hk]; omega
+  have h8 : k % 8 = r % 8 := by rw [hk]; omega
+  rw [h1024, hm1024, h32, h16, h8]
+  change (q / 8) * 1024 + (q % 8) * 128 + (r / 32) * 32 +
+    ((r % 32) / 16) * 16 + ((r % 16) / 8) * 8 + (r % 8) = k
+  have hq : (q / 8) * 1024 + (q % 8) * 128 = q * 128 := by
+    have := Nat.div_add_mod q 8
+    omega
+  have hr : (r / 32) * 32 + ((r % 32) / 16) * 16 + ((r % 16) / 8) * 8 + (r % 8) = r := by omega
+  omega
+
 /-- Basis checks pin the HMX quadrant order in addition to the generic bijection law. -/
 theorem hmx_quadrants :
     (layoutEncode .hexagonHvxHmx128 ⟨32, by decide⟩).val = 1024 ∧
@@ -62,28 +175,80 @@ theorem hmx_quadrants :
 
 theorem layout_decode_encode (l : SuperTileLayout) (i : Fin 4096) :
     layoutDecode l (layoutEncode l i) = i := by
-  cases l
-  · apply Fin.ext
+  cases l with
+  | hexagonHvxHmx128 =>
+    apply Fin.ext
     have hd := hmx_digits (i.val / 2048) (i.val % 64 / 32) (i.val % 2048 / 64)
       (i.val % 32) (by omega) (by omega) (by omega)
     simp only [layoutDecode, layoutEncode, Fin.val_mk]
     rw [hd.1, hd.2.1, hd.2.2.1, hd.2.2.2]
     omega
-  all_goals
+  | sm121aMmaFp4 =>
+    apply Fin.ext
+    have hb : ((i.val / 64) % 16) / 8 < 2 := by
+      have : (i.val / 64) % 16 < 16 := Nat.mod_lt _ (by decide)
+      omega
+    have hc : (i.val / 64) % 8 < 8 := Nat.mod_lt _ (by decide)
+    have hd : (i.val % 64) / 32 < 2 := by
+      have : i.val % 64 < 64 := Nat.mod_lt _ (by decide)
+      omega
+    have he : (i.val % 32) / 8 < 4 := by
+      have : i.val % 32 < 32 := Nat.mod_lt _ (by decide)
+      omega
+    have hf : i.val % 8 < 8 := Nat.mod_lt _ (by decide)
+    have hi := sm121a_phys_extract (i.val / 1024) (((i.val / 64) % 16) / 8)
+      ((i.val / 64) % 8) ((i.val % 64) / 32) ((i.val % 32) / 8) (i.val % 8) hb hc hd he hf
+    dsimp only at hi
+    simp only [layoutDecode, layoutEncode, Fin.val_mk]
+    have hassoc : (i.val / 1024) * 1024 + ((i.val / 64) % 8) * 128 + ((i.val % 32) / 8) * 32 +
+        ((i.val % 64) / 32) * 16 + (((i.val / 64) % 16) / 8) * 8 + (i.val % 8) =
+        (i.val / 1024) * 1024 + (((i.val / 64) % 8) * 128 + (((i.val % 32) / 8) * 32 +
+        (((i.val % 64) / 32) * 16 + ((((i.val / 64) % 16) / 8) * 8 + (i.val % 8))))) := by
+      simp only [Nat.add_assoc]
+    rw [hassoc, hi.1, hi.2.2.2.2.1, hi.2.1, hi.2.2.2.1, hi.2.2.1, hi.2.2.2.2.2]
+    exact sm121a_reconstruct_log i.val
+  | _ =>
     apply Fin.ext
     simp only [layoutDecode, layoutEncode, SuperTileLayout.lanes, Nat.reduceDiv, Fin.val_mk]
     omega
 
 theorem layout_encode_decode (l : SuperTileLayout) (i : Fin 4096) :
     layoutEncode l (layoutDecode l i) = i := by
-  cases l
-  · apply Fin.ext
+  cases l with
+  | hexagonHvxHmx128 =>
+    apply Fin.ext
     have hd := row_digits (i.val / 2048) (i.val % 2048 / 1024) (i.val % 1024 / 32)
       (i.val % 32) (by omega) (by omega) (by omega)
     simp only [layoutDecode, layoutEncode, Fin.val_mk]
     rw [hd.1, hd.2.1, hd.2.2.1, hd.2.2.2]
     omega
-  all_goals
+  | sm121aMmaFp4 =>
+    apply Fin.ext
+    have hb : (i.val % 16) / 8 < 2 := by
+      have : i.val % 16 < 16 := Nat.mod_lt _ (by decide)
+      omega
+    have hc : (i.val % 1024) / 128 < 8 := by
+      have : i.val % 1024 < 1024 := Nat.mod_lt _ (by decide)
+      omega
+    have hd : (i.val % 32) / 16 < 2 := by
+      have : i.val % 32 < 32 := Nat.mod_lt _ (by decide)
+      omega
+    have he : (i.val % 128) / 32 < 4 := by
+      have : i.val % 128 < 128 := Nat.mod_lt _ (by decide)
+      omega
+    have hf : i.val % 8 < 8 := Nat.mod_lt _ (by decide)
+    have hl := sm121a_log_extract (i.val / 1024) ((i.val % 16) / 8)
+      ((i.val % 1024) / 128) ((i.val % 32) / 16) ((i.val % 128) / 32) (i.val % 8) hb hc hd he hf
+    dsimp only at hl
+    simp only [layoutDecode, layoutEncode, Fin.val_mk]
+    have hassoc : (i.val / 1024) * 1024 + ((i.val % 16) / 8) * 512 + ((i.val % 1024) / 128) * 64 +
+        ((i.val % 32) / 16) * 32 + ((i.val % 128) / 32) * 8 + (i.val % 8) =
+        (i.val / 1024) * 1024 + (((i.val % 16) / 8) * 512 + (((i.val % 1024) / 128) * 64 +
+        (((i.val % 32) / 16) * 32 + (((i.val % 128) / 32) * 8 + (i.val % 8))))) := by
+      simp only [Nat.add_assoc]
+    rw [hassoc, hl.1, hl.2.1, hl.2.2.2.2.1, hl.2.2.2.1, hl.2.2.1, hl.2.2.2.2.2]
+    exact sm121a_reconstruct_phys i.val
+  | _ =>
     apply Fin.ext
     simp only [layoutDecode, layoutEncode, SuperTileLayout.lanes, Nat.reduceDiv, Fin.val_mk]
     omega

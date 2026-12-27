@@ -304,15 +304,16 @@ def dtypeByteWidth? (d : String) : Option Nat :=
   if d == "BF16" || d == "F16" || d == "I16" || d == "U16" then some 2
   else if d == "F32" || d == "I32" || d == "U32" then some 4
   else if d == "F64" || d == "I64" || d == "U64" then some 8
-  else if d == "I8" || d == "U8" || d == "BOOL" then some 1
+  else if d == "I8" || d == "U8" || d == "BOOL" || d == "F8_E4M3" then some 1
   else none
 
-/-- Decode one little-endian float element of `dtype` at byte offset `off` (`BF16`, `F16`, `F32`, `F64`). -/
+/-- Decode one little-endian float element of `dtype` at byte offset `off` (`BF16`, `F16`, `F32`, `F64`, `F8_E4M3`). -/
 def decodeFloatAt? (dtype : String) (buf : ByteArray) (off : Nat) : Option Float :=
   if dtype == "BF16" then some (bf16ToFloat (readU16LE buf off))
   else if dtype == "F16" then some (fp16ToFloat (readU16LE buf off))
   else if dtype == "F32" then some (f32BitsToFloat (readU32LE buf off))
   else if dtype == "F64" then some (Float.ofBits (readU64LE buf off))
+  else if dtype == "F8_E4M3" then Nvfp4.e4m3ToFloat? (buf.get! off)
   else none
 
 /-- Hard cap on the JSON header size (`safetensors` headers stay far below this). -/
@@ -388,6 +389,15 @@ def parseSafetensorsIndex? (buf : ByteArray) : Except String (Array SafetensorIn
   if !disjoint then
     .error "safetensors: overlapping tensor payloads"
   .ok (infos, dataStart)
+
+/-- Extract raw payload bytes of one validated `safetensors` tensor without `Float` conversion. -/
+def readSafetensorRawBytes? (buf : ByteArray) (dataStart : Nat) (t : SafetensorInfo) :
+    Option ByteArray := do
+  let width ← dtypeByteWidth? t.dtype
+  let count := t.shape.foldl (fun acc d => acc * d) 1
+  if count * width != t.dataEnd - t.dataBegin then none
+  if dataStart + t.dataEnd > buf.size then none
+  some (buf.extract (dataStart + t.dataBegin) (dataStart + t.dataEnd))
 
 /-- Decode one tensor row-major into `Float`s. Fails closed on dtype or span mismatch. -/
 def readSafetensorFloats? (buf : ByteArray) (dataStart : Nat) (t : SafetensorInfo) :

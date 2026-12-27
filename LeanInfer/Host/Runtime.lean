@@ -1119,7 +1119,7 @@ private def forwardMoe (rt : Qwen4Runtime) (pfx : String) (mTokens : Nat)
   let some dnBh := lookupBankHandle? rt.bankIds tDn.bankId
     | throw (IO.userError s!"Qwen4Runtime: missing bank {tDn.bankId}")
   let fmtTag := quantFormatToTag tGu.fmt
-  if tGu.fmt != tDn.fmt || tGu.hadBlock != tDn.hadBlock || fmtTag > 3 then
+  if tGu.fmt != tDn.fmt || tGu.hadBlock != tDn.hadBlock || (fmtTag > 3 && fmtTag != 7) then
     throw (IO.userError s!"Qwen4Runtime: unsupported expert format mismatch in `{pfx}`")
   let routed ← rt.tic
   let out ← moeRouted guBh tGu.inBankOffset.toUInt64 dnBh tDn.inBankOffset.toUInt64

@@ -60,11 +60,11 @@ theorem validTensorEntryForTargetBool_iff (target : TargetProfile) (banks : List
     by_cases h2 : allowsOptionalHadamardQuant t.fmt = true <;>
       simp [h, h2, validTensorNameBool_iff, isPowerOfTwo_bool_iff, Bool.or_eq_true, and_assoc]
 
-/-- Semantic-preservation theorem for the optional-Hadamard `HQ4` relaxation (`formal-specs` `S → S'`):
-    on every non-`HQ4` tensor and every unrotated (`hadBlock = 0`) tensor, `ValidTensor` is
+/-- Semantic-preservation theorem for the optional-Hadamard `HQ4`/`NVFP4` relaxation (`formal-specs` `S → S'`):
+    on every non-optional-Hadamard tensor and every unrotated (`hadBlock = 0`) tensor, `ValidTensor` is
     logically equivalent to the strict mandatory-only rotation contract. -/
 theorem validTensor_preserves_legacy (target : TargetProfile) (banks : List VaBank)
-    (t : LinferTensorEntry) (hLeg : t.fmt ≠ .hq4Tile ∨ t.hadBlock = 0) :
+    (t : LinferTensorEntry) (hLeg : (t.fmt ≠ .hq4Tile ∧ t.fmt ≠ .nvfp4Tile) ∨ t.hadBlock = 0) :
     ValidTensor target banks t ↔
       (ValidTensorName t.name ∧ 0 < t.rows ∧ 0 < t.cols ∧
        t.byteLen = t.fmt.tiledBytes t.rows t.cols ∧ 0 < t.byteLen ∧
