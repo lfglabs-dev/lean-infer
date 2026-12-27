@@ -44,7 +44,7 @@ typedef struct {
 typedef struct {
     LinferVitCuApi api;
     void *mod;
-    void *k_patch_pos, *k_ln_bf16, *k_gemm_bf16, *k_rope2d, *k_flash_attn;
+    void *k_patch_pos, *k_ln_bf16, *k_gemm_bf16, *k_rope2d, *k_flash_attn, *k_flash_attn_tc64;
     int depth, hidden, ffn_dim, num_heads, head_dim, patch_size, merge_size, pos_grid, out_dim, max_patches;
     VitDev weights_buf, scratch_buf;
     VitDev patch_w, patch_b, pos_emb;
@@ -230,7 +230,8 @@ static inline int linfer_vit_open(LinferVit *v, const LinferVitCuApi *api, const
         v->api.cuModuleGetFunction(&v->k_ln_bf16, v->mod, "k_vit_ln_bf16") != 0 ||
         v->api.cuModuleGetFunction(&v->k_gemm_bf16, v->mod, "k_vit_gemm_bf16") != 0 ||
         v->api.cuModuleGetFunction(&v->k_rope2d, v->mod, "k_vit_rope2d") != 0 ||
-        v->api.cuModuleGetFunction(&v->k_flash_attn, v->mod, "k_vit_flash_attn_bf16") != 0) {
+        v->api.cuModuleGetFunction(&v->k_flash_attn, v->mod, "k_vit_flash_attn_bf16") != 0 ||
+        v->api.cuModuleGetFunction(&v->k_flash_attn_tc64, v->mod, "k_vit_flash_attn_tc64") != 0) {
         linfer_vit_close(v);
         return EIO;
     }
@@ -242,7 +243,7 @@ static inline int lvit_launch_gemm(
     VitDev y_f32, VitDev y_bf16, int M, int N, int K, int mode
 ) {
     void *args[] = { &X, &W, &bias, &y_f32, &y_bf16, &M, &N, &K, &mode };
-    unsigned gx = (unsigned)((N + 63) / 64), gy = (unsigned)((M + 31) / 32);
+    unsigned gx = (unsigned)((M + 31) / 32), gy = (unsigned)((N + 63) / 64);
     return v->api.cuLaunchKernel(v->k_gemm_bf16, gx, gy, 1, 128, 1, 1, 0, stream, args, NULL);
 }
 
@@ -292,8 +293,12 @@ static inline int linfer_vit_encode_rgb(
             if (v->api.cuLaunchKernel(v->k_rope2d, (unsigned)N, (unsigned)v->num_heads, 1, 64, 1, 1, 0, stream, args, NULL) != 0)
                 return EIO;
         }
-        // Bidirectional FlashAttention -> xbf16
-        {
+        // Bidirectional FlashAttention -> xbf16 (Tensor-Core FA2 fast path when head_dim == 64)
+        if (v->head_dim == 64) {
+            void *args[] = { &v->d_qkv, &v->d_xbf16, &N, &v->num_heads };
+            if (v->api.cuLaunchKernel(v->k_flash_attn_tc64, (unsigned)((N + 63) / 64), (unsigned)v->num_heads, 1, 128, 1, 1, 0, stream, args, NULL) != 0)
+                return EIO;
+        } else {
             void *args[] = { &v->d_qkv, &v->d_xbf16, &N, &v->num_heads, &v->head_dim };
             if (v->api.cuLaunchKernel(v->k_flash_attn, (unsigned)((N + 7) / 8), (unsigned)v->num_heads, 1, 256, 1, 1, 0, stream, args, NULL) != 0)
                 return EIO;

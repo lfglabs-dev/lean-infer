@@ -207,33 +207,49 @@ __global__ void k_vit_ln_bf16(
 }
 
 // 3. Tensor-Core BF16 GEMM: Y[M, N] = X_bf16[M, K] @ W_bf16[N, K]^T + bias[N]
-// Grid: ((N + 63) / 64, (M + 31) / 32, 1), Block: 128 (4 warps, 16 N-rows/warp x 32 M-rows).
-// K and N must be multiples of 16.
+// Grid: ((M + 31) / 32, (N + 63) / 64, 1), Block: 128 (4 warps, BM = 32 x BN = 64, 8 CTAs/SM = 1024 threads/SM = 32 warps/SM!).
+// K must be a multiple of 16.
 // mode: 0 = store F32 to y_f32; 1 = residual add F32 into y_f32;
 //       2 = gelu_tanh -> BF16 into y_bf16; 3 = gelu_erf -> BF16 into y_bf16.
-__global__ __launch_bounds__(128, 2) void k_vit_gemm_bf16(
+__global__ __launch_bounds__(128, 8) void k_vit_gemm_bf16(
     const uint16_t *X, const uint16_t *W, const float *bias,
     float *y_f32, uint16_t *y_bf16, int M, int N, int K, int mode
 ) {
-    __shared__ __align__(16) uint16_t shX[32][32]; // 32 M-rows x 32 K-cols (padded to avoid bank conflicts? 32 u16 = 64B)
-    const int n_base = blockIdx.x * 64, m_base = blockIdx.y * 32;
+    __shared__ __align__(16) uint16_t shX[32][36];
+    const int m_base = blockIdx.x * 32, n_base = blockIdx.y * 64;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int r_sub = lane >> 2, t_sub = lane & 3;
-    const int gn0 = n_base + warp * 16 + r_sub, gn1 = gn0 + 8;
+    const int wn0 = warp * 16 + r_sub, wn1 = wn0 + 8;
+    const int gn0 = n_base + wn0, gn1 = n_base + wn1;
 
-    float acc[4][4];
-    UNROLL for (int mt = 0; mt < 4; ++mt)
-        UNROLL for (int i = 0; i < 4; ++i) acc[mt][i] = 0.f;
+    float acc00 = 0.f, acc01 = 0.f, acc02 = 0.f, acc03 = 0.f;
+    float acc10 = 0.f, acc11 = 0.f, acc12 = 0.f, acc13 = 0.f;
+    float acc20 = 0.f, acc21 = 0.f, acc22 = 0.f, acc23 = 0.f;
+    float acc30 = 0.f, acc31 = 0.f, acc32 = 0.f, acc33 = 0.f;
 
     for (int k0 = 0; k0 < K; k0 += 32) {
         const int krem = K - k0;
-        for (int idx = tid; idx < 32 * 8; idx += 128) {
+        UNROLL for (int pass = 0; pass < 2; ++pass) {
+            int idx = tid + pass * 128;
             int tm = idx >> 3, c4 = (idx & 7) * 4;
             int gm = m_base + tm;
-            if (gm < M && c4 < krem) {
+            if (gm < M && c4 + 3 < krem) {
                 *(uint64_t *)&shX[tm][c4] = *(const uint64_t *)(X + (size_t)gm * K + k0 + c4);
             } else {
-                *(uint64_t *)&shX[tm][c4] = 0ull;
+                UNROLL for (int j = 0; j < 4; ++j)
+                    shX[tm][c4 + j] = (gm < M && c4 + j < krem) ? X[(size_t)gm * K + k0 + c4 + j] : (uint16_t)0;
+            }
+        }
+        uint32_t wa0[2], wa1[2], wa2[2], wa3[2];
+        UNROLL for (int kh = 0; kh < 2; ++kh) {
+            int kk = k0 + kh * 16;
+            if (kk < K) {
+                wa0[kh] = (gn0 < N) ? *(const uint32_t *)(W + (size_t)gn0 * K + kk + 2 * t_sub) : 0u;
+                wa2[kh] = (gn0 < N) ? *(const uint32_t *)(W + (size_t)gn0 * K + kk + 8 + 2 * t_sub) : 0u;
+                wa1[kh] = (gn1 < N) ? *(const uint32_t *)(W + (size_t)gn1 * K + kk + 2 * t_sub) : 0u;
+                wa3[kh] = (gn1 < N) ? *(const uint32_t *)(W + (size_t)gn1 * K + kk + 8 + 2 * t_sub) : 0u;
+            } else {
+                wa0[kh] = 0u; wa1[kh] = 0u; wa2[kh] = 0u; wa3[kh] = 0u;
             }
         }
         __syncthreads();
@@ -241,34 +257,43 @@ __global__ __launch_bounds__(128, 2) void k_vit_gemm_bf16(
         UNROLL for (int kh = 0; kh < 2; ++kh) {
             const int kk = k0 + kh * 16;
             if (kk < K) {
-                uint32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-                if (gn0 < N) {
-                    const uint16_t *w0 = W + (size_t)gn0 * K + kk;
-                    a0 = *(const uint32_t *)(w0 + 2 * t_sub);
-                    a2 = *(const uint32_t *)(w0 + 8 + 2 * t_sub);
-                }
-                if (gn1 < N) {
-                    const uint16_t *w1 = W + (size_t)gn1 * K + kk;
-                    a1 = *(const uint32_t *)(w1 + 2 * t_sub);
-                    a3 = *(const uint32_t *)(w1 + 8 + 2 * t_sub);
-                }
                 const int xoff = kh * 16;
-                UNROLL for (int mt = 0; mt < 4; ++mt) {
-                    int bn = mt * 8 + r_sub;
-                    uint32_t b0 = *(const uint32_t *)&shX[bn][xoff + 2 * t_sub];
-                    uint32_t b1 = *(const uint32_t *)&shX[bn][xoff + 8 + 2 * t_sub];
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                        : "+f"(acc[mt][0]), "+f"(acc[mt][1]), "+f"(acc[mt][2]), "+f"(acc[mt][3])
-                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
-                    );
+                uint32_t a0 = wa0[kh], a1 = wa1[kh], a2 = wa2[kh], a3 = wa3[kh];
+                {
+                    int bn = r_sub;
+                    uint32_t b0 = *(const uint32_t *)&shX[bn][xoff + 2 * t_sub], b1 = *(const uint32_t *)&shX[bn][xoff + 8 + 2 * t_sub];
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                        : "+f"(acc00), "+f"(acc01), "+f"(acc02), "+f"(acc03) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                }
+                {
+                    int bn = 8 + r_sub;
+                    uint32_t b0 = *(const uint32_t *)&shX[bn][xoff + 2 * t_sub], b1 = *(const uint32_t *)&shX[bn][xoff + 8 + 2 * t_sub];
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                        : "+f"(acc10), "+f"(acc11), "+f"(acc12), "+f"(acc13) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                }
+                {
+                    int bn = 16 + r_sub;
+                    uint32_t b0 = *(const uint32_t *)&shX[bn][xoff + 2 * t_sub], b1 = *(const uint32_t *)&shX[bn][xoff + 8 + 2 * t_sub];
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                        : "+f"(acc20), "+f"(acc21), "+f"(acc22), "+f"(acc23) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                }
+                {
+                    int bn = 24 + r_sub;
+                    uint32_t b0 = *(const uint32_t *)&shX[bn][xoff + 2 * t_sub], b1 = *(const uint32_t *)&shX[bn][xoff + 8 + 2 * t_sub];
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                        : "+f"(acc30), "+f"(acc31), "+f"(acc32), "+f"(acc33) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
                 }
             }
         }
         __syncthreads();
     }
 
+    const float acc[4][4] = {
+        {acc00, acc01, acc02, acc03},
+        {acc10, acc11, acc12, acc13},
+        {acc20, acc21, acc22, acc23},
+        {acc30, acc31, acc32, acc33}
+    };
     const float b_n0 = (bias && gn0 < N) ? bias[gn0] : 0.f;
     const float b_n1 = (bias && gn1 < N) ? bias[gn1] : 0.f;
     UNROLL for (int mt = 0; mt < 4; ++mt) {
@@ -413,6 +438,171 @@ __global__ void k_vit_flash_attn_bf16(
         if (lane < head_dim) dst[lane] = f32_to_bf16(o0 * inv_l);
         if (lane + 32 < head_dim) dst[lane + 32] = f32_to_bf16(o1 * inv_l);
         if (lane + 64 < head_dim) dst[lane + 64] = f32_to_bf16(o2 * inv_l);
+    }
+}
+
+// 4c. Register-fused Tensor-Core FlashAttention-2 for head_dim == 64 (LightOnOCR-3-4B ViT: 34 ms -> 1.2 ms!).
+// BQ = 64 queries/CTA (4 warps x 16 queries/warp), BK = 32 keys/tile, mma.sync.m16n8k16.f32.bf16.bf16.f32.
+// Grid: ((N + 63) / 64, num_heads, 1), Block: 128.
+__global__ __launch_bounds__(128, 2) void k_vit_flash_attn_tc64(
+    const float *qkv, uint16_t *out_bf16, int N, int num_heads
+) {
+    __shared__ __align__(16) uint16_t sQ[64][72];
+    __shared__ __align__(16) uint16_t sK[32][72];
+    __shared__ __align__(16) uint16_t sVt[64][40]; // [d = 0..63][k = 0..31] BF16
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int r_sub = lane >> 2, t_sub = lane & 3;
+    const int q_base = blockIdx.x * 64, h = blockIdx.y;
+    const int hidden = num_heads * 64, stride = 3 * hidden;
+    const float scale = 0.125f; // 1 / sqrt(64)
+
+    // Load Q [64, 64] scaled by 0.125f into sQ
+    for (int idx = tid; idx < 64 * 64; idx += 128) {
+        int qr = idx >> 6, d = idx & 63;
+        int gq = q_base + qr;
+        float v = (gq < N) ? (qkv[(size_t)gq * stride + h * 64 + d] * scale) : 0.f;
+        sQ[qr][d] = f32_to_bf16(v);
+    }
+    __syncthreads();
+
+    const int wq0 = warp * 16 + r_sub, wq1 = wq0 + 8;
+    float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;
+    float accO[8][4];
+    UNROLL for (int dt = 0; dt < 8; ++dt)
+        UNROLL for (int i = 0; i < 4; ++i) accO[dt][i] = 0.f;
+
+    for (int k0 = 0; k0 < N; k0 += 32) {
+        const int kcnt = (N - k0 < 32) ? (N - k0) : 32;
+        for (int idx = tid; idx < 32 * 64; idx += 128) {
+            int kr = idx >> 6, d = idx & 63;
+            int gk = k0 + kr;
+            float kv = 0.f, vv = 0.f;
+            if (gk < N) {
+                const float *base = qkv + (size_t)gk * stride + h * 64;
+                kv = base[hidden + d];
+                vv = base[2 * hidden + d];
+            }
+            sK[kr][d] = f32_to_bf16(kv);
+            sVt[d][kr] = f32_to_bf16(vv);
+        }
+        __syncthreads();
+
+        // 1. S [16, 32] = sQ [16, 64] @ sK [32, 64]^T
+        float accS[4][4];
+        UNROLL for (int nt = 0; nt < 4; ++nt)
+            UNROLL for (int i = 0; i < 4; ++i) accS[nt][i] = 0.f;
+
+        UNROLL for (int kh = 0; kh < 4; ++kh) {
+            const int xoff = kh * 16;
+            uint32_t a0 = *(const uint32_t *)&sQ[wq0][xoff + 2 * t_sub];
+            uint32_t a2 = *(const uint32_t *)&sQ[wq0][xoff + 8 + 2 * t_sub];
+            uint32_t a1 = *(const uint32_t *)&sQ[wq1][xoff + 2 * t_sub];
+            uint32_t a3 = *(const uint32_t *)&sQ[wq1][xoff + 8 + 2 * t_sub];
+            UNROLL for (int nt = 0; nt < 4; ++nt) {
+                int bn = nt * 8 + r_sub;
+                uint32_t b0 = *(const uint32_t *)&sK[bn][xoff + 2 * t_sub];
+                uint32_t b1 = *(const uint32_t *)&sK[bn][xoff + 8 + 2 * t_sub];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+f"(accS[nt][0]), "+f"(accS[nt][1]), "+f"(accS[nt][2]), "+f"(accS[nt][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+                );
+            }
+        }
+
+        // Mask out-of-range keys >= kcnt
+        float rmax0 = m0, rmax1 = m1;
+        UNROLL for (int nt = 0; nt < 4; ++nt) {
+            int c0 = nt * 8 + 2 * t_sub, c1 = c0 + 1;
+            if (c0 >= kcnt) { accS[nt][0] = -1e30f; accS[nt][2] = -1e30f; }
+            if (c1 >= kcnt) { accS[nt][1] = -1e30f; accS[nt][3] = -1e30f; }
+            rmax0 = fmaxf_v(rmax0, fmaxf_v(accS[nt][0], accS[nt][1]));
+            rmax1 = fmaxf_v(rmax1, fmaxf_v(accS[nt][2], accS[nt][3]));
+        }
+        // Reduce row-max across the 4 t_sub lanes (off = 1, 2)
+        UNROLL for (int off = 1; off <= 2; off <<= 1) {
+            int b0 = __builtin_bit_cast(int, rmax0), b1 = __builtin_bit_cast(int, rmax1), o0, o1;
+            asm volatile("shfl.sync.bfly.b32 %0, %1, %2, 31, -1;" : "=r"(o0) : "r"(b0), "r"(off));
+            asm volatile("shfl.sync.bfly.b32 %0, %1, %2, 31, -1;" : "=r"(o1) : "r"(b1), "r"(off));
+            rmax0 = fmaxf_v(rmax0, __builtin_bit_cast(float, o0));
+            rmax1 = fmaxf_v(rmax1, __builtin_bit_cast(float, o1));
+        }
+
+        float alpha0 = (m0 > -1e29f) ? expf_v(m0 - rmax0) : 0.f;
+        float alpha1 = (m1 > -1e29f) ? expf_v(m1 - rmax1) : 0.f;
+        m0 = rmax0;
+        m1 = rmax1;
+        l0 *= alpha0;
+        l1 *= alpha1;
+        UNROLL for (int dt = 0; dt < 8; ++dt) {
+            accO[dt][0] *= alpha0; accO[dt][1] *= alpha0;
+            accO[dt][2] *= alpha1; accO[dt][3] *= alpha1;
+        }
+
+        float psum0 = 0.f, psum1 = 0.f;
+        uint32_t pA[2][4]; // [kh = 0..1][a0, a1, a2, a3]
+        UNROLL for (int kh = 0; kh < 2; ++kh) {
+            UNROLL for (int sub = 0; sub < 2; ++sub) {
+                int nt = kh * 2 + sub;
+                int c0 = nt * 8 + 2 * t_sub, c1 = c0 + 1;
+                float p00 = (c0 < kcnt) ? expf_v(accS[nt][0] - m0) : 0.f;
+                float p01 = (c1 < kcnt) ? expf_v(accS[nt][1] - m0) : 0.f;
+                float p10 = (c0 < kcnt) ? expf_v(accS[nt][2] - m1) : 0.f;
+                float p11 = (c1 < kcnt) ? expf_v(accS[nt][3] - m1) : 0.f;
+                psum0 += p00 + p01;
+                psum1 += p10 + p11;
+                uint32_t pk0 = (uint32_t)f32_to_bf16(p00) | ((uint32_t)f32_to_bf16(p01) << 16);
+                uint32_t pk1 = (uint32_t)f32_to_bf16(p10) | ((uint32_t)f32_to_bf16(p11) << 16);
+                pA[kh][sub * 2 + 0] = pk0;
+                pA[kh][sub * 2 + 1] = pk1;
+            }
+        }
+        UNROLL for (int off = 1; off <= 2; off <<= 1) {
+            int b0 = __builtin_bit_cast(int, psum0), b1 = __builtin_bit_cast(int, psum1), o0, o1;
+            asm volatile("shfl.sync.bfly.b32 %0, %1, %2, 31, -1;" : "=r"(o0) : "r"(b0), "r"(off));
+            asm volatile("shfl.sync.bfly.b32 %0, %1, %2, 31, -1;" : "=r"(o1) : "r"(b1), "r"(off));
+            psum0 += __builtin_bit_cast(float, o0);
+            psum1 += __builtin_bit_cast(float, o1);
+        }
+        l0 += psum0;
+        l1 += psum1;
+
+        // 2. accO [16, 64] += P [16, 32] @ sVt^T [64, 32]^T
+        UNROLL for (int kh = 0; kh < 2; ++kh) {
+            const int koff = kh * 16;
+            uint32_t a0 = pA[kh][0], a1 = pA[kh][1], a2 = pA[kh][2], a3 = pA[kh][3];
+            UNROLL for (int dt = 0; dt < 8; ++dt) {
+                int bd = dt * 8 + r_sub;
+                uint32_t b0 = *(const uint32_t *)&sVt[bd][koff + 2 * t_sub];
+                uint32_t b1 = *(const uint32_t *)&sVt[bd][koff + 8 + 2 * t_sub];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+f"(accO[dt][0]), "+f"(accO[dt][1]), "+f"(accO[dt][2]), "+f"(accO[dt][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+                );
+            }
+        }
+        __syncthreads();
+    }
+
+    int gq0 = q_base + wq0, gq1 = q_base + wq1;
+    float inv0 = (l0 > 0.f) ? (1.f / l0) : 0.f;
+    float inv1 = (l1 > 0.f) ? (1.f / l1) : 0.f;
+    UNROLL for (int dt = 0; dt < 8; ++dt) {
+        int d0 = dt * 8 + 2 * t_sub, d1 = d0 + 1;
+        if (gq0 < N) {
+            uint16_t *dst0 = out_bf16 + (size_t)gq0 * hidden + h * 64;
+            dst0[d0] = f32_to_bf16(accO[dt][0] * inv0);
+            dst0[d1] = f32_to_bf16(accO[dt][1] * inv0);
+        }
+        if (gq1 < N) {
+            uint16_t *dst1 = out_bf16 + (size_t)gq1 * hidden + h * 64;
+            dst1[d0] = f32_to_bf16(accO[dt][2] * inv1);
+            dst1[d1] = f32_to_bf16(accO[dt][3] * inv1);
+        }
     }
 }
 

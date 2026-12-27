@@ -3236,6 +3236,7 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
 #ifdef LINFER_ENABLE_CUDA
 #include "../cuda/share.h"
 #include "../cuda/cohere_asr.h"
+#include "../cuda/qwen35_ocr.h"
 #endif
 #ifdef LINFER_ENABLE_VULKAN
 #include "../vulkan/resident.h"
@@ -3561,10 +3562,156 @@ LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_transcribe(
     linfer_cohere_asr_free_result(&res);
     return lean_io_result_mk_ok(out);
 }
+
+static LinferOcrSession *g_qwen35_ocr = NULL;
+static pthread_mutex_t g_qwen35_ocr_open_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void ocr_sse_piece_cb(const char *piece, size_t len, void *user) {
+    int fd = *(const int *)user;
+    if (fd <= 0 || len == 0) return;
+    char esc[1024];
+    size_t eo = 0;
+    for (size_t i = 0; i < len && eo + 8 < sizeof(esc); ++i) {
+        unsigned char c = (unsigned char)piece[i];
+        if (c == '"') { esc[eo++] = '\\'; esc[eo++] = '"'; }
+        else if (c == '\\') { esc[eo++] = '\\'; esc[eo++] = '\\'; }
+        else if (c == '\n') { esc[eo++] = '\\'; esc[eo++] = 'n'; }
+        else if (c == '\r') { esc[eo++] = '\\'; esc[eo++] = 'r'; }
+        else if (c == '\t') { esc[eo++] = '\\'; esc[eo++] = 't'; }
+        else if (c >= 0x20u) { esc[eo++] = (char)c; }
+    }
+    esc[eo] = '\0';
+    char pkt[1280];
+    int n = snprintf(
+        pkt, sizeof(pkt),
+        "data: {\"id\":\"chatcmpl-ocr\",\"object\":\"chat.completion.chunk\",\"model\":\"lighton-ocr-3-4b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},\"finish_reason\":null}]}\n\n",
+        esc
+    );
+    if (n <= 0) return;
+    size_t total = (size_t)n < sizeof(pkt) ? (size_t)n : sizeof(pkt) - 1u;
+    size_t off = 0;
+    while (off < total) {
+        ssize_t w = send(fd, pkt + off, total - off, MSG_NOSIGNAL);
+        if (w > 0) off += (size_t)w;
+        else if (w < 0 && errno == EINTR) continue;
+        else break;
+    }
+}
+
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_open(
+    b_lean_obj_arg locr_path, b_lean_obj_arg vit_path, b_lean_obj_arg lora_path
+) {
+    const char *lp = lean_string_cstr(locr_path);
+    const char *vp = lean_string_cstr(vit_path);
+    const char *ap = lean_string_cstr(lora_path);
+    if (strlen(lp) + 1 != lean_string_size(locr_path) ||
+        strlen(vp) + 1 != lean_string_size(vit_path) ||
+        strlen(ap) + 1 != lean_string_size(lora_path))
+        return linfer_err("qwen35 ocr open: NUL in path", EINVAL);
+    pthread_mutex_lock(&g_qwen35_ocr_open_mu);
+    if (g_qwen35_ocr != NULL) {
+        pthread_mutex_unlock(&g_qwen35_ocr_open_mu);
+        return linfer_err("qwen35 ocr session already open", EBUSY);
+    }
+    int rc = linfer_qwen35_ocr_open(
+        &g_qwen35_ocr,
+        lp,
+        vp[0] ? vp : NULL,
+        ap[0] ? ap : NULL
+    );
+    pthread_mutex_unlock(&g_qwen35_ocr_open_mu);
+    return rc ? linfer_err("qwen35 ocr open", rc) : lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_close(uint32_t tag) {
+    (void)tag;
+    pthread_mutex_lock(&g_qwen35_ocr_open_mu);
+    if (g_qwen35_ocr != NULL) {
+        linfer_qwen35_ocr_close(g_qwen35_ocr);
+        g_qwen35_ocr = NULL;
+    }
+    pthread_mutex_unlock(&g_qwen35_ocr_open_mu);
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_reload_lora(
+    b_lean_obj_arg lora_path, uint32_t force
+) {
+    const char *ap = lean_string_cstr(lora_path);
+    if (strlen(ap) + 1 != lean_string_size(lora_path))
+        return linfer_err("qwen35 ocr reload lora: NUL in path", EINVAL);
+    if (!g_qwen35_ocr) return linfer_err("qwen35 ocr not open", EINVAL);
+    int rc = linfer_qwen35_ocr_reload_lora(g_qwen35_ocr, ap, force != 0);
+    if (rc != 0) return linfer_err("qwen35 ocr reload lora", rc);
+    char info[160];
+    pthread_mutex_lock(&g_qwen35_ocr->mu);
+    snprintf(info, sizeof(info), "%d:%s", g_qwen35_ocr->lora_active ? 1 : 0, g_qwen35_ocr->lora_name);
+    pthread_mutex_unlock(&g_qwen35_ocr->mu);
+    return lean_io_result_mk_ok(lean_mk_string(info));
+}
+
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_run(
+    b_lean_obj_arg img, uint32_t max_tokens, uint32_t max_edge, b_lean_obj_arg lora_override, uint32_t stream_fd
+) {
+    if (!g_qwen35_ocr) return linfer_err("qwen35 ocr not open", EINVAL);
+    if (!lean_is_sarray(img)) return linfer_err("qwen35 ocr img is not ByteArray", EINVAL);
+    const char *ov = lean_string_cstr(lora_override);
+    if (strlen(ov) + 1 != lean_string_size(lora_override))
+        return linfer_err("qwen35 ocr run: NUL in lora_override", EINVAL);
+    const char *ov_arg = NULL;
+    if (ov[0] != '\0') {
+        ov_arg = (strcmp(ov, "__NONE__") == 0) ? "" : ov;
+    }
+    const uint8_t *ibuf = lean_sarray_cptr(img);
+    size_t ilen = lean_sarray_size(img);
+    int sfd = (int)stream_fd;
+    LinferOcrResult res;
+    int rc = linfer_qwen35_ocr_run(
+        g_qwen35_ocr, ibuf, ilen, NULL, 0,
+        (int)max_tokens, (int)max_edge, ov_arg,
+        sfd > 0 ? ocr_sse_piece_cb : NULL, sfd > 0 ? &sfd : NULL, &res
+    );
+    if (rc != 0) return linfer_err("qwen35 ocr run", rc);
+
+    uint32_t lname_len = (uint32_t)strlen(res.lora_name);
+    uint32_t text_len = res.text ? (uint32_t)strlen(res.text) : 0u;
+    size_t total = 44u + (size_t)lname_len + (size_t)text_len;
+    lean_object *out = lean_alloc_sarray(1, total, total);
+    uint8_t *p = lean_sarray_cptr(out);
+    uint32_t u_nvis = (uint32_t)(res.visual_tokens > 0 ? res.visual_tokens : 0);
+    uint32_t u_ptok = (uint32_t)(res.prompt_tokens > 0 ? res.prompt_tokens : 0);
+    uint32_t u_gtok = (uint32_t)(res.generated_tokens > 0 ? res.generated_tokens : 0);
+    uint32_t u_step = (uint32_t)(res.verify_steps > 0 ? res.verify_steps : 0);
+    uint32_t u_lact = (uint32_t)(res.lora_active ? 1u : 0u);
+    uint32_t u_vit  = (uint32_t)(res.vit_ms >= 0.0 ? (res.vit_ms * 1000.0 + 0.5) : 0.0);
+    uint32_t u_pf   = (uint32_t)(res.prefill_ms >= 0.0 ? (res.prefill_ms * 1000.0 + 0.5) : 0.0);
+    uint32_t u_dec  = (uint32_t)(res.decode_ms >= 0.0 ? (res.decode_ms * 1000.0 + 0.5) : 0.0);
+    uint32_t u_tot  = (uint32_t)(res.elapsed_ms >= 0.0 ? (res.elapsed_ms * 1000.0 + 0.5) : 0.0);
+    memcpy(p +  0, &u_nvis, 4);
+    memcpy(p +  4, &u_ptok, 4);
+    memcpy(p +  8, &u_gtok, 4);
+    memcpy(p + 12, &u_step, 4);
+    memcpy(p + 16, &u_lact, 4);
+    memcpy(p + 20, &u_vit,  4);
+    memcpy(p + 24, &u_pf,   4);
+    memcpy(p + 28, &u_dec,  4);
+    memcpy(p + 32, &u_tot,  4);
+    memcpy(p + 36, &lname_len, 4);
+    memcpy(p + 40, &text_len,  4);
+    size_t o = 44u;
+    if (lname_len) { memcpy(p + o, res.lora_name, lname_len); o += lname_len; }
+    if (text_len)  { memcpy(p + o, res.text, text_len); o += text_len; }
+    linfer_qwen35_ocr_free_result(&res);
+    return lean_io_result_mk_ok(out);
+}
 #else
 LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_open(b_lean_obj_arg path) { (void)path; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
 LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_close(uint32_t tag) { (void)tag; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
 LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_transcribe(b_lean_obj_arg audio, b_lean_obj_arg lang, uint32_t clean_mode, uint32_t want_words, uint32_t stream_fd) { (void)audio; (void)lang; (void)clean_mode; (void)want_words; (void)stream_fd; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_open(b_lean_obj_arg locr_path, b_lean_obj_arg vit_path, b_lean_obj_arg lora_path) { (void)locr_path; (void)vit_path; (void)lora_path; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_close(uint32_t tag) { (void)tag; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_reload_lora(b_lean_obj_arg lora_path, uint32_t force) { (void)lora_path; (void)force; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_run(b_lean_obj_arg img, uint32_t max_tokens, uint32_t max_edge, b_lean_obj_arg lora_override, uint32_t stream_fd) { (void)img; (void)max_tokens; (void)max_edge; (void)lora_override; (void)stream_fd; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
 #endif
 #else
 static lean_obj_res resident_absent(void) { return linfer_err("built without a resident engine (-KlinferCuda=1, -KlinferVulkan=1)", ENOTSUP); }
@@ -3586,4 +3733,8 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_keep(uint32_t slot, uint32_t n)
 LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_open(b_lean_obj_arg path) { (void)path; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_close(uint32_t tag) { (void)tag; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_transcribe(b_lean_obj_arg audio, b_lean_obj_arg lang, uint32_t clean_mode, uint32_t want_words, uint32_t stream_fd) { (void)audio; (void)lang; (void)clean_mode; (void)want_words; (void)stream_fd; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_open(b_lean_obj_arg locr_path, b_lean_obj_arg vit_path, b_lean_obj_arg lora_path) { (void)locr_path; (void)vit_path; (void)lora_path; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_close(uint32_t tag) { (void)tag; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_reload_lora(b_lean_obj_arg lora_path, uint32_t force) { (void)lora_path; (void)force; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_run(b_lean_obj_arg img, uint32_t max_tokens, uint32_t max_edge, b_lean_obj_arg lora_override, uint32_t stream_fd) { (void)img; (void)max_tokens; (void)max_edge; (void)lora_override; (void)stream_fd; return resident_absent(); }
 #endif

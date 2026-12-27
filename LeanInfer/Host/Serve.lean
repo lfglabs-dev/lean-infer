@@ -122,6 +122,7 @@ structure ServerConfig where
   tokenizer : Option Qwen4Tokenizer := none
   runtime : Option Qwen4Runtime := none
   asrReady : Bool := false
+  ocrReady : Bool := false
   /-- Completions that may run at the same time. More than one needs the CUDA session. -/
   parallel : Nat := 1
   deriving Inhabited
@@ -151,8 +152,9 @@ def healthJsonWithTelemetry (cfg : ServerConfig) (tl : LiveTelemetry) : String :
     ",\"hvx_units\":" ++ toString hvx ++
     ",\"vtcm_mb\":" ++ toString vtcm ++
     ",\"tokenizer_ready\":" ++ (if cfg.tokenizer.isSome then "true" else "false") ++
-    ",\"model_ready\":" ++ (if cfg.runtime.isSome || cfg.asrReady then "true" else "false") ++
+    ",\"model_ready\":" ++ (if cfg.runtime.isSome || cfg.asrReady || cfg.ocrReady then "true" else "false") ++
     ",\"asr_ready\":" ++ (if cfg.asrReady then "true" else "false") ++
+    ",\"ocr_ready\":" ++ (if cfg.ocrReady then "true" else "false") ++
     ",\"state\":\"" ++ jsonEscape tl.state ++
     "\",\"phase\":\"" ++ jsonEscape tl.phase ++
     "\",\"tok_s\":" ++ formatTenthsJson tl.tokPerSecTenths ++
@@ -162,9 +164,10 @@ def healthJson (cfg : ServerConfig) : String :=
   healthJsonWithTelemetry cfg {}
 
 def modelsJsonFor (cfg : ServerConfig) : String :=
-  let extra := if cfg.asrReady then ["cohere-transcribe", "cohere-transcribe-2.0"] else []
+  let asrExtra := if cfg.asrReady then ["cohere-transcribe", "cohere-transcribe-2.0"] else []
+  let ocrExtra := if cfg.ocrReady then ["lighton-ocr-3-4b", "LightOnOCR-3-4B", "thomas-handwriting-specialist"] else []
   "{\"object\":\"list\",\"data\":[" ++
-    joinComma ((serveModelId :: (serveAliases ++ extra)).map modelObject) ++ "]}"
+    joinComma ((serveModelId :: (serveAliases ++ asrExtra ++ ocrExtra)).map modelObject) ++ "]}"
 
 def modelsJson : String :=
   modelsJsonFor { prefixEntries := 0 }
@@ -291,44 +294,49 @@ private def pushU32LE (ba : ByteArray) (v : UInt32) : ByteArray :=
      |>.push (v >>> 16).toUInt8
      |>.push (v >>> 24).toUInt8
 
+/-- Resolve a single image URL / data URI / file path / base64 string into raw image bytes. -/
+def resolveSingleImageBytes (u : String) : IO ByteArray := do
+  let trimmed := u.trimAscii.toString
+  let imgBytes ←
+    if trimmed.startsWith "data:" then
+      match trimmed.splitOn ";base64," with
+      | _ :: b64 :: tail =>
+        let payload := String.intercalate ";base64," (b64 :: tail)
+        match decodeBase64Flex? payload with
+        | some ba => pure ba
+        | none => throw (IO.userError "invalid base64 data URI in image_url")
+      | _ => throw (IO.userError "unsupported data URI in image_url (expected ;base64,)")
+    else if trimmed.startsWith "http://" || trimmed.startsWith "https://" then
+      let tmpPath := s!"/tmp/linfer_img_{← IO.monoNanosNow}.bin"
+      try
+        let res ← IO.Process.output {
+          cmd := "/usr/bin/curl"
+          args := #["-fsSL", "--max-time", "15", "-o", tmpPath, trimmed]
+        }
+        if res.exitCode != 0 then
+          throw (IO.userError s!"failed to fetch image_url ({res.exitCode})")
+        IO.FS.readBinFile tmpPath
+      finally
+        try IO.FS.removeFile tmpPath catch _ => pure ()
+    else if trimmed.startsWith "file://" then
+      IO.FS.readBinFile (trimmed.drop 7).toString
+    else if trimmed.startsWith "/" then
+      IO.FS.readBinFile trimmed
+    else
+      match decodeBase64Flex? trimmed with
+      | some ba => pure ba
+      | none => throw (IO.userError "unrecognized image_url scheme")
+  if imgBytes.isEmpty then
+    throw (IO.userError "empty image payload")
+  return imgBytes
+
 /-- Resolve `image_url` entries (`data:image/...;base64,...`, `file://...`, local path, or `http(s)://...`)
     into the length-prefixed `imagesBlob` consumed by `residentPrefillMm`. -/
 def resolveImagesBlob (urls : List String) : IO ByteArray := do
   if urls.isEmpty then return ByteArray.empty
   let mut out := pushU32LE ByteArray.empty urls.length.toUInt32
   for u in urls do
-    let trimmed := u.trimAscii.toString
-    let imgBytes ←
-      if trimmed.startsWith "data:" then
-        match trimmed.splitOn ";base64," with
-        | _ :: b64 :: tail =>
-          let payload := String.intercalate ";base64," (b64 :: tail)
-          match decodeBase64Flex? payload with
-          | some ba => pure ba
-          | none => throw (IO.userError "invalid base64 data URI in image_url")
-        | _ => throw (IO.userError "unsupported data URI in image_url (expected ;base64,)")
-      else if trimmed.startsWith "http://" || trimmed.startsWith "https://" then
-        let tmpPath := s!"/tmp/linfer_img_{← IO.monoNanosNow}.bin"
-        try
-          let res ← IO.Process.output {
-            cmd := "/usr/bin/curl"
-            args := #["-fsSL", "--max-time", "15", "-o", tmpPath, trimmed]
-          }
-          if res.exitCode != 0 then
-            throw (IO.userError s!"failed to fetch image_url ({res.exitCode})")
-          IO.FS.readBinFile tmpPath
-        finally
-          try IO.FS.removeFile tmpPath catch _ => pure ()
-      else if trimmed.startsWith "file://" then
-        IO.FS.readBinFile (trimmed.drop 7).toString
-      else if trimmed.startsWith "/" then
-        IO.FS.readBinFile trimmed
-      else
-        match decodeBase64Flex? trimmed with
-        | some ba => pure ba
-        | none => throw (IO.userError "unrecognized image_url scheme")
-    if imgBytes.isEmpty then
-      throw (IO.userError "empty image payload")
+    let imgBytes ← resolveSingleImageBytes u
     out := pushU32LE out imgBytes.size.toUInt32
     out := out ++ imgBytes
   return out
@@ -698,6 +706,228 @@ private def writeResponseWithExtraHeaders (fd : Fd) (resp : HttpResponse) (extra
     head := head ++ "Connection: close\r\n\r\n"
     discard <| writeAll fd (head.toUTF8 ++ resp.body) false
 
+structure OcrFormRequest where
+  imgBytes       : ByteArray := ByteArray.empty
+  maxTokens      : Nat := 1024
+  maxEdge        : Nat := 1024
+  loraOverride   : String := ""
+  responseFormat : String := "json"
+
+structure OcrDecodedPacket where
+  visualTokens     : Nat
+  promptTokens     : Nat
+  completionTokens : Nat
+  verifySteps      : Nat
+  loraActive       : Bool
+  vitUs            : Nat
+  prefillUs        : Nat
+  decodeUs         : Nat
+  elapsedUs        : Nat
+  loraName         : String
+  text             : String
+
+private def decodeOcrPacket (pkt : ByteArray) : OcrDecodedPacket := Id.run do
+  if pkt.size < 44 then
+    return { visualTokens := 0, promptTokens := 0, completionTokens := 0, verifySteps := 0,
+             loraActive := false, vitUs := 0, prefillUs := 0, decodeUs := 0, elapsedUs := 0,
+             loraName := "", text := "" }
+  let nvis := readU32LE pkt 0
+  let ptok := readU32LE pkt 4
+  let gtok := readU32LE pkt 8
+  let step := readU32LE pkt 12
+  let lact := readU32LE pkt 16 != 0
+  let vitU := readU32LE pkt 20
+  let pfU  := readU32LE pkt 24
+  let decU := readU32LE pkt 28
+  let totU := readU32LE pkt 32
+  let lnL  := readU32LE pkt 36
+  let txL  := readU32LE pkt 40
+  let ln :=
+    if 44 + lnL ≤ pkt.size then String.fromUTF8Lossy (pkt.extract 44 (44 + lnL)) else ""
+  let txOff := 44 + lnL
+  let tx :=
+    if txOff + txL ≤ pkt.size then String.fromUTF8Lossy (pkt.extract txOff (txOff + txL)) else ""
+  return { visualTokens := nvis, promptTokens := ptok, completionTokens := gtok,
+           verifySteps := step, loraActive := lact, vitUs := vitU, prefillUs := pfU,
+           decodeUs := decU, elapsedUs := totU, loraName := ln, text := tx }
+
+private def formatMicrosecMs (us : Nat) : String :=
+  let tenths := (us + 50) / 100
+  toString (tenths / 10) ++ "." ++ toString (tenths % 10)
+
+private def extractJsonStringField? (body field : String) : Option String := Id.run do
+  let pat := "\"" ++ field ++ "\""
+  match body.splitOn pat with
+  | _ :: afterKey :: _ =>
+    let rest0 := afterKey.trimAscii.toString
+    if !rest0.startsWith ":" then return none
+    let rest1 := (rest0.drop 1).trimAscii.toString
+    if !rest1.startsWith "\"" then return none
+    let mut cs : List Char := (rest1.drop 1).toString.toList
+    let mut out : Array Char := #[]
+    let mut closed := false
+    while !cs.isEmpty && !closed do
+      let c := cs.head!
+      cs := cs.tail!
+      if c == '"' then
+        closed := true
+      else if c == '\\' && !cs.isEmpty then
+        let n := cs.head!
+        cs := cs.tail!
+        if n == 'n' then out := out.push '\n'
+        else if n == 'r' then out := out.push '\r'
+        else if n == 't' then out := out.push '\t'
+        else out := out.push n
+      else
+        out := out.push c
+    if closed then return some (String.ofList out.toList) else return none
+  | _ => return none
+
+private def parseOcrMultipart? (headers : Array (String × String)) (rawBody : ByteArray) : Option OcrFormRequest := Id.run do
+  let some boundary := extractMultipartBoundary? headers | return none
+  let delim := ("--" ++ boundary).toUTF8
+  let crlf2 := "\r\n\r\n".toUTF8
+  let some firstPos := findSubBytes? rawBody delim 0 | return none
+  let mut pos := firstPos + delim.size
+  let mut out : OcrFormRequest := {}
+  let mut safety := 0
+  while pos + 2 ≤ rawBody.size && safety < 64 do
+    safety := safety + 1
+    if rawBody.get! pos == 45 && rawBody.get! (pos + 1) == 45 then break
+    if rawBody.get! pos == 13 && rawBody.get! (pos + 1) == 10 then pos := pos + 2
+    let some hdrEnd := findSubBytes? rawBody crlf2 pos | break
+    let hdrStr := String.fromUTF8Lossy (rawBody.extract pos hdrEnd)
+    let valStart := hdrEnd + 4
+    let nextDelim? := findSubBytes? rawBody delim valStart
+    let valEndRaw := match nextDelim? with | some nd => nd | none => rawBody.size
+    let valEnd :=
+      if valEndRaw ≥ valStart + 2 &&
+         rawBody.get! (valEndRaw - 2) == 13 &&
+         rawBody.get! (valEndRaw - 1) == 10 then valEndRaw - 2
+      else valEndRaw
+    if let some name := extractFormFieldName? hdrStr then
+      let sliceBytes := rawBody.extract valStart valEnd
+      if name == "file" || name == "image" then
+        out := { out with imgBytes := sliceBytes }
+      else
+        let vStr := (String.fromUTF8Lossy sliceBytes).trimAscii.toString
+        if name == "max_tokens" then
+          out := { out with maxTokens := vStr.toNat?.getD out.maxTokens }
+        else if name == "max_edge" then
+          out := { out with maxEdge := vStr.toNat?.getD out.maxEdge }
+        else if name == "lora_path" then
+          out := { out with loraOverride := vStr }
+        else if name == "response_format" then
+          out := { out with responseFormat := vStr.toLower }
+    match nextDelim? with
+    | some nd => pos := nd + delim.size
+    | none => break
+  if out.imgBytes.isEmpty then return none
+  return some out
+
+private def formatOcrJson (pkt : OcrDecodedPacket) : String :=
+  let lines := if pkt.text.isEmpty then [] else pkt.text.splitOn "\n"
+  let linesJson := joinComma (lines.map fun l => "\"" ++ jsonEscape l ++ "\"")
+  "{\"text\":\"" ++ jsonEscape pkt.text ++
+  "\",\"lines\":[" ++ linesJson ++ "]" ++
+  ",\"model\":\"lighton-ocr-3-4b\",\"device\":\"cuda\"" ++
+  ",\"lora_active\":" ++ (if pkt.loraActive then "true" else "false") ++
+  ",\"lora_name\":\"" ++ jsonEscape pkt.loraName ++ "\"" ++
+  ",\"visual_tokens\":" ++ toString pkt.visualTokens ++
+  ",\"prompt_tokens\":" ++ toString pkt.promptTokens ++
+  ",\"completion_tokens\":" ++ toString pkt.completionTokens ++
+  ",\"verify_steps\":" ++ toString pkt.verifySteps ++
+  ",\"vit_ms\":" ++ formatMicrosecMs pkt.vitUs ++
+  ",\"prefill_ms\":" ++ formatMicrosecMs pkt.prefillUs ++
+  ",\"decode_ms\":" ++ formatMicrosecMs pkt.decodeUs ++
+  ",\"elapsed_ms\":" ++ formatMicrosecMs pkt.elapsedUs ++ "}"
+
+private def parseOcrRequest (req : HttpRequest) : IO OcrFormRequest := do
+  let rawBytes := req.bodySlice.ba.extract req.bodySlice.off (req.bodySlice.off + req.bodySlice.len)
+  if rawBytes.isEmpty then
+    throw (IO.userError "empty OCR request body")
+  if let some form := parseOcrMultipart? req.headers rawBytes then
+    return form
+  let bodyStr := req.bodySlice.toStringLossy
+  let trimmed := bodyStr.trimAscii.toString
+  if trimmed.startsWith "{" then
+    let compact := stripJsonWs bodyStr
+    let maxTok := jsonMaxTokens bodyStr 1024
+    let maxEdge := jsonNatField compact "\"max_edge\":" 1024
+    let respFmt := (extractJsonStringField? bodyStr "response_format" |>.getD "json").toLower
+    let loraOv := match extractJsonStringField? bodyStr "lora_path" with
+      | some lp => if lp.isEmpty then "__NONE__" else lp
+      | none => ""
+    let imgSpec? :=
+      match extractJsonStringField? bodyStr "image_base64" with
+      | some s => some s
+      | none =>
+        match extractJsonStringField? bodyStr "image_url" with
+        | some s => some s
+        | none =>
+          match extractJsonStringField? bodyStr "image_path" with
+          | some s => some s
+          | none => extractJsonStringField? bodyStr "file"
+    let some imgSpec := imgSpec?
+      | throw (IO.userError "JSON /v1/ocr requires 'image_base64', 'image_url', or 'image_path'")
+    let imgBytes ← resolveSingleImageBytes imgSpec
+    return { imgBytes := imgBytes, maxTokens := maxTok, maxEdge := maxEdge,
+             loraOverride := loraOv, responseFormat := respFmt }
+  return { imgBytes := rawBytes }
+
+private def runOcrHttp (state : ServeState) (req : HttpRequest) : IO HttpResponse := do
+  if !state.ocrReady then
+    return HttpResponse.json 503 (errorJson "OCR model not loaded (--ocr-model)")
+  try
+    let form ← parseOcrRequest req
+    let rawPkt ← ocrRun form.imgBytes form.maxTokens.toUInt32 form.maxEdge.toUInt32 form.loraOverride 0
+    let pkt := decodeOcrPacket rawPkt
+    if form.responseFormat == "text" then
+      return { status := 200, contentType := "text/plain; charset=utf-8", body := pkt.text.toUTF8 }
+    else
+      return HttpResponse.json 200 (formatOcrJson pkt)
+  catch e =>
+    return HttpResponse.json 400 (errorJson (toString e))
+
+private def runOcrLoraReloadHttp (state : ServeState) (req : HttpRequest) : IO HttpResponse := do
+  if !state.ocrReady then
+    return HttpResponse.json 503 (errorJson "OCR model not loaded (--ocr-model)")
+  let bodyStr := req.bodySlice.toStringLossy
+  let trimmed := bodyStr.trimAscii.toString
+  if !trimmed.isEmpty && (!trimmed.startsWith "{" || !trimmed.endsWith "}") then
+    return HttpResponse.json 400 (errorJson "expected JSON body {\"lora_path\": \"...\"}")
+  let loraPath :=
+    if trimmed.isEmpty then "__CURRENT__"
+    else match extractJsonStringField? bodyStr "lora_path" with
+      | some p => p
+      | none => "__CURRENT__"
+  try
+    let info ← ocrReloadLora loraPath 1
+    let active := info.startsWith "1:"
+    let lname := if info.length ≥ 2 then (info.drop 2).toString else ""
+    let respJson :=
+      "{\"status\":\"ok\",\"lora_active\":" ++ (if active then "true" else "false") ++
+      ",\"lora_name\":\"" ++ jsonEscape lname ++
+      "\",\"lora_path\":\"" ++ jsonEscape loraPath ++ "\"}"
+    return HttpResponse.json 200 respJson
+  catch e =>
+    return HttpResponse.json 400 (errorJson (toString e))
+
+private def formatOcrChatCompletionJson (pkt : OcrDecodedPacket) : String :=
+  "{\"id\":\"chatcmpl-ocr\",\"object\":\"chat.completion\",\"model\":\"lighton-ocr-3-4b\"," ++
+  "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" ++
+  jsonEscape pkt.text ++ "\"},\"finish_reason\":\"stop\"}]," ++
+  "\"usage\":{\"prompt_tokens\":" ++ toString pkt.promptTokens ++
+  ",\"completion_tokens\":" ++ toString pkt.completionTokens ++
+  ",\"total_tokens\":" ++ toString (pkt.promptTokens + pkt.completionTokens) ++ "}," ++
+  "\"linfer_telemetry\":{\"vit_ms\":" ++ formatMicrosecMs pkt.vitUs ++
+  ",\"prefill_ms\":" ++ formatMicrosecMs pkt.prefillUs ++
+  ",\"decode_ms\":" ++ formatMicrosecMs pkt.decodeUs ++
+  ",\"elapsed_ms\":" ++ formatMicrosecMs pkt.elapsedUs ++
+  ",\"verify_steps\":" ++ toString pkt.verifySteps ++
+  ",\"lora_active\":" ++ (if pkt.loraActive then "true" else "false") ++
+  ",\"lora_name\":\"" ++ jsonEscape pkt.loraName ++ "\"}}"
+
 def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := do
   let body := req.bodySlice.toStringLossy
   if req.method == "GET" && req.path == "/health" then
@@ -708,6 +938,10 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
   if req.method == "POST" && req.path == "/v1/audio/transcriptions" then
     let (resp, _) ← runAsrHttp state req
     return resp
+  if req.method == "POST" && req.path == "/v1/ocr" then
+    return (← runOcrHttp state req)
+  if req.method == "POST" && req.path == "/v1/lora/reload" then
+    return (← runOcrLoraReloadHttp state req)
   if req.method == "POST" && req.path == "/v1/chat/completions" then
     if req.bodySlice.len > maxServeBodyBytes then
       return HttpResponse.json 413 (errorJson "request body too large")
@@ -745,6 +979,24 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
         else
           return HttpResponse.json 200 (completionTextWithStatsJson (natListJson tokens) stats)
     | none =>
+      if state.ocrReady then
+        let (_, urls, _) := parseChatRequestFullJson body
+        match urls with
+        | u :: _ =>
+          try
+            let imgBytes ← resolveSingleImageBytes u
+            let maxNew := jsonMaxTokens body 1024
+            let rawPkt ← ocrRun imgBytes maxNew.toUInt32 1024 "" 0
+            let pkt := decodeOcrPacket rawPkt
+            if jsonStreamFlag body then
+              let sse := sseRoleChunk ++ sseTextChunk pkt.text false ++ sseFinishChunk "stop" ++ "data: [DONE]\n\n"
+              return { status := 200, contentType := "text/event-stream", body := sse.toUTF8 }
+            else
+              return HttpResponse.json 200 (formatOcrChatCompletionJson pkt)
+          catch e =>
+            return HttpResponse.json 400 (errorJson (toString e))
+        | [] =>
+          return HttpResponse.json 400 (errorJson "LightOnOCR-3-4B /v1/chat/completions requires an image_url content part")
       match state.tokenizer with
       | none =>
         let tokens := decodeTokens state.mtpWidth (requestedTokens body)
@@ -762,7 +1014,7 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
           let text := decodeIds tok (tokens.toArray.map (·.toUInt32)) true
           return HttpResponse.json 200 (completionTextJson text)
   if req.path == "/health" || req.path == "/v1/models" || req.path == "/v1/chat/completions" ||
-     req.path == "/v1/audio/transcriptions" then
+     req.path == "/v1/audio/transcriptions" || req.path == "/v1/ocr" || req.path == "/v1/lora/reload" then
     return HttpResponse.json 405 (errorJson "method not allowed")
   return HttpResponse.json 404 (errorJson "not found")
 
@@ -771,7 +1023,9 @@ def serveRoutes (state : ServeState) : Array RouteEntry :=
   #[ { method := "GET", path := "/health", handler := handleRequest state }
    , { method := "GET", path := "/v1/models", handler := handleRequest state }
    , { method := "POST", path := "/v1/chat/completions", handler := handleRequest state }
-   , { method := "POST", path := "/v1/audio/transcriptions", handler := handleRequest state } ]
+   , { method := "POST", path := "/v1/audio/transcriptions", handler := handleRequest state }
+   , { method := "POST", path := "/v1/ocr", handler := handleRequest state }
+   , { method := "POST", path := "/v1/lora/reload", handler := handleRequest state } ]
 
 /-- In-process dispatch. Unknown paths are 404; a body the parser already rejected is 400. -/
 def dispatchServe (state : ServeState) (req : HttpRequest) : IO HttpResponse :=
@@ -1109,11 +1363,39 @@ private def serveDaemonConcurrent (listenFd : Fd) (state : ServeState) : IO Unit
                         pure (HttpResponse.json 500 (errorJson (toString e)))
                       discard <| writeAll clientFd resp.toWireBytes false
                   | none =>
-                    let resp ← try
-                      dispatchServe state req
-                    catch e =>
-                      pure (HttpResponse.json 500 (errorJson (toString e)))
-                    discard <| writeAll clientFd resp.toWireBytes false
+                    if state.ocrReady && req.path == "/v1/chat/completions" && jsonStreamFlag bodyStr then
+                      let (_, urls, _) := parseChatRequestFullJson bodyStr
+                      match urls with
+                      | u :: _ =>
+                        try
+                          let imgBytes ← resolveSingleImageBytes u
+                          let maxNew := jsonMaxTokens bodyStr 1024
+                          let sseHead :=
+                            "HTTP/1.1 200 OK\r\n" ++
+                            "Content-Type: text/event-stream; charset=utf-8\r\n" ++
+                            "Cache-Control: no-cache\r\n" ++
+                            "X-Accel-Buffering: no\r\n" ++
+                            "Connection: close\r\n\r\n" ++
+                            "data: {\"id\":\"chatcmpl-ocr\",\"object\":\"chat.completion.chunk\",\"model\":\"lighton-ocr-3-4b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n"
+                          match ← writeAll clientFd sseHead.toUTF8 false with
+                          | .error _ => pure ()
+                          | .ok _ =>
+                            discard <| ocrRun imgBytes maxNew.toUInt32 1024 "" clientFd.raw
+                            let doneWire :=
+                              "data: {\"id\":\"chatcmpl-ocr\",\"object\":\"chat.completion.chunk\",\"model\":\"lighton-ocr-3-4b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                            discard <| writeAll clientFd doneWire.toUTF8 false
+                        catch e =>
+                          let resp := HttpResponse.json 400 (errorJson (toString e))
+                          discard <| writeAll clientFd resp.toWireBytes false
+                      | [] =>
+                        let resp := HttpResponse.json 400 (errorJson "LightOnOCR-3-4B /v1/chat/completions requires an image_url content part")
+                        discard <| writeAll clientFd resp.toWireBytes false
+                    else
+                      let resp ← try
+                        dispatchServe state req
+                      catch e =>
+                        pure (HttpResponse.json 500 (errorJson (toString e)))
+                      discard <| writeAll clientFd resp.toWireBytes false
               finally
                 discard <| closeFd clientFd
             active := active.push t

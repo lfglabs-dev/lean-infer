@@ -188,4 +188,19 @@ opaque asrClose (tag : UInt32 := 0) : IO Unit
 opaque asrTranscribe (audio : @& ByteArray) (lang : @& String)
     (cleanMode wantWords streamFd : UInt32) : IO ByteArray
 
+/-! GPU-resident LightOnOCR-3-4B (`cuda/qwen35_ocr.h`) persistent OCR + hot-swappable LoRA session. -/
+
+@[extern "linfer_qwen35_ocr_session_open"]
+opaque ocrOpen (locrPath vitPath loraPath : @& String) : IO Unit
+
+@[extern "linfer_qwen35_ocr_session_close"]
+opaque ocrClose (tag : UInt32 := 0) : IO Unit
+
+@[extern "linfer_qwen35_ocr_session_reload_lora"]
+opaque ocrReloadLora (loraPath : @& String) (force : UInt32 := 1) : IO String
+
+@[extern "linfer_qwen35_ocr_session_run"]
+opaque ocrRun (img : @& ByteArray) (maxTokens maxEdge : UInt32)
+    (loraOverride : @& String) (streamFd : UInt32) : IO ByteArray
+
 end LeanInfer.Host

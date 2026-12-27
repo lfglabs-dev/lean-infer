@@ -74,7 +74,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 3589 lines, fnv1a64=0x157d11f16430c27a
+`c/linfer_host_shim.c`, 3740 lines, fnv1a64=0x223c8b6c510cf58f
 `c/linfer_backend.h`, 150 lines, fnv1a64=0x89babca6ff1ccf2e
 `c/linfer_backend_cpu.h`, 28 lines, fnv1a64=0x85bf43c0c8f8b916
 `c/linfer_backend_cdsp.h`, 30 lines, fnv1a64=0xf96c68f0c1e0ac3f
@@ -82,7 +82,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 `c/linfer_backend_amx.h`, 209 lines, fnv1a64=0x1b09d601569856a1
 `c/linfer_backend_ane.h`, 131 lines, fnv1a64=0x01343d2d2095d4b0
 `c/linfer_backend_gpu.h`, 691 lines, fnv1a64=0x732a9545c8daaf36
-`LeanInfer/Host/OdirectFfi.lean`, 191 lines, fnv1a64=0x30d25e1714b6dfaa
+`LeanInfer/Host/OdirectFfi.lean`, 206 lines, fnv1a64=0xa51ff4b92c507660
 
 - **Does:** Forty-three Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
   `linfer_odirect_size`, `linfer_odirect_pread`, `linfer_odirect_pwrite`, `linfer_odirect_close`,
@@ -308,7 +308,7 @@ addressing. PTX compilation alone leaves GPU execution and parity unverified.
 ## Optional Linux CUDA driver adapter
 
 `cuda/driver.h`, 239 lines, fnv1a64=0x840bcce2ec4f7702
-`cuda/embed.py`, 62 lines, fnv1a64=0x6b070ef97c5225c9
+`cuda/embed.py`, 72 lines, fnv1a64=0x7d37a51366fc417a
 `tests/cuda_driver.c`, 207 lines, fnv1a64=0x55342fb95f3f9520
 
 The driver adapter is excluded unless `LINFER_ENABLE_CUDA` is defined. The
@@ -338,12 +338,14 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 ## Optional GPU-resident Qwen4 engine
 
 `cuda/sm121a.cu`, 329 lines, fnv1a64=0xfcd00a797fb5c9a7
-`cuda/vit.cu`, 419 lines, fnv1a64=0x679707705c491553
-`cuda/vit.h`, 641 lines, fnv1a64=0x74eac40111754418
+`cuda/vit.cu`, 609 lines, fnv1a64=0x416680cab5b8ceea
+`cuda/vit.h`, 646 lines, fnv1a64=0x8f42790f0bfba3d2
 `cuda/resident.cu`, 1883 lines, fnv1a64=0x6e97a77f778a18e8
 `cuda/resident.h`, 1312 lines, fnv1a64=0x5e8ebadf775b3597
 `cuda/cohere_asr.cu`, 1015 lines, fnv1a64=0x1f99f0b0dba37733
 `cuda/cohere_asr.h`, 2035 lines, fnv1a64=0x493aedcd16d7d45c
+`cuda/qwen35_ocr.cu`, 1616 lines, fnv1a64=0xf5897f5465f4192e
+`cuda/qwen35_ocr.h`, 2243 lines, fnv1a64=0x21ece710c4df09a5
 `cuda/share.h`, 60 lines, fnv1a64=0x010e312190a7dad7
 `tests/cuda_resident.c`, 213 lines, fnv1a64=0x08e482851aeb56c6
 `tests/cuda_head.c`, 99 lines, fnv1a64=0x02daa88a4edf33a6
