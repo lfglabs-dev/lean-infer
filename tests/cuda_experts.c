@@ -49,6 +49,20 @@ int main(void) {
                 r_go(r, kern[bi][wide][down], rows / 64, wide ? RGI : n, (down ? 128 : 256) >> wide, arg);
                 DO(cuStreamSynchronize(r->s)); CHECK(!r->err[0]); DO(cuMemcpyDtoH_v2(wide ? b : a, Y, 4 * out));
             }
+            if (bits == 7) {
+                DO(cuMemsetD8_v2(Y, 0xff, 4 * out));
+                void *tc_arg[] = { &W, &pitch, &rows, &groups, &off, &T, &Q, &per, &Y };
+                r_go(r, RK_exwtc7, rows / 64, M * RTK < RGI ? M * RTK : RGI, 128, tc_arg);
+                DO(cuStreamSynchronize(r->s)); CHECK(!r->err[0]);
+                float *tc_out = malloc(4 * out); CHECK(tc_out);
+                DO(cuMemcpyDtoH_v2(tc_out, Y, 4 * out));
+                int tc_bad = 0;
+                for (size_t i = 0; i < (size_t)n * rows; ++i) {
+                    if (!isfinite(tc_out[i]) || fabsf(a[i] - tc_out[i]) > 1e-3f * (1.f + fabsf(a[i]))) { tc_bad = 1; break; }
+                }
+                ++cases; if (tc_bad) { ++wrong; printf("7 bits tc7, %s, %d tokens: outputs differ\n", down ? "down" : "gate and up", M); }
+                free(tc_out);
+            }
             if (bits == 7 && c == 0) {
                 /* Independent scalar CPU E2M1 + UE4M3 oracle on pre-repack w vs repacked GPU output a */
                 int ex = sel[0];

@@ -1,4 +1,4 @@
-"""Generate linfer_cuda_ptx.h and linfer_resident_ptx.h from the checked-in kernels at build time."""
+"""Generate linfer_cuda_ptx.h, linfer_resident_ptx.h, and linfer_sm121a_ptx.h from the checked-in kernels at build time."""
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -6,20 +6,24 @@ import subprocess
 import sys
 import tempfile
 
-# source, SHA-256, C array, GPU target flags, entry points that must exist
+# source, SHA-256, C array, GPU target flags, entry points that must exist, optional PTX target rewrite
 MODULES = [
     ("projection.cu", "f4496ed1ae4f2147ba242ac7fbdaa17db757f47cfab3f07541b2489c3961b311", "linfer_cuda_ptx",
-     ["--cuda-gpu-arch=sm_75", "-ffp-contract=off"], [b"linfer_projection", b"linfer_grouped_projection"]),
-    ("resident.cu", "990847d2cd8f4f40b39b0c8266d53c690c9808643fb52e91d6a9755d70bf59b3", "linfer_resident_ptx",
+     ["--cuda-gpu-arch=sm_75", "-ffp-contract=off"], [b"linfer_projection", b"linfer_grouped_projection"], None),
+    ("resident.cu", "0f71f5d7040c54953004abfa935e2077ddc6d5d08fed962eb1cf5a297add049b", "linfer_resident_ptx",
      ["--cuda-gpu-arch=sm_90", "-Xclang", "-target-feature", "-Xclang", "+ptx80", "-ffp-contract=off", "-std=c++17"],
-     [b"_Z6k_gemmILi4ELi1EEv4Jobs", b"_Z7k_hpickPKfPKiiPi", b"_Z5k_hupILi4EEvPKfS1_3MatiPfP2QAS5_", b"_Z8k_repackILi7EEvPh"]),
+     [b"_Z6k_gemmILi4ELi1EEv4Jobs", b"_Z7k_hpickPKfPKiiPi", b"_Z5k_hupILi4EEvPKfS1_3MatiPfP2QAS5_", b"_Z8k_repackILi7EEvPh",
+      b"_Z9k_gemm_tcILi32EEv4Jobs", b"_Z13k_expertw_tc7PKhmiifPKiPK2QAiPf"], None),
+    ("sm121a.cu", "e1c3b590a81a8d81ed346ab0142c258df2b626943bf9a0474e4bde042c06b040", "linfer_sm121a_ptx",
+     ["--cuda-gpu-arch=sm_90", "-Xclang", "-target-feature", "-Xclang", "+ptx80", "-ffp-contract=off", "-std=c++17"],
+     [b"k_quant_fp4", b"k_gemm_omma32", b"k_expertw_omma"], (b"9.0", b"sm_121a")),
 ]
 
 
 def embed(directory):
     directory.mkdir(parents=True, exist_ok=True)
     digests = {}
-    for name, digest, array, flags, entries in MODULES:
+    for name, digest, array, flags, entries, ptx_target in MODULES:
         source = Path(__file__).with_name(name).read_bytes()
         if sha256(source).hexdigest() != digest:
             raise ValueError(f"unrecognized {name}")
@@ -30,6 +34,9 @@ def embed(directory):
                     f"--cuda-path={empty}", "-nocudainc", "-nocudalib", *flags,
                     "-Wall", "-Wextra", "-Werror", "-O3", "-S", "-", "-o", "-"]
             ptx = subprocess.check_output(argv, input=source)
+        if ptx_target is not None:
+            ver, arch = ptx_target
+            ptx = ptx.replace(b".version 8.0", b".version " + ver, 1).replace(b".target sm_90", b".target " + arch, 1)
         if any(b".entry " + e + b"(" not in ptx for e in entries) or b"\0" in ptx:
             raise ValueError(f"unexpected PTX output for {name}")
         with (directory / f"{array}.h").open("x", encoding="ascii") as output:
