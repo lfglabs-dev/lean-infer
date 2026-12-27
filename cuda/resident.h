@@ -41,7 +41,7 @@ _Static_assert(sizeof(RMat) == 24 && sizeof(RJob) == 64 && sizeof(RJobs) == 288 
     X(kvi8, "_Z7k_kv_i8PKfS0_S0_PhS1_PK4StepPK6float2i") X(kvpi8, "_Z11k_kv_par_i8PKfS0_S0_PhS1_PK4StepPK6float2ii") \
     X(attn, "_Z6k_attnILi0EEvPKfS1_S1_S1_PfPK4StepiPK6float2") X(attnp, "_Z10k_attn_parPKfS0_S0_S0_PfPK4StepPK6float2i") X(attnw, "_Z7k_attnwPKfS0_S0_S0_PfPK4StepPK6float2") \
     X(attni8, "_Z9k_attn_i8PKfS0_PKhS2_PfPK4StepiPK6float2iP2QAi") X(attnpi8, "_Z13k_attn_par_i8PKfS0_PKhS2_PfPK4StepPK6float2iiP2QAi") X(attnwi8, "_Z10k_attnw_i8PKfS0_PKhS2_PfPK4StepPK6float2i") \
-    X(route, "_Z7k_routePKfPiPf") X(route_swiglu, "_Z14k_route_swigluPKfPiPfS0_S0_iP2QAi") \
+    X(route, "_Z7k_routePKfPiPf") X(route_swiglu, "_Z14k_route_swigluPKfPiPfS0_S0_iP2QAif") \
     X(swiglu, "_Z8k_swigluPKfS0_iP2QAi") X(moe_out, "_Z9k_moe_outPfPKfS1_S1_S1_S1_i") X(embed, "_Z7k_embedPKhPKiiPfi") \
     X(engram, "_Z8k_engramPKhPKxP2QAi") X(ple_gate, "_Z10k_ple_gatePKfS0_S0_Pf") X(ple_out, "_Z9k_ple_outILi0EEvPfPKfS2_S2_iPK4StepS0_") X(ple_outp, "_Z9k_ple_outILi1EEvPfPKfS2_S2_iPK4StepS0_") \
     X(argmax, "_Z8k_argmaxPKfiPiPf") X(bcast, "_Z11k_bcast_addPfPKfi") X(head4, "_Z7k_head4PKhPh") X(headc, "_Z7k_headcPKhPh") \
@@ -117,6 +117,7 @@ typedef struct LinferResident {
     void (*between)(void *); void *between_arg; // called between the chunks of a prompt
     struct { int kind, M, a, b; void *x; } g[192]; int ng;
     int maxpos, kv_i8, zero_copy, cv_epoch, has_sm121a, omma_all;
+    float router_tau;
     int32_t *dhist; char bad_buf[64];
     void *mod_sm121a, *k_qfp4, *k_gomma, *k_eomma;
     int (*cuDeviceGetAttribute)(int *, int, int);
@@ -473,6 +474,29 @@ static inline void r_df_open(LinferResident *r, const char *model, int mp, uint6
     df->st = r_new(r, 2 * sizeof(RStep));
     const char *prob_env = getenv("LINFER_DFLASH_PROB");
     df->df_prob = (!prob_env || prob_env[0] != '0') ? 1 : 0;
+    const char *l2_env = getenv("LINFER_L2_PERSIST");
+    if (l2_env && l2_env[0] == '1' && !r->err[0] && r->cuDeviceGetAttribute && r->cuDeviceGet) {
+        int (*set_lim)(int, size_t) = dlsym(r->lib, "cuCtxSetLimit");
+        int (*set_attr)(void *, int, const void *) = dlsym(r->lib, "cuStreamSetAttribute");
+        int dev = 0, max_l2 = 0, max_win = 0;
+        if (set_lim && set_attr && r->cuDeviceGet(&dev, 0) == 0 &&
+            r->cuDeviceGetAttribute(&max_l2, 108 /* CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE */, dev) == 0 &&
+            r->cuDeviceGetAttribute(&max_win, 109 /* CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE */, dev) == 0 &&
+            max_l2 > 0 && max_win > 0) {
+            size_t p_sz = (size_t)max_l2;
+            if (set_lim(0x05 /* CU_LIMIT_PERSISTING_L2_CACHE_SIZE */, p_sz) == 0) {
+                struct { Dev base_ptr; size_t num_bytes; float hitRatio; int hitProp; int missProp; } win;
+                memset(&win, 0, sizeof win);
+                win.base_ptr = df->fc.w;
+                size_t span = p_sz < (size_t)max_win ? p_sz : (size_t)max_win;
+                win.num_bytes = span;
+                win.hitRatio = 1.0f;
+                win.hitProp = 2;  /* CU_ACCESS_PROPERTY_PERSISTING */
+                win.missProp = 0; /* CU_ACCESS_PROPERTY_NORMAL */
+                (void)set_attr(r->s, 1 /* CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW */, &win);
+            }
+        }
+    }
     if (!r->err[0]) { RC(cuStreamSynchronize(r->s)); df->on = !r->err[0]; }
 }
 // `rope`: RMAXPOS + 64 rows of 32 (cos, sin) pairs, computed by the caller. On error *out still holds the message.
@@ -498,6 +522,12 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
     r->kv_i8 = (!kv_env || kv_env[0] != '0') ? 1 : 0;
     const char *omma_env = getenv("LINFER_OMMA");
     r->omma_all = (omma_env && !strcmp(omma_env, "all")) ? 1 : 0;
+    const char *tau_env = getenv("LINFER_ROUTER_TAU");
+    r->router_tau = 1.0f;
+    if (tau_env && *tau_env) {
+        float tv = strtof(tau_env, NULL);
+        if (tv >= 0.5f && tv <= 1.0f) r->router_tau = tv;
+    }
     r->dhist = calloc((size_t)mp, sizeof(int32_t));
     if (!r->dhist) return RF(r, "out of memory");
     RC(cuInit(0)); if (!r->err[0]) RC(cuDeviceGet(&dev, 0)); if (!r->err[0]) RC(cuCtxCreate_v2(&r->ctx, 0, dev)); if (r->err[0]) return EIO;
@@ -665,7 +695,7 @@ static inline void r_moe(LinferResident *r, const RLayer *y, int M, Dev hy, Dev 
     const uint64_t tile = eb == 7 ? 2432ull : 512ull * eb + 128ull, gup = 2 * REI / 64 * 32 * tile, exp = RH / 64 * 8 * tile;
     Dev qshg = r_is_rot(y->shg) ? r->qr : r->qp, qshu = r_is_rot(y->shu) ? r->qr : r->qp, qex_in = r_is_rot(y->gu) ? r->qr : r->qp;
     GEMM(M, 4, JOB(y->shg, qshg, 32, r->shg, REI), JOB(y->shu, qshu, 32, r->shu, REI), JOB(y->gate, r->qp, 32, r->rl, RNE), JOB(y->shw, r->qp, 32, r->shw, 1));
-    GO(route_swiglu, M, 2, 256, A(r->rl), A(r->sel), A(r->wt), A(r->shg), A(r->shu), I(REI), A(r->qsh), I(r_is_rot(y->shd)));
+    GO(route_swiglu, M, 2, 256, A(r->rl), A(r->sel), A(r->wt), A(r->shg), A(r->shu), I(REI), A(r->qsh), I(r_is_rot(y->shd)), FL(r->router_tau));
     const int wide = M > RSTEP, n = wide ? (M * RTK < RGI ? M * RTK : RGI) : M * RTK;
     const Dev hits = wide ? r->items : r->sel; // a prompt/verify chunk reads each expert once per 16 hits
     if (wide) GO(items, 1, 1, 512, A(r->sel), I(M), A(r->items));
@@ -956,7 +986,7 @@ static inline int linfer_resident_chats(LinferResident *r, int n) { // allocate 
         else { y->ccv = r_new(r, c * RCR * RHW); y->crec = r_new(r, c * 32 * 128 * 128); y->cpend = r_new(r, c * RSPEND * 32 * RPU); } }
     r->cplecv = r_new(r, c * RPR * RHW); r->chid = r_new(r, c * RSTEP * RHW); r->crow = r_new(r, RCHATS * sizeof(RRow)); r->phy = r_new(r, RCHATS * 4 * RHW); r->pmhy = r_new(r, RCHATS * 4 * RHW);
     if (r_leave(r)) return EIO;
-    r->chats = n; return 0;
+    r->chats = n; r->df.on = 0; return 0;
 }
 // Copy the session, which must have no open step, into a free slot. The session itself stays as it is.
 static inline int linfer_resident_move(LinferResident *r, int slot) {

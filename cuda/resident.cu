@@ -1038,12 +1038,15 @@ __global__ void k_route(const float *rl, int *sel, float *wt) {
 template <int bits, int SEG> __global__ void k_expert(const uint8_t *w, size_t pitch, int rows, int groups, float off,
                                                        const int *sel, const QA *q, int per_hit, float *y) {
     __shared__ float sh[SEG][64];
-    int h = blockIdx.y, r = threadIdx.x & 63, seg = threadIdx.x >> 6, row = blockIdx.x * 64 + r;
+    int h = blockIdx.y;
+    int eid = sel[h];
+    if (eid < 0) return;
+    int r = threadIdx.x & 63, seg = threadIdx.x >> 6, row = blockIdx.x * 64 + r;
     const QA *x = q + (size_t)(per_hit ? h : h / TK) * groups;
     float s[TB]; s[0] = 0.f;
     const int mi = 0;
-    if (bits == 7) row_sum_nvfp4<1>(w + pitch * sel[h], groups, row, seg, SEG, x, &mi, s);
-    else row_sum<bits, 1>(w + pitch * sel[h], groups, off, row, seg, SEG, x, &mi, s);
+    if (bits == 7) row_sum_nvfp4<1>(w + pitch * eid, groups, row, seg, SEG, x, &mi, s);
+    else row_sum<bits, 1>(w + pitch * eid, groups, off, row, seg, SEG, x, &mi, s);
     sh[seg][r] = s[0];
     __syncthreads();
     if (!seg) { float t = 0.f; for (int k = 0; k < SEG; ++k) t += sh[k][r]; y[(size_t)h * rows + row] = t; }
@@ -1055,10 +1058,10 @@ __global__ void k_items(const int *sel, int M, int *items) { // one block of 512
     if (t < 256) cnt[t] = 0;
     for (int i = t; i < GI; i += 512) items[i * GW + 1] = 0;
     __syncthreads();
-    for (int i = t; i < n; i += 512) { id[i] = sel[i]; atomicAdd(cnt + id[i], 1); }
+    for (int i = t; i < n; i += 512) { int eid = sel[i]; id[i] = eid; if (eid >= 0) atomicAdd(cnt + eid, 1); }
     __syncthreads();
     for (int h = t; h < n; h += 512) {
-        const int e = id[h]; int k = 0, o = 0;
+        const int e = id[h]; if (e < 0) continue; int k = 0, o = 0;
         for (int i = 0; i < h; ++i) k += id[i] == e;
         for (int i = 0; i < e; ++i) o += (cnt[i] + GN - 1) / GN;
         int *it = items + (o + k / GN) * GW; it[2 + k % GN] = h;
@@ -1153,7 +1156,7 @@ template <int bits, int SEG> __global__ void k_expertw(const uint8_t *w, size_t 
 }
 // Fused k_route (blockIdx.y == 0) + shared-expert k_swiglu (blockIdx.y == 1) in a single launch.
 __global__ void k_route_swiglu(const float *rl, int *sel, float *wt,
-                               const float *g0, const float *u0, int stride, QA *qsh, int rot_shd) {
+                               const float *g0, const float *u0, int stride, QA *qsh, int rot_shd, float router_tau) {
     if (blockIdx.y == 0) {
         __shared__ float p[256], t[256]; __shared__ int ix[256];
         int m = blockIdx.x, e = threadIdx.x;
@@ -1166,7 +1169,23 @@ __global__ void k_route_swiglu(const float *rl, int *sel, float *wt,
         if (e < TK) {
             float s = 0.f;
             for (int i = 0; i < TK; ++i) s += expf(t[i] - t[0]);
-            sel[m * TK + e] = ix[e]; wt[m * TK + e] = expf(t[e] - t[0]) / s;
+            int keff = TK;
+            float seff = s;
+            if (router_tau < 0.9999f) {
+                float cum = 0.f, goal = router_tau * s;
+                keff = TK;
+                for (int i = 0; i < TK; ++i) {
+                    cum += expf(t[i] - t[0]);
+                    if (i + 1 >= 4 && cum >= goal) { keff = i + 1; seff = cum; break; }
+                }
+            }
+            if (e < keff) {
+                sel[m * TK + e] = ix[e];
+                wt[m * TK + e] = expf(t[e] - t[0]) / seff;
+            } else {
+                sel[m * TK + e] = -1;
+                wt[m * TK + e] = 0.f;
+            }
         }
     } else {
         __shared__ QShared S;
@@ -1312,7 +1331,7 @@ __global__ void k_moe_out(float *hy, const float *inj, const float *sh, const fl
     int id = blockIdx.x * blockDim.x + threadIdx.x, m = id / H, i = id % H;
     if (m >= M) return;
     float b = sigm(gate[m]) * sh[(size_t)m * H + i];
-    for (int k = 0; k < TK; ++k) b += wt[m * TK + k] * ex[((size_t)m * TK + k) * H + i];
+    for (int k = 0; k < TK; ++k) { float wk = wt[m * TK + k]; if (wk > 0.f) b += wk * ex[((size_t)m * TK + k) * H + i]; }
     for (int s = 0; s < HC; ++s) hy[((size_t)m * HC + s) * H + i] += 2.f * sigm(inj[m * HC + s] * (1.f / HC)) * b;
 }
 

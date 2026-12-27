@@ -39,6 +39,7 @@ C_WORKER_SRC = r"""
 
 static uint32_t g_crc_tbl[256];
 static float g_e4m3_tbl[256];
+static float g_ue4m3_val[127];
 
 static void init_tables(void) {
     for (uint32_t i = 0; i < 256; ++i) {
@@ -56,6 +57,33 @@ static void init_tables(void) {
         else v = ldexpf((float)(8u + m), (int)e - 10);
         g_e4m3_tbl[b] = sgn * v;
     }
+    for (uint32_t b = 0; b < 127; ++b) {
+        uint32_t e = (b >> 3) & 15u, m = b & 7u;
+        g_ue4m3_val[b] = e ? ldexpf((float)(8u + m), (int)e - 10) : ldexpf((float)m, -9);
+    }
+}
+
+static inline uint8_t f32_to_ue4m3(float x) {
+    if (!(x > 0.f)) return 0;
+    int best = 0; float bd = 1e38f;
+    for (int b = 0; b < 127; ++b) {
+        float d = fabsf(g_ue4m3_val[b] - x);
+        if (d < bd) { bd = d; best = b; }
+    }
+    return (uint8_t)best;
+}
+
+static const float E2M1_POS[8] = { 0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f };
+
+static inline uint8_t quant_e2m1(float x) {
+    uint8_t sgn = x < 0.f ? 8u : 0u;
+    float a = fabsf(x);
+    uint8_t best = 0; float bd = a;
+    for (uint8_t c = 1; c < 8; ++c) {
+        float d = fabsf(a - E2M1_POS[c]);
+        if (d < bd) { bd = d; best = c; }
+    }
+    return sgn | best;
 }
 
 static uint32_t crc32_buf(const uint8_t *p, size_t n) {
@@ -595,6 +623,75 @@ static void run_generic_job(TensorJob *j) {
                 }
             }
         }
+    } else if (j->fmt_tag == 7u) { /* FourOverSix calibrated nvfp4Tile (2432B, optional Hadamard-64) */
+        uint32_t pr = (R + 63u) & ~63u, pc = (C + 63u) & ~63u;
+        uint32_t r_tiles = pr / 64u, c_tiles = pc / 64u;
+        for (uint32_t rt = 0; rt < r_tiles; ++rt) {
+            for (uint32_t cg = 0; cg < c_tiles; ++cg) {
+                uint8_t *st = out + ((size_t)rt * c_tiles + cg) * 2432u;
+                for (uint32_t qr = 0; qr < 16u; ++qr) {
+                    float qgrp[4][64];
+                    memset(qgrp, 0, sizeof qgrp);
+                    float qmax = 0.f;
+                    for (uint32_t dr = 0; dr < 4u; ++dr) {
+                        uint32_t r = rt * 64u + 4u * qr + dr;
+                        if (r < R) {
+                            uint32_t c0 = cg * 64u;
+                            uint32_t ncopy = (c0 < C) ? ((C - c0 < 64u) ? (C - c0) : 64u) : 0u;
+                            if (ncopy) memcpy(qgrp[dr], mat + (size_t)r * C + c0, ncopy * sizeof(float));
+                            if (j->had_block == 64u) fwht64(qgrp[dr]);
+                            for (int i = 0; i < 64; ++i) {
+                                float a = fabsf(qgrp[dr][i]);
+                                if (a > qmax) qmax = a;
+                            }
+                        }
+                    }
+                    float s2 = qmax > 0.f ? (qmax / (6.f * 448.f)) : 1.f;
+                    memcpy(st + 2304u + 4u * qr, &s2, 4u);
+                    float inv_s2 = qmax > 0.f ? (1.f / s2) : 0.f;
+                    for (uint32_t dr = 0; dr < 4u; ++dr) {
+                        uint32_t lr = 4u * qr + dr;
+                        for (uint32_t blk = 0; blk < 4u; ++blk) {
+                            const float *bv = qgrp[dr] + 16u * blk;
+                            float bmax = 0.f;
+                            for (int i = 0; i < 16; ++i) {
+                                float a = fabsf(bv[i]);
+                                if (a > bmax) bmax = a;
+                            }
+                            uint8_t best_sf = 0;
+                            float best_err = 1e38f;
+                            for (int m_idx = 0; m_idx < 2; ++m_idx) {
+                                float denom = m_idx == 0 ? 6.f : 4.f;
+                                uint8_t center = f32_to_ue4m3((bmax * inv_s2) / denom);
+                                int lo = (int)center - 2 < 0 ? 0 : (int)center - 2;
+                                int hi = (int)center + 2 > 126 ? 126 : (int)center + 2;
+                                for (int cand = lo; cand <= hi; ++cand) {
+                                    float eff = s2 * g_ue4m3_val[cand];
+                                    float inv_eff = eff > 0.f ? (1.f / eff) : 0.f;
+                                    float err = 0.f;
+                                    for (int i = 0; i < 16; ++i) {
+                                        uint8_t c = quant_e2m1(bv[i] * inv_eff);
+                                        float dq = ((c & 8u) ? -E2M1_POS[c & 7u] : E2M1_POS[c & 7u]) * eff;
+                                        float d = dq - bv[i];
+                                        err += d * d;
+                                    }
+                                    if (err < best_err) { best_err = err; best_sf = (uint8_t)cand; }
+                                }
+                            }
+                            st[2048u + lr * 4u + blk] = best_sf;
+                            float eff = s2 * g_ue4m3_val[best_sf];
+                            float inv_eff = eff > 0.f ? (1.f / eff) : 0.f;
+                            uint8_t *np = st + lr * 32u + blk * 8u;
+                            for (int k = 0; k < 8; ++k) {
+                                uint8_t c0n = quant_e2m1(bv[2 * k] * inv_eff);
+                                uint8_t c1n = quant_e2m1(bv[2 * k + 1] * inv_eff);
+                                np[k] = (uint8_t)((c0n & 15u) | ((c1n & 15u) << 4));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     } else {
         fprintf(stderr, "Unsupported fmt_tag=%u for %s\n", j->fmt_tag, j->name);
         exit(1);
@@ -851,6 +948,8 @@ def main() -> None:
     ap.add_argument("--out-linfer", required=True)
     ap.add_argument("--out-engram", default="-")
     ap.add_argument("--emb-fmt", choices=("hq4", "hq8"), default="hq4")
+    ap.add_argument("--dense-nvfp4-had64", action="store_true",
+                    help="Pack non-abliterated dense projections in Hadamard-64 FourOverSix nvfp4Tile while protecting all 44 Heretic-v3 abliterated projections (b.18..39 out/o/sh_d), k/v, hc, ple, and lm_head in HQ8")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -908,10 +1007,14 @@ def main() -> None:
         sk = {2: SRC_F32, 4: SRC_BF16, 5: SRC_FP16}[dtype_id]
         add_job(linfer_name, layer, fmt, 0, rows, cols, 0, sk, tr, foff)
 
-    def add_di8(linfer_name: str, basalt_name: str, layer: int, rows: int, cols: int, tr: int = TR_ID):
+    def add_di8(linfer_name: str, basalt_name: str, layer: int, rows: int, cols: int, tr: int = TR_ID,
+                allow_nvfp4: bool = False):
         info = di8_map[basalt_name]
         assert info["out"] == rows and info["in"] == cols, f"{basalt_name}: {info} vs ({rows},{cols})"
-        add_job(linfer_name, layer, FMT_HQ8_TILE, 0, rows, cols, 0, SRC_I8_ROW, tr,
+        use_fp4 = args.dense_nvfp4_had64 and allow_nvfp4
+        fmt = FMT_NVFP4 if use_fp4 else FMT_HQ8_TILE
+        had = 64 if use_fp4 else 0
+        add_job(linfer_name, layer, fmt, had, rows, cols, 0, SRC_I8_ROW, tr,
                 di8_base + int(info["offset"]), di8_base + int(info["scales_offset"]))
 
     def add_hc(prefix: str, layer: int, norm_bname: str, down_bname: str, up_bname: str, inj_bname: str | None,
@@ -959,10 +1062,10 @@ def main() -> None:
             add_dense_pool("b.1.ple.conv", "blk.1.ple_conv1d.weight", 1, FMT_F32, 8192, 4, TR_ID)
 
         if l % 4 == 3:
-            add_di8(f"b.{l}.sa.q", f"blk.{l}.attn_q.weight", l, 8192, 2048)
-            add_di8(f"b.{l}.sa.k", f"blk.{l}.attn_k.weight", l, 512, 2048)
-            add_di8(f"b.{l}.sa.v", f"blk.{l}.attn_v.weight", l, 512, 2048)
-            add_di8(f"b.{l}.sa.o", f"blk.{l}.attn_output.weight", l, 2048, 4096)
+            add_di8(f"b.{l}.sa.q", f"blk.{l}.attn_q.weight", l, 8192, 2048, allow_nvfp4=True)
+            add_di8(f"b.{l}.sa.k", f"blk.{l}.attn_k.weight", l, 512, 2048, allow_nvfp4=False)
+            add_di8(f"b.{l}.sa.v", f"blk.{l}.attn_v.weight", l, 512, 2048, allow_nvfp4=False)
+            add_di8(f"b.{l}.sa.o", f"blk.{l}.attn_output.weight", l, 2048, 4096, allow_nvfp4=(l < 18))
             iq = di8_map[f"blk.{l}.indexer.q_proj.weight"]
             ik = di8_map[f"blk.{l}.indexer.k_proj.weight"]
             assert int(ik["scales_offset"]) == int(ik["offset"]) + (((128 * 2048) + 255) & ~255)
@@ -974,21 +1077,21 @@ def main() -> None:
             add_dense_pool(f"b.{l}.sa.iqn", f"blk.{l}.indexer.q_norm.weight", l, FMT_F32, 1, 128, TR_NORM_SUB1)
             add_dense_pool(f"b.{l}.sa.ikn", f"blk.{l}.indexer.k_norm.weight", l, FMT_F32, 1, 128, TR_NORM_SUB1)
         else:
-            add_di8(f"b.{l}.dn.qkv", f"blk.{l}.attn_qkv.weight", l, 8192, 2048, TR_GDN_VROWS)
-            add_di8(f"b.{l}.dn.z", f"blk.{l}.attn_gate.weight", l, 4096, 2048, TR_GDN_ZROWS)
+            add_di8(f"b.{l}.dn.qkv", f"blk.{l}.attn_qkv.weight", l, 8192, 2048, TR_GDN_VROWS, allow_nvfp4=True)
+            add_di8(f"b.{l}.dn.z", f"blk.{l}.attn_gate.weight", l, 4096, 2048, TR_GDN_ZROWS, allow_nvfp4=True)
             add_dense_pool(f"b.{l}.dn.a", f"blk.{l}.ssm_alpha.weight", l, FMT_HQ8_TILE, 32, 2048, TR_GDN_HEADS)
             add_dense_pool(f"b.{l}.dn.b", f"blk.{l}.ssm_beta.weight", l, FMT_HQ8_TILE, 32, 2048, TR_GDN_HEADS)
             add_dense_pool(f"b.{l}.dn.conv", f"blk.{l}.ssm_conv1d.weight", l, FMT_F32, 8192, 4, TR_GDN_VROWS)
             add_dense_pool(f"b.{l}.dn.alog", f"blk.{l}.ssm_a", l, FMT_F32, 1, 32, TR_NEGEXP_HEAD)
             add_dense_pool(f"b.{l}.dn.dtb", f"blk.{l}.ssm_dt.bias", l, FMT_F32, 1, 32, TR_GDN_HEADS)
             add_dense_pool(f"b.{l}.dn.norm", f"blk.{l}.ssm_norm.weight", l, FMT_F32, 1, 128, TR_ID)
-            add_di8(f"b.{l}.dn.out", f"blk.{l}.ssm_out.weight", l, 2048, 4096, TR_GDN_VCOLS)
+            add_di8(f"b.{l}.dn.out", f"blk.{l}.ssm_out.weight", l, 2048, 4096, TR_GDN_VCOLS, allow_nvfp4=(l < 18))
 
         add_dense_pool(f"b.{l}.moe.gate", f"blk.{l}.ffn_gate_inp.weight", l, FMT_HQ8_TILE, 256, 2048)
         add_dense_pool(f"b.{l}.moe.sh_w", f"blk.{l}.ffn_gate_inp_shexp.weight", l, FMT_HQ8_TILE, 1, 2048)
-        add_di8(f"b.{l}.moe.sh_g", f"blk.{l}.ffn_gate_shexp.weight", l, 512, 2048)
-        add_di8(f"b.{l}.moe.sh_u", f"blk.{l}.ffn_up_shexp.weight", l, 512, 2048)
-        add_di8(f"b.{l}.moe.sh_d", f"blk.{l}.ffn_down_shexp.weight", l, 2048, 512)
+        add_di8(f"b.{l}.moe.sh_g", f"blk.{l}.ffn_gate_shexp.weight", l, 512, 2048, allow_nvfp4=True)
+        add_di8(f"b.{l}.moe.sh_u", f"blk.{l}.ffn_up_shexp.weight", l, 512, 2048, allow_nvfp4=True)
+        add_di8(f"b.{l}.moe.sh_d", f"blk.{l}.ffn_down_shexp.weight", l, 2048, 512, allow_nvfp4=(l < 18))
 
         layer_exp_off = exp_base + l * 256 * 1769488
         add_job(f"b.{l}.moe.exp_gu", l, FMT_NVFP4, 0, 256 * 1024, 2048, 1, SRC_EXP_NVFP4, TR_ID,
