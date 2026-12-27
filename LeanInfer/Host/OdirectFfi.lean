@@ -125,6 +125,11 @@ opaque residentClose (tag : UInt32) : IO Unit
 @[extern "linfer_resident_session_prefill"]
 opaque residentPrefill (tokensU32 : @& ByteArray) (mtp : UInt32) : IO UInt32
 
+/-- Multimodal prefill: decodes `imagesBlob` (`u32 n_img` + `[u32 len, bytes]...`), expands `<|image_pad|>`
+    placeholders via the CUDA ViT + 3D interleaved M-RoPE, and returns `(expandedLen <<< 32) ||| nextTok`. -/
+@[extern "linfer_resident_session_prefill_mm"]
+opaque residentPrefillMm (tokensU32 imagesBlob : @& ByteArray) (mtp : UInt32) : IO UInt64
+
 /-- Draft the token after `token`. Low 32 bits: the draft. High 32 bits: its probability as Binary32. -/
 @[extern "linfer_resident_session_draft"]
 opaque residentDraft (token : UInt32) : IO UInt64

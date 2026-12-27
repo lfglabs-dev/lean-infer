@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <linfer_resident_ptx.h>
 #include <linfer_sm121a_ptx.h>
+#include "vit.h"
 
 enum { RH = 2048, RHC = 4, RHW = 8192, RNE = 256, RTK = 8, REI = 512, RLAYERS = 40, RVOCAB = 248320, RCHUNK = 128, RSTEP = 8,
        RMAXPOS = 2048, RPEND = 16, RPU = 260, RHCT = 2240, RDRAFT = 65536, RSLOTS = 32, RPAD = 248044, RQA = 144, RQA4 = 64,
@@ -56,7 +57,7 @@ _Static_assert(sizeof(RMat) == 24 && sizeof(RJob) == 64 && sizeof(RJobs) == 288 
     X(repack2, "_Z8k_repackILi2EEvPh") X(repack3, "_Z8k_repackILi3EEvPh") X(repack4, "_Z8k_repackILi4EEvPh") X(repack7, "_Z8k_repackILi7EEvPh") X(repack8, "_Z8k_repackILi8EEvPh") \
     X(df_pack_taps, "k_df_pack_taps") X(df_rms_quant, "k_df_rms_quant") X(df_kv_store, "k_df_kv_store") X(df_blk_k, "k_df_blk_k") \
     X(df_conv_prep, "k_df_conv_prep") X(df_conv_fin_rms, "k_df_conv_fin_rms") X(df_attn, "k_df_attn") X(df_swiglu, "k_df_swiglu") \
-    X(df_top16_part, "k_df_top16_part") X(df_select_walk, "k_df_select_walk")
+    X(df_top16_part, "k_df_top16_part") X(df_select_walk, "k_df_select_walk") X(inject_vis, "k_inject_vis")
 enum {
 #define X(id, name) RK_##id,
     RKERNELS(X)
@@ -126,6 +127,12 @@ typedef struct LinferResident {
     void *mapped_host[4]; int nmapped;
     Dev qp4, qr4, qo4, qe4;
     RDFlash df;
+    LinferVit vit;
+    int vit_on, vis_active, rope_dirty;
+    Dev vis_buf, vis_mtp;
+    float *rope_1d;
+    int (*cuMemFree_v2)(Dev);
+    int (*cuModuleUnload)(void *);
 } LinferResident;
 
 static inline int r_maxpos(const LinferResident *r) { return r->maxpos ? r->maxpos : RMAXPOS; }
@@ -286,7 +293,7 @@ static inline int linfer_resident_close(LinferResident *r) {
     }
     int rc = r->ctx ? r->cuCtxDestroy_v2(r->ctx) : 0; // frees the module, memory, graphs and stream
     if (r->lib) dlclose(r->lib);
-    free(r->df.t); free(r->dhist); free(r->t); free(r); return rc ? EIO : 0;
+    free(r->rope_1d); free(r->df.t); free(r->dhist); free(r->t); free(r); return rc ? EIO : 0;
 }
 static inline int r_leave(LinferResident *r) { void *c; if (r->ctx) r->cuCtxPopCurrent_v2(&c); return r->err[0] ? EIO : 0; }
 static inline int r_enter(LinferResident *r) { if (!r->err[0]) RC(cuCtxPushCurrent_v2(r->ctx)); return r->err[0] != 0; }
@@ -295,6 +302,12 @@ static inline int linfer_resident_reset(LinferResident *r) {
     if (r_enter(r)) return EIO;
     RC(cuStreamSynchronize(r->s)); r->len = r->verified = r->npend = r->pbase = r->hcount = r->chain = r->mtpos = r->cv_epoch = 0;
     r->df.ready = r->df.cpos = r->df.ccount = r->df.kpos = 0;
+    r->vis_active = 0;
+    if (r->rope_dirty && r->rope_1d) {
+        size_t rcnt = (size_t)r_maxpos(r) + 64ull;
+        RC(cuMemcpyHtoD_v2(r->rope, r->rope_1d, rcnt * 32 * 8));
+        r->rope_dirty = 0;
+    }
     for (int l = 0; l < RLAYERS; ++l) if (!r->l[l].sa) { RC(cuMemsetD8_v2(r->l[l].rec, 0, 32 * 128 * 128 * 4)); RC(cuMemsetD8_v2(r->l[l].cv, 0, 3 * RHW * 4)); }
     RC(cuMemsetD8_v2(r->plecv, 0, 9 * RHW * 4)); return r_leave(r);
 }
@@ -509,6 +522,8 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
     *(void **)&r->cuDeviceGetAttribute = dlsym(r->lib, "cuDeviceGetAttribute");
     *(void **)&r->cuMemHostGetDevicePointer_v2 = dlsym(r->lib, "cuMemHostGetDevicePointer_v2");
     *(void **)&r->cuMemFreeHost = dlsym(r->lib, "cuMemFreeHost");
+    *(void **)&r->cuMemFree_v2 = dlsym(r->lib, "cuMemFree_v2");
+    *(void **)&r->cuModuleUnload = dlsym(r->lib, "cuModuleUnload");
     const char *mc_env = getenv("LINFER_MAX_CONTEXT");
     int mp = 65536;
     if (mc_env && *mc_env >= '0' && *mc_env <= '9') {
@@ -583,12 +598,14 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
     if (!r->err[0]) { r_tiles(r, RK_head4, r->head.w, 4224, r->head4.w, 2176, ht); r_tiles(r, RK_headc, r->head.w, 4224, r->headc, RHCT, hf); }
     if (!r->err[0]) RC(cuStreamSynchronize(r->s));
     if (!r->err[0]) {
-        RC(cuMemcpyHtoD_v2(r->rope, rope, (RMAXPOS + 64) * 32 * 8));
-        if (mp > RMAXPOS && !r->err[0]) {
-            size_t ext = (size_t)(mp - RMAXPOS);
-            float *er = malloc(ext * 64 * sizeof(float));
-            if (!er) RF(r, "out of memory");
-            else {
+        size_t rcnt = (size_t)mp + 64ull;
+        r->rope_1d = malloc(rcnt * 64 * sizeof(float));
+        if (!r->rope_1d) RF(r, "out of memory");
+        else {
+            memcpy(r->rope_1d, rope, (RMAXPOS + 64) * 32 * 8);
+            if (mp > RMAXPOS) {
+                size_t ext = (size_t)(mp - RMAXPOS);
+                float *er = r->rope_1d + (size_t)(RMAXPOS + 64) * 64;
                 for (size_t i = 0; i < ext; ++i) {
                     double pos_d = (double)(RMAXPOS + 64 + i);
                     for (int k = 0; k < 32; ++k) {
@@ -597,12 +614,45 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
                         er[i * 64 + 2 * k + 1] = (float)sin(ang);
                     }
                 }
-                RC(cuMemcpyHtoD_v2(r->rope + (RMAXPOS + 64ull) * 32 * 8, er, ext * 32 * 8));
-                free(er);
             }
+            RC(cuMemcpyHtoD_v2(r->rope, r->rope_1d, rcnt * 32 * 8));
         }
     }
     if (!r->err[0]) r_df_open(r, model, mp, hf);
+    if (!r->err[0]) {
+        const char *dv = getenv("LINFER_DISABLE_VIT");
+        if (!dv || dv[0] != '1') {
+            char vpath[1024];
+            const char *vp_env = getenv("LINFER_VIT_PATH");
+            if (vp_env && *vp_env) snprintf(vpath, sizeof vpath, "%s", vp_env);
+            else snprintf(vpath, sizeof vpath, "%s.vit", model);
+            struct stat vst;
+            if (stat(vpath, &vst) == 0 && vst.st_size >= 4096) {
+                LinferVitCuApi vapi = {
+                    .cuMemAlloc_v2        = r->cuMemAlloc_v2,
+                    .cuMemFree_v2         = r->cuMemFree_v2,
+                    .cuMemcpyHtoD_v2      = r->cuMemcpyHtoD_v2,
+                    .cuMemcpyHtoDAsync_v2 = r->cuMemcpyHtoDAsync_v2,
+                    .cuMemcpyDtoH_v2      = r->cuMemcpyDtoH_v2,
+                    .cuModuleLoadData     = r->cuModuleLoadData,
+                    .cuModuleUnload       = r->cuModuleUnload,
+                    .cuModuleGetFunction  = r->cuModuleGetFunction,
+                    .cuLaunchKernel       = r->cuLaunchKernel,
+                    .cuStreamSynchronize  = r->cuStreamSynchronize,
+                };
+                if (linfer_vit_open(&r->vit, &vapi, vpath, LVIT_MAX_PATCHES) != 0)
+                    RF(r, "failed to load vision sidecar %.96s", vpath);
+                else if (r->vit.out_dim != RH) {
+                    linfer_vit_close(&r->vit);
+                    RF(r, "vision out_dim != %d", (int)RH);
+                } else {
+                    r->vis_buf = r_new(r, (size_t)RCHUNK * RH * 4);
+                    r->vis_mtp = r_new(r, (size_t)RCHUNK * RH * 4);
+                    if (!r->err[0]) r->vit_on = 1;
+                }
+            }
+        }
+    }
     r->out = (int32_t *)(r->slot + RSLOTS); if (r_leave(r)) return EIO;
     return linfer_resident_reset(r);
 }
@@ -735,6 +785,7 @@ static inline void r_head(LinferResident *r, int n, int logits) {
 static inline void r_backbone(LinferResident *r, int M, int n, int logits) { // the last n of M tokens reach the output head
     const Dev hy = r->par ? r->phy : r->hy;
     GO(embed, (M * RH + 255) / 256, 1, 256, A(r->emb), A(r->tok), I(M), A(hy), I(RHC));
+    if (r->vis_active && !r->par) GO(inject_vis, (M * RH + 255) / 256, 1, 256, A(hy), A(r->tok), A(r->vis_buf), I(M), I(RHC));
     for (int l = 0; l < RLAYERS; ++l) {
         const RLayer *y = r->l + l;
         if (l == 1) { // Engram memory
@@ -779,6 +830,7 @@ static inline void r_backbone(LinferResident *r, int M, int n, int logits) { // 
 static inline void r_mtp(LinferResident *r, Dev hid, int M, int draft) {
     const RLayer *y = &r->mt; const int o = r->par ? 0 : M - 1, n = r->par ? M : 1; const Dev mhy = r->par ? r->pmhy : r->mhy, hy = mhy + (uint64_t)o * RHW * 4, inj = r->inj + o * RHC * 4;
     GO(embed, (M * RH + 255) / 256, 1, 256, A(r->emb), A(r->tok), I(M), A(r->emb1), I(1));
+    if (r->vis_active && !r->par) GO(inject_vis, (M * RH + 255) / 256, 1, 256, A(r->emb1), A(r->tok), A(r->vis_mtp), I(M), I(1));
     GO(hnorm, M, 1, 256, A(r->emb1), A(r->nemb), I(M), I(1), A(0), A(r->qr), I(r_is_rot(r->fce)), A(0));
     GO(hnorm, M * RHC, 1, 256, A(hid), A(r->nhid), I(M * RHC), I(RHC), A(0), A(r->qh), I(r_is_rot(r->fch)), A(0));
     GEMM(M, 4, JOB(r->fce, r->qr, 32, r->embp, RH));
@@ -914,6 +966,166 @@ static inline int linfer_resident_prefill(LinferResident *r, const int32_t *tok,
         if (r->between && p + M < n) { RC(cuStreamSynchronize(r->s)); if (!r->err[0]) r->between(r->between_arg); }
     }
     RC(cuStreamSynchronize(r->s)); *next = r->out[0]; return r_leave(r);
+}
+
+// Multimodal prefill: expands single `<|image_pad|>` (248056) placeholders using `r->vit`, configures
+// 3D interleaved M-RoPE [11, 11, 10] in `r->rope`, injects merged visual vectors across all 4 HC streams,
+// and returns both the greedy next token and the expanded prompt token count.
+static inline int linfer_resident_prefill_mm(
+    LinferResident *r, const int32_t *pre_tok, int n_pre,
+    const uint8_t *imgs_blob, size_t imgs_len, int mtp,
+    int32_t *next, int32_t *out_exp_len
+) {
+    if (n_pre < 1 || !pre_tok || !next || !out_exp_len) return EINVAL;
+    uint32_t n_img = 0;
+    if (imgs_blob && imgs_len >= 4) memcpy(&n_img, imgs_blob, 4);
+    if (!imgs_blob || imgs_len == 0 || n_img == 0) {
+        *out_exp_len = n_pre;
+        return linfer_resident_prefill(r, pre_tok, n_pre, mtp, next);
+    }
+    if (!r->vit_on) { r->bad = "vision sidecar (.vit) not loaded"; return EINVAL; }
+    if (n_img > 64) { r->bad = "too many images in prompt"; return EINVAL; }
+
+    int n_pads = 0;
+    for (int i = 0; i < n_pre; ++i) {
+        if (pre_tok[i] < 0 || pre_tok[i] >= RVOCAB) { r->bad = "token out of range"; return EINVAL; }
+        if (pre_tok[i] == 248056) ++n_pads;
+    }
+    if (n_pads != (int)n_img) { r->bad = "image count does not match <|image_pad|> placeholders"; return EINVAL; }
+    if (pre_tok[n_pre - 1] == 248056) { r->bad = "prompt cannot end on <|image_pad|>"; return EINVAL; }
+
+    if (linfer_resident_reset(r) || r_enter(r)) return EIO;
+    const int mp = r_maxpos(r);
+
+    float *img_vis[64];
+    int img_gh[64], img_gw[64], img_nvis[64];
+    memset(img_vis, 0, sizeof(img_vis));
+    size_t boff = 4;
+    int total_extra = 0;
+    int fail_rc = 0;
+
+    for (uint32_t i = 0; i < n_img; ++i) {
+        if (boff + 4 > imgs_len) { r->bad = "truncated image blob"; fail_rc = EINVAL; goto cleanup_mm; }
+        uint32_t blen = 0;
+        memcpy(&blen, imgs_blob + boff, 4);
+        boff += 4;
+        if (blen == 0 || blen > imgs_len - boff) { r->bad = "invalid image slice"; fail_rc = EINVAL; goto cleanup_mm; }
+        int max_nvis = r->vit.max_patches / (r->vit.merge_size * r->vit.merge_size);
+        img_vis[i] = (float *)malloc((size_t)max_nvis * RH * sizeof(float));
+        if (!img_vis[i]) { fail_rc = ENOMEM; goto cleanup_mm; }
+        int gh = 0, gw = 0, nvis = 0;
+        int vrc = linfer_vit_decode_and_encode(&r->vit, r->s, imgs_blob + boff, blen, 0, &gh, &gw, &nvis, img_vis[i]);
+        if (vrc != 0 || nvis < 1) {
+            r->bad = "image decode or ViT encode failed";
+            fail_rc = vrc ? vrc : EINVAL;
+            goto cleanup_mm;
+        }
+        img_gh[i] = gh;
+        img_gw[i] = gw;
+        img_nvis[i] = nvis;
+        total_extra += (nvis - 1);
+        boff += blen;
+    }
+
+    {
+        const int n_exp = n_pre + total_extra;
+        if (n_exp > mp) { r->bad = r_ctx_msg(r, mp); fail_rc = EINVAL; goto cleanup_mm; }
+        int32_t *exp_tok = (int32_t *)malloc((size_t)n_exp * sizeof(int32_t));
+        const float **vis_rows = (const float **)calloc((size_t)n_exp, sizeof(const float *));
+        float *mrope = (float *)malloc((size_t)n_exp * 64 * sizeof(float));
+        float *chunk_vis = (float *)malloc((size_t)RCHUNK * RH * sizeof(float));
+        if (!exp_tok || !vis_rows || !mrope || !chunk_vis) {
+            free(exp_tok); free(vis_rows); free(mrope); free(chunk_vis);
+            fail_rc = ENOMEM;
+            goto cleanup_mm;
+        }
+
+        int out_i = 0, cur_pos = 0;
+        uint32_t img_idx = 0;
+        for (int i = 0; i < n_pre; ++i) {
+            if (pre_tok[i] != 248056) {
+                exp_tok[out_i] = pre_tok[i];
+                vis_rows[out_i] = NULL;
+                memcpy(mrope + (size_t)out_i * 64, r->rope_1d + (size_t)cur_pos * 64, 64 * sizeof(float));
+                ++out_i;
+                ++cur_pos;
+            } else {
+                const int msz = r->vit.merge_size;
+                const int ny = img_gh[img_idx] / msz, nx = img_gw[img_idx] / msz;
+                const int nv = img_nvis[img_idx];
+                for (int j = 0; j < nv; ++j) {
+                    const int pt = cur_pos, ph = cur_pos + (j / nx), pw = cur_pos + (j % nx);
+                    exp_tok[out_i] = 248056;
+                    vis_rows[out_i] = img_vis[img_idx] + (size_t)j * RH;
+                    float *dst_r = mrope + (size_t)out_i * 64;
+                    for (int k = 0; k < 32; ++k) {
+                        int coord = (k < 33 && (k % 3) == 1) ? ph : (k < 30 && (k % 3) == 2) ? pw : pt;
+                        dst_r[2 * k]     = r->rope_1d[(size_t)coord * 64 + 2 * k];
+                        dst_r[2 * k + 1] = r->rope_1d[(size_t)coord * 64 + 2 * k + 1];
+                    }
+                    ++out_i;
+                }
+                cur_pos += (nx > ny ? nx : ny);
+                ++img_idx;
+            }
+        }
+
+        RC(cuMemcpyHtoD_v2(r->rope, mrope, (size_t)n_exp * 32 * 8));
+        size_t tail_cnt = (size_t)(mp + 64 - n_exp);
+        RC(cuMemcpyHtoD_v2(r->rope + (uint64_t)n_exp * 32 * 8, r->rope_1d + (size_t)cur_pos * 64, tail_cnt * 32 * 8));
+        r->rope_dirty = 1;
+
+        for (int p = 0; p < n_exp && !r->err[0]; p += RCHUNK) {
+            const int M = n_exp - p < RCHUNK ? n_exp - p : RCHUNK, k = p + M < n_exp ? M : M - 1;
+            int has_v = 0;
+            for (int m = 0; m < M; ++m) if (vis_rows[p + m]) { has_v = 1; break; }
+            if (has_v) {
+                for (int m = 0; m < M; ++m) {
+                    if (vis_rows[p + m]) memcpy(chunk_vis + (size_t)m * RH, vis_rows[p + m], RH * sizeof(float));
+                    else memset(chunk_vis + (size_t)m * RH, 0, RH * sizeof(float));
+                }
+                RC(cuMemcpyHtoD_v2(r->vis_buf, chunk_vis, (size_t)M * RH * sizeof(float)));
+                if (mtp && k && (!r->df.on || r->chats)) {
+                    for (int m = 0; m < k; ++m) {
+                        if (vis_rows[p + 1 + m]) memcpy(chunk_vis + (size_t)m * RH, vis_rows[p + 1 + m], RH * sizeof(float));
+                        else memset(chunk_vis + (size_t)m * RH, 0, RH * sizeof(float));
+                    }
+                    RC(cuMemcpyHtoD_v2(r->vis_mtp, chunk_vis, (size_t)k * RH * sizeof(float)));
+                }
+                r->vis_active = 1;
+            } else {
+                r->vis_active = 0;
+            }
+            r_run(r, exp_tok + p, M, 0, 0);
+            RC(cuMemcpyDtoHAsync_v2(r->out, r->amax, 4, r->s));
+            r->len += M; r->npend = M > RSTEP ? 0 : r->pbase + M; r->verified = 0;
+            r->hpos = p + M - 1; r->hoff = M - 1; r->hcount = 1; r->chain = 0;
+            if (r->df.on && mtp) {
+                if (r->nslot == RSLOTS) { r->nslot = 0; RC(cuStreamSynchronize(r->s)); }
+                RSlot *hs = r->slot + r->nslot++; hs->st = (RStep){ p, 0, 0 };
+                RC(cuMemcpyHtoDAsync_v2(r->df.st, &hs->st, sizeof hs->st, r->s));
+                r_dflash_ctx(r, M, r->df.st);
+                r->df.kpos = p + M; r->df.ready = 1; r->df.ccount = 0;
+            }
+            if (mtp && k && (!r->df.on || r->chats)) {
+                r_stage(r, exp_tok + p + 1, k, (RStep){ p, 0, 0 });
+                r_mtp(r, r->hy, k, 0);
+                r->mtpos = p + k;
+            }
+            r->vis_active = 0;
+            if (r->between && p + M < n_exp) { RC(cuStreamSynchronize(r->s)); if (!r->err[0]) r->between(r->between_arg); }
+        }
+        RC(cuStreamSynchronize(r->s));
+        *next = r->out[0];
+        *out_exp_len = n_exp;
+        free(exp_tok); free(vis_rows); free(mrope); free(chunk_vis);
+    }
+
+cleanup_mm:
+    r->vis_active = 0;
+    for (uint32_t i = 0; i < n_img; ++i) free(img_vis[i]);
+    if (fail_rc) { int e = r_leave(r); return e ? e : fail_rc; }
+    return r_leave(r);
 }
 // Draft the token after `tok`. The first call after a prefill or accept takes the anchor (the next token to verify); later calls take the last draft.
 static inline int linfer_resident_draft(LinferResident *r, int32_t tok, int32_t *next, float *prob) {

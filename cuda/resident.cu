@@ -1866,6 +1866,16 @@ template __global__ void k_kv<1>(const float *, const float *, const float *, fl
 template __global__ void k_attn<1>(const float *, const float *, const float *, const float *, float *, const Step *, int, const float2 *);
 template __global__ void k_deltanet<1>(const float *, const float *, const float *, const float *, const float *, const float *, const float *, const float *, float *, float *, const Step *, int, float *, int, float *);
 template __global__ void k_ple_out<1>(float *, const float *, const float *, const float *, int, const Step *, float *);
+extern "C" __global__ void k_inject_vis(float *dst, const int *tok, const float *vis, int M, int streams) {
+    int idx = blockIdx.x * 256 + threadIdx.x;
+    if (idx >= M * H) return;
+    int m = idx / H, d = idx - m * H;
+    if (tok[m] != 248056) return;
+    float v = vis[(size_t)m * H + d];
+    float *p = dst + (size_t)m * streams * H + d;
+    for (int s = 0; s < streams; ++s) p[s * H] = v;
+}
+
 template __global__ void k_gemm_tc<8>(Jobs);
 template __global__ void k_gemm_tc<16>(Jobs);
 template __global__ void k_gemm_tc<32>(Jobs);

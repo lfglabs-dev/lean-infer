@@ -92,13 +92,16 @@ def maxTiktokenRank : Nat := 1000000
 def maxBpePieceChars : Nat := 512
 
 /-- Canonical Qwen4 control-token IDs (`248044..248076`). -/
-def qwen4EndOfTextId : UInt32 := 248044
-def qwen4ImStartId   : UInt32 := 248045
-def qwen4ImEndId     : UInt32 := 248046
-def qwen4ToolCallOId : UInt32 := 248058
-def qwen4ToolCallCId : UInt32 := 248059
-def qwen4ThinkOId    : UInt32 := 248068
-def qwen4ThinkCId    : UInt32 := 248069
+def qwen4EndOfTextId  : UInt32 := 248044
+def qwen4ImStartId    : UInt32 := 248045
+def qwen4ImEndId      : UInt32 := 248046
+def qwen4VisionStartId : UInt32 := 248053
+def qwen4VisionEndId  : UInt32 := 248054
+def qwen4ImagePadId   : UInt32 := 248056
+def qwen4ToolCallOId  : UInt32 := 248058
+def qwen4ToolCallCId  : UInt32 := 248059
+def qwen4ThinkOId     : UInt32 := 248068
+def qwen4ThinkCId     : UInt32 := 248069
 
 /-- Built-in Qwen4 special tokens (`tokenizer_config.json` `added_tokens_decoder`). -/
 def qwen4SpecialTokens : List (String × UInt32) :=
@@ -141,6 +144,52 @@ private def b64Val (b : UInt8) : Option UInt32 :=
   else if b == 43 then some 62
   else if b == 47 then some 63
   else none
+
+private def b64ValFlex (b : UInt8) : Option UInt32 :=
+  if 65 ≤ b && b ≤ 90 then some (b.toUInt32 - 65)
+  else if 97 ≤ b && b ≤ 122 then some (b.toUInt32 - 71)
+  else if 48 ≤ b && b ≤ 57 then some (b.toUInt32 + 4)
+  else if b == 43 || b == 45 then some 62
+  else if b == 47 || b == 95 then some 63
+  else none
+
+/-- Decode standard or URL-safe Base64 string (ignoring whitespace and optional `=` padding). -/
+def decodeBase64Flex? (s : String) : Option ByteArray := Id.run do
+  let raw := s.toUTF8
+  let mut clean : Array UInt8 := Array.mkEmpty raw.size
+  for i in [:raw.size] do
+    let b := raw.get! i
+    if b != 32 && b != 10 && b != 13 && b != 9 && b != 61 then
+      clean := clean.push b
+  let n := clean.size
+  if n == 0 then return some ByteArray.empty
+  if n % 4 == 1 then return none
+  let mut out := ByteArray.emptyWithCapacity ((n * 3) / 4 + 3)
+  let mut i := 0
+  while i + 4 ≤ n do
+    let some v0 := b64ValFlex clean[i]! | return none
+    let some v1 := b64ValFlex clean[i + 1]! | return none
+    let some v2 := b64ValFlex clean[i + 2]! | return none
+    let some v3 := b64ValFlex clean[i + 3]! | return none
+    let w := (v0 <<< 18) ||| (v1 <<< 12) ||| (v2 <<< 6) ||| v3
+    out := out.push ((w >>> 16).toUInt8)
+    out := out.push (((w >>> 8) &&& 0xFF).toUInt8)
+    out := out.push ((w &&& 0xFF).toUInt8)
+    i := i + 4
+  let rem := n - i
+  if rem == 2 then
+    let some v0 := b64ValFlex clean[i]! | return none
+    let some v1 := b64ValFlex clean[i + 1]! | return none
+    let w := (v0 <<< 18) ||| (v1 <<< 12)
+    out := out.push ((w >>> 16).toUInt8)
+  else if rem == 3 then
+    let some v0 := b64ValFlex clean[i]! | return none
+    let some v1 := b64ValFlex clean[i + 1]! | return none
+    let some v2 := b64ValFlex clean[i + 2]! | return none
+    let w := (v0 <<< 18) ||| (v1 <<< 12) ||| (v2 <<< 6)
+    out := out.push ((w >>> 16).toUInt8)
+    out := out.push (((w >>> 8) &&& 0xFF).toUInt8)
+  return some out
 
 /-- Decode standard padded Base64 bytes `[start, stop)` from `raw`. -/
 def decodeBase64Slice? (raw : ByteArray) (start stop : Nat) : Option ByteArray := Id.run do
@@ -443,34 +492,81 @@ def encodeSegment (tok : Qwen4Tokenizer) (text : String) (allowSpecial : Bool :=
         rem := after
     return out
 
-/-- One OpenAI-compatible chat message. -/
+/-- One OpenAI-compatible chat message (supports text, multimodal content parts, and tool calls). -/
 structure ChatMessage where
   role : String
   content : String
   reasoningContent : String := ""
+  /-- Optional ordered `(allowSpecial, text)` segments for multimodal content parts. -/
+  segments : List (Bool × String) := []
+  /-- Optional historical assistant tool calls `(functionName, argumentsBodyXml)`. -/
+  toolCallsXml : List String := []
   deriving Repr, Inhabited, BEq
 
-/-- Qwen4 segment-isolated chat protocol encoder (`encoding_qwen4.py`). -/
-def encodeChatMessages (tok : Qwen4Tokenizer) (messages : List ChatMessage)
-    (addGenerationPrompt : Bool := true) (reasoningEffort : String := "high") : Array UInt32 := Id.run do
+private def encodeMessageBody (tok : Qwen4Tokenizer) (m : ChatMessage) (trimOuter : Bool := false) : Array UInt32 := Id.run do
+  if m.segments.isEmpty then
+    let txt := if trimOuter then m.content.trimAscii.toString else m.content
+    return if txt.isEmpty then #[] else encodeSegment tok txt false
+  else
+    let mut out : Array UInt32 := #[]
+    for (allowSp, txt) in m.segments do
+      let piece := if trimOuter && !allowSp then txt.trimAscii.toString else txt
+      if !piece.isEmpty then
+        out := out ++ encodeSegment tok piece allowSp
+    return out
+
+private def renderToolsSystemSegments (tok : Qwen4Tokenizer) (toolsJson : List String) : Array UInt32 := Id.run do
+  if toolsJson.isEmpty then return #[]
+  let mut out : Array UInt32 := #[]
+  out := out ++ encodeSegment tok
+    ("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n" ++
+     "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n") true
+  for t in toolsJson do
+    out := out ++ encodeSegment tok t false
+    out := out ++ encodeSegment tok "\n" true
+  out := out ++ encodeSegment tok "</tools>\n\nIf you choose to call a function, use exactly this format:\n" true
+  out := out ++ encodeSegment tok "<tool_call>\n" true
+  out := out ++ encodeSegment tok
+    "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n" false
+  out := out ++ encodeSegment tok "</tool_call>" true
+  return out
+
+/-- Qwen4 segment-isolated chat protocol encoder (`encoding_qwen4.py`), supporting multimodal `<|image_pad|>` and `tools`. -/
+def encodeChatMessagesFull (tok : Qwen4Tokenizer) (messages : List ChatMessage)
+    (addGenerationPrompt : Bool := true) (reasoningEffort : String := "high")
+    (toolsJson : List String := []) : Array UInt32 := Id.run do
   let normRole (r : String) : String := if r == "developer" then "system" else r
   let mut msgs := messages.map fun m => { m with role := normRole m.role }
   if reasoningEffort == "xhigh" || reasoningEffort == "high" ||
      reasoningEffort == "low" || reasoningEffort == "off" then
     msgs := { role := "system", content := s!"Reasoning effort is set to {reasoningEffort}." } :: msgs
+  else if !toolsJson.isEmpty then
+    match msgs with
+    | m0 :: _ =>
+      if m0.role != "system" then
+        msgs := { role := "system", content := "" } :: msgs
+    | [] =>
+      msgs := [{ role := "system", content := "" }]
   let mut out : Array UInt32 := #[]
+  let mut injectedTools := toolsJson.isEmpty
   for m in msgs do
     if m.role == "system" then
       out := out ++ encodeSegment tok "<|im_start|>system\n" true
-      out := out ++ encodeSegment tok m.content false
+      let bodyIds := encodeMessageBody tok m false
+      out := out ++ bodyIds
+      if !injectedTools then
+        if !bodyIds.isEmpty then
+          out := out ++ encodeSegment tok "\n\n" true
+        out := out ++ renderToolsSystemSegments tok toolsJson
+        injectedTools := true
       out := out ++ encodeSegment tok "<|im_end|>\n" true
     else if m.role == "user" then
       out := out ++ encodeSegment tok "<|im_start|>user\n" true
-      out := out ++ encodeSegment tok m.content false
+      out := out ++ encodeMessageBody tok m false
       out := out ++ encodeSegment tok "<|im_end|>\n" true
     else if m.role == "tool" then
       out := out ++ encodeSegment tok "<|im_start|>tool\n" true
-      out := out ++ encodeSegment tok m.content false
+      out := out ++ encodeMessageBody tok m false
       out := out ++ encodeSegment tok "\n<|im_end|>\n" true
     else if m.role == "assistant" then
       out := out ++ encodeSegment tok "<|im_start|>assistant\n" true
@@ -479,15 +575,22 @@ def encodeChatMessages (tok : Qwen4Tokenizer) (messages : List ChatMessage)
       if !rTrim.isEmpty then
         out := out ++ encodeSegment tok rTrim false
       out := out ++ encodeSegment tok "</think>" true
-      let cTrim := m.content.trimAscii.toString
-      if !cTrim.isEmpty then
-        out := out ++ encodeSegment tok cTrim false
+      out := out ++ encodeMessageBody tok m true
+      for tcBody in m.toolCallsXml do
+        out := out ++ encodeSegment tok "<tool_call>\n" true
+        out := out ++ encodeSegment tok tcBody false
+        out := out ++ encodeSegment tok "</tool_call>" true
       out := out ++ encodeSegment tok "<|im_end|>\n" true
   if addGenerationPrompt then
     out := out ++ encodeSegment tok "<|im_start|>assistant\n<think>" true
     if reasoningEffort == "off" then
       out := out ++ encodeSegment tok "</think>" true
   return out
+
+/-- Qwen4 segment-isolated chat protocol encoder (`encoding_qwen4.py`). -/
+def encodeChatMessages (tok : Qwen4Tokenizer) (messages : List ChatMessage)
+    (addGenerationPrompt : Bool := true) (reasoningEffort : String := "high") : Array UInt32 :=
+  encodeChatMessagesFull tok messages addGenerationPrompt reasoningEffort []
 
 /-- Truncate a generated token list at the first Qwen4 stop token (`<|im_end|>` or `<|endoftext|>`). -/
 def truncateAtStopToken (tok : Qwen4Tokenizer) (ids : List Nat) : List Nat :=
@@ -654,15 +757,282 @@ private def skipJsonValue (input : List Char) : Option (List Char) := Id.run do
           cs := tail
     return if consumed then some cs else none
 
-/-- Parse one JSON `{ "role": "...", "content": "...", "reasoning_content": "..." }` message object
-    with full string-boundary awareness (keys inside string values are never misread as fields). -/
-private def parseOneChatMessageObj (input : List Char) : Option (ChatMessage × List Char) := Id.run do
+/-- Capture the exact raw JSON slice of one JSON value (`object`, `array`, `string`, `primitive`). -/
+private def takeJsonValueRaw (input : List Char) : Option (String × List Char) := do
+  let cs0 := skipWsChars input
+  let rest ← skipJsonValue cs0
+  let taken := cs0.length - rest.length
+  return (String.ofList (cs0.take taken), rest)
+
+private def parseImageUrlSubObj (input : List Char) : Option (String × List Char) := Id.run do
+  match skipWsChars input with
+  | '\"' :: sBody =>
+    return parseJsonStringBody sBody []
+  | '{' :: rest0 =>
+    let mut cs := skipWsChars rest0
+    let mut urlStr : String := ""
+    match cs with
+    | '}' :: afterEmpty => return some ("", afterEmpty)
+    | _ => pure ()
+    let mut fuel := cs.length + 1
+    while fuel > 0 do
+      fuel := fuel - 1
+      cs := skipWsChars cs
+      let '\"' :: keyBody := cs | return none
+      let some (key, afterKey) := parseJsonStringBody keyBody [] | return none
+      let ':' :: afterColon := skipWsChars afterKey | return none
+      let valStart := skipWsChars afterColon
+      if key == "url" || key == "image" || key == "base64" || key == "path" then
+        match valStart with
+        | '\"' :: uBody =>
+          let some (uStr, afterVal) := parseJsonStringBody uBody [] | return none
+          if urlStr.isEmpty then urlStr := uStr
+          cs := afterVal
+        | _ =>
+          let some afterVal := skipJsonValue valStart | return none
+          cs := afterVal
+      else
+        let some afterVal := skipJsonValue valStart | return none
+        cs := afterVal
+      match skipWsChars cs with
+      | ',' :: nextField => cs := nextField
+      | '}' :: afterObj => return some (urlStr, afterObj)
+      | _ => return none
+    return none
+  | _ => return none
+
+private def parseOneContentPartObj (input : List Char) : Option ((Bool × String) × Option String × List Char) := Id.run do
+  match skipWsChars input with
+  | '\"' :: sBody =>
+    let some (txt, afterS) := parseJsonStringBody sBody [] | return none
+    return some ((false, txt), none, afterS)
+  | '{' :: rest0 =>
+    let mut cs := skipWsChars rest0
+    let mut ptype : String := ""
+    let mut txt : String := ""
+    let mut imgUrl : String := ""
+    match cs with
+    | '}' :: afterEmpty => return some ((false, ""), none, afterEmpty)
+    | _ => pure ()
+    let mut fuel := cs.length + 1
+    while fuel > 0 do
+      fuel := fuel - 1
+      cs := skipWsChars cs
+      let '\"' :: keyBody := cs | return none
+      let some (key, afterKey) := parseJsonStringBody keyBody [] | return none
+      let ':' :: afterColon := skipWsChars afterKey | return none
+      let valStart := skipWsChars afterColon
+      if key == "type" then
+        match valStart with
+        | '\"' :: tBody =>
+          let some (tStr, afterVal) := parseJsonStringBody tBody [] | return none
+          ptype := tStr
+          cs := afterVal
+        | _ =>
+          let some afterVal := skipJsonValue valStart | return none
+          cs := afterVal
+      else if key == "text" then
+        match valStart with
+        | '\"' :: txBody =>
+          let some (txStr, afterVal) := parseJsonStringBody txBody [] | return none
+          txt := txStr
+          cs := afterVal
+        | _ =>
+          let some afterVal := skipJsonValue valStart | return none
+          cs := afterVal
+      else if key == "image_url" || key == "image" || key == "url" || key == "base64" then
+        match parseImageUrlSubObj valStart with
+        | some (uStr, afterVal) =>
+          if imgUrl.isEmpty && !uStr.isEmpty then imgUrl := uStr
+          cs := afterVal
+        | none =>
+          let some afterVal := skipJsonValue valStart | return none
+          cs := afterVal
+      else
+        let some afterVal := skipJsonValue valStart | return none
+        cs := afterVal
+      match skipWsChars cs with
+      | ',' :: nextField => cs := nextField
+      | '}' :: afterObj =>
+        if ptype == "image_url" || ptype == "image" || ptype == "input_image" then
+          return some ((true, "<|vision_start|><|image_pad|><|vision_end|>"),
+                       if imgUrl.isEmpty then none else some imgUrl, afterObj)
+        else
+          return some ((false, txt), none, afterObj)
+      | _ => return none
+    return none
+  | _ => return none
+
+private def parseContentPartsArray (arrStart : List Char) : Option (List (Bool × String) × List String × List Char) := Id.run do
+  let mut cs := skipWsChars arrStart
+  match cs with
+  | ']' :: afterEmpty => return some ([], [], afterEmpty)
+  | _ => pure ()
+  let mut segs : Array (Bool × String) := #[]
+  let mut imgs : Array String := #[]
+  let mut fuel := cs.length + 1
+  while fuel > 0 do
+    fuel := fuel - 1
+    match parseOneContentPartObj cs with
+    | some (seg, img?, afterElem) =>
+      segs := segs.push seg
+      if let some u := img? then imgs := imgs.push u
+      match skipWsChars afterElem with
+      | ',' :: nextElem => cs := nextElem
+      | ']' :: afterArr => return some (segs.toList, imgs.toList, afterArr)
+      | _ => return none
+    | none =>
+      let some afterElem := skipJsonValue cs | return none
+      match skipWsChars afterElem with
+      | ',' :: nextElem => cs := nextElem
+      | ']' :: afterArr => return some (segs.toList, imgs.toList, afterArr)
+      | _ => return none
+  return none
+
+private def jsonArgsObjToXmlParams (argsJson : String) : String := Id.run do
+  match skipWsChars argsJson.toList with
+  | '{' :: rest0 =>
+    let mut cs := skipWsChars rest0
+    match cs with
+    | '}' :: _ => return ""
+    | _ => pure ()
+    let mut out := ""
+    let mut fuel := cs.length + 1
+    while fuel > 0 do
+      fuel := fuel - 1
+      cs := skipWsChars cs
+      let '\"' :: keyBody := cs | return out
+      let some (k, afterKey) := parseJsonStringBody keyBody [] | return out
+      let ':' :: afterColon := skipWsChars afterKey | return out
+      let valStart := skipWsChars afterColon
+      let mut valText := ""
+      let mut nextCs : List Char := []
+      match valStart with
+      | '\"' :: sBody =>
+        let some (vStr, afterVal) := parseJsonStringBody sBody [] | return out
+        valText := vStr
+        nextCs := afterVal
+      | _ =>
+        let some (rawVal, afterVal) := takeJsonValueRaw valStart | return out
+        valText := rawVal
+        nextCs := afterVal
+      out := out ++ "<parameter=" ++ k ++ ">\n" ++ valText ++ "\n</parameter>\n"
+      match skipWsChars nextCs with
+      | ',' :: more => cs := more
+      | '}' :: _ => return out
+      | _ => return out
+    return out
+  | _ => ""
+
+private def parseOneToolCallHistory (input : List Char) : Option (String × List Char) := Id.run do
+  match skipWsChars input with
+  | '{' :: rest0 =>
+    let mut cs := skipWsChars rest0
+    let mut fnName : String := ""
+    let mut fnArgs : String := ""
+    match cs with
+    | '}' :: afterEmpty => return some ("", afterEmpty)
+    | _ => pure ()
+    let mut fuel := cs.length + 1
+    while fuel > 0 do
+      fuel := fuel - 1
+      cs := skipWsChars cs
+      let '\"' :: keyBody := cs | return none
+      let some (key, afterKey) := parseJsonStringBody keyBody [] | return none
+      let ':' :: afterColon := skipWsChars afterKey | return none
+      let valStart := skipWsChars afterColon
+      if key == "function" then
+        match valStart with
+        | '{' :: fRest =>
+          let mut fcs := skipWsChars fRest
+          let mut fFuel := fcs.length + 1
+          let mut closedFn : Option (List Char) := none
+          match fcs with
+          | '}' :: afterFn => closedFn := some afterFn; fFuel := 0
+          | _ => pure ()
+          while fFuel > 0 do
+            fFuel := fFuel - 1
+            fcs := skipWsChars fcs
+            let '\"' :: fkBody := fcs | return none
+            let some (fkey, afterFKey) := parseJsonStringBody fkBody [] | return none
+            let ':' :: afterFColon := skipWsChars afterFKey | return none
+            let fVal := skipWsChars afterFColon
+            if fkey == "name" then
+              let '\"' :: nBody := fVal | return none
+              let some (nStr, afterN) := parseJsonStringBody nBody [] | return none
+              fnName := nStr
+              fcs := afterN
+            else if fkey == "arguments" then
+              match fVal with
+              | '\"' :: aBody =>
+                let some (aStr, afterA) := parseJsonStringBody aBody [] | return none
+                fnArgs := aStr
+                fcs := afterA
+              | _ =>
+                let some (rawA, afterA) := takeJsonValueRaw fVal | return none
+                fnArgs := rawA
+                fcs := afterA
+            else
+              let some afterOther := skipJsonValue fVal | return none
+              fcs := afterOther
+            match skipWsChars fcs with
+            | ',' :: nextF => fcs := nextF
+            | '}' :: afterFn => closedFn := some afterFn; fFuel := 0
+            | _ => return none
+          let some afterFnObj := closedFn | return none
+          cs := afterFnObj
+        | _ =>
+          let some afterVal := skipJsonValue valStart | return none
+          cs := afterVal
+      else
+        let some afterVal := skipJsonValue valStart | return none
+        cs := afterVal
+      match skipWsChars cs with
+      | ',' :: nextField => cs := nextField
+      | '}' :: afterObj =>
+        let xml :=
+          if fnName.isEmpty then ""
+          else "<function=" ++ fnName ++ ">\n" ++ jsonArgsObjToXmlParams fnArgs ++ "</function>\n"
+        return some (xml, afterObj)
+      | _ => return none
+    return none
+  | _ => return none
+
+private def parseToolCallsHistoryArray (arrStart : List Char) : Option (List String × List Char) := Id.run do
+  let mut cs := skipWsChars arrStart
+  match cs with
+  | ']' :: afterEmpty => return some ([], afterEmpty)
+  | _ => pure ()
+  let mut out : Array String := #[]
+  let mut fuel := cs.length + 1
+  while fuel > 0 do
+    fuel := fuel - 1
+    match parseOneToolCallHistory cs with
+    | some (xml, afterElem) =>
+      if !xml.isEmpty then out := out.push xml
+      match skipWsChars afterElem with
+      | ',' :: nextElem => cs := nextElem
+      | ']' :: afterArr => return some (out.toList, afterArr)
+      | _ => return none
+    | none =>
+      let some afterElem := skipJsonValue cs | return none
+      match skipWsChars afterElem with
+      | ',' :: nextElem => cs := nextElem
+      | ']' :: afterArr => return some (out.toList, afterArr)
+      | _ => return none
+  return none
+
+/-- Parse one JSON `{ "role": "...", "content": "..." | [...], "reasoning_content": "...", "tool_calls": [...] }` message object. -/
+private def parseOneChatMessageObj (input : List Char) : Option (ChatMessage × List String × List Char) := Id.run do
   match skipWsChars input with
   | '{' :: rest0 =>
     let mut cs := skipWsChars rest0
     let mut role? : Option String := none
     let mut content : String := ""
     let mut reasoning : String := ""
+    let mut segs : List (Bool × String) := []
+    let mut imgs : List String := []
+    let mut tcXml : List String := []
     match cs with
     | '}' :: _ => return none
     | _ => pure ()
@@ -684,16 +1054,32 @@ private def parseOneChatMessageObj (input : List Char) : Option (ChatMessage × 
         | '\"' :: cBody =>
           let some (cStr, afterVal) := parseJsonStringBody cBody [] | return none
           content := cStr
+          segs := []
+          cs := afterVal
+        | '[' :: arrStart =>
+          let some (parsedSegs, parsedImgs, afterArr) := parseContentPartsArray arrStart | return none
+          segs := parsedSegs
+          imgs := parsedImgs
+          content := String.intercalate "" (parsedSegs.filterMap fun (sp, t) => if sp then none else some t)
+          cs := afterArr
+        | _ =>
+          let some afterVal := skipJsonValue valStart | return none
+          cs := afterVal
+      else if key == "reasoning_content" || key == "reasoning" then
+        match valStart with
+        | '\"' :: rcBody =>
+          let some (rcStr, afterVal) := parseJsonStringBody rcBody [] | return none
+          if reasoning.isEmpty then reasoning := rcStr
           cs := afterVal
         | _ =>
           let some afterVal := skipJsonValue valStart | return none
           cs := afterVal
-      else if key == "reasoning_content" then
+      else if key == "tool_calls" then
         match valStart with
-        | '\"' :: rcBody =>
-          let some (rcStr, afterVal) := parseJsonStringBody rcBody [] | return none
-          reasoning := rcStr
-          cs := afterVal
+        | '[' :: tcStart =>
+          let some (xmls, afterTc) := parseToolCallsHistoryArray tcStart | return none
+          tcXml := xmls
+          cs := afterTc
         | _ =>
           let some afterVal := skipJsonValue valStart | return none
           cs := afterVal
@@ -703,14 +1089,35 @@ private def parseOneChatMessageObj (input : List Char) : Option (ChatMessage × 
       match skipWsChars cs with
       | ',' :: nextField => cs := nextField
       | '}' :: afterObj =>
-        return role?.map fun r => ({ role := r, content := content, reasoningContent := reasoning }, afterObj)
+        return role?.map fun r =>
+          ({ role := r, content := content, reasoningContent := reasoning, segments := segs, toolCallsXml := tcXml },
+           imgs, afterObj)
       | _ => return none
     return none
   | _ => return none
 
-/-- Extract `[{"role":"...","content":"..."}]` from an OpenAI chat request JSON body,
-    scanning top-level object keys with full quote/escape/nesting awareness. -/
-def parseChatMessagesJson (body : String) : List ChatMessage := Id.run do
+private def parseRawJsonArrayItems (arrStart : List Char) : Option (List String × List Char) := Id.run do
+  let mut cs := skipWsChars arrStart
+  match cs with
+  | ']' :: afterEmpty => return some ([], afterEmpty)
+  | _ => pure ()
+  let mut items : Array String := #[]
+  let mut fuel := cs.length + 1
+  while fuel > 0 do
+    fuel := fuel - 1
+    let some (rawItem, afterElem) := takeJsonValueRaw cs | return none
+    items := items.push rawItem
+    match skipWsChars afterElem with
+    | ',' :: nextElem => cs := nextElem
+    | ']' :: afterArr => return some (items.toList, afterArr)
+    | _ => return none
+  return none
+
+/-- Extract `(messages, imageUrlsInOrder, rawToolSchemas)` from an OpenAI chat request JSON body. -/
+def parseChatRequestFullJson (body : String) : List ChatMessage × List String × List String := Id.run do
+  let mut msgs : Array ChatMessage := #[]
+  let mut imgs : Array String := #[]
+  let mut tools : List String := []
   match skipWsChars body.toList with
   | '{' :: rest0 =>
     let mut cs := skipWsChars rest0
@@ -719,42 +1126,195 @@ def parseChatMessagesJson (body : String) : List ChatMessage := Id.run do
       fuel := fuel - 1
       cs := skipWsChars cs
       match cs with
-      | '}' :: _ => return []
+      | '}' :: _ => return (msgs.toList, imgs.toList, tools)
       | '\"' :: keyBody =>
-        let some (key, afterKey) := parseJsonStringBody keyBody [] | return []
-        let ':' :: afterColon := skipWsChars afterKey | return []
+        let some (key, afterKey) := parseJsonStringBody keyBody [] | return (msgs.toList, imgs.toList, tools)
+        let ':' :: afterColon := skipWsChars afterKey | return (msgs.toList, imgs.toList, tools)
         let valStart := skipWsChars afterColon
         if key == "messages" then
-          let '[' :: arrStart := valStart | return []
+          let '[' :: arrStart := valStart | return (msgs.toList, imgs.toList, tools)
           let mut arrCs := skipWsChars arrStart
+          let mut arrDone := false
           match arrCs with
-          | ']' :: _ => return []
+          | ']' :: afterEmpty =>
+            cs := afterEmpty
+            arrDone := true
           | _ => pure ()
-          let mut msgs : Array ChatMessage := #[]
           let mut arrFuel := arrCs.length + 1
-          while arrFuel > 0 do
+          while !arrDone && arrFuel > 0 do
             arrFuel := arrFuel - 1
             match parseOneChatMessageObj arrCs with
-            | some (m, afterMsg) =>
+            | some (m, mImgs, afterMsg) =>
               msgs := msgs.push m
+              for u in mImgs do imgs := imgs.push u
               match skipWsChars afterMsg with
               | ',' :: nextElem => arrCs := nextElem
-              | ']' :: _ => return msgs.toList
-              | _ => return msgs.toList
+              | ']' :: afterArr => cs := afterArr; arrDone := true
+              | _ => return (msgs.toList, imgs.toList, tools)
             | none =>
-              let some afterElem := skipJsonValue arrCs | return msgs.toList
+              let some afterElem := skipJsonValue arrCs | return (msgs.toList, imgs.toList, tools)
               match skipWsChars afterElem with
               | ',' :: nextElem => arrCs := nextElem
-              | ']' :: _ => return msgs.toList
-              | _ => return msgs.toList
-          return msgs.toList
+              | ']' :: afterArr => cs := afterArr; arrDone := true
+              | _ => return (msgs.toList, imgs.toList, tools)
+        else if key == "tools" then
+          match valStart with
+          | '[' :: tStart =>
+            let some (tItems, afterTools) := parseRawJsonArrayItems tStart | return (msgs.toList, imgs.toList, tools)
+            tools := tItems
+            cs := afterTools
+          | _ =>
+            let some afterVal := skipJsonValue valStart | return (msgs.toList, imgs.toList, tools)
+            cs := afterVal
         else
-          let some afterVal := skipJsonValue valStart | return []
-          match skipWsChars afterVal with
-          | ',' :: nextKey => cs := nextKey
-          | _ => return []
-      | _ => return []
-    return []
-  | _ => return []
+          let some afterVal := skipJsonValue valStart | return (msgs.toList, imgs.toList, tools)
+          cs := afterVal
+        match skipWsChars cs with
+        | ',' :: nextKey => cs := nextKey
+        | '}' :: _ => return (msgs.toList, imgs.toList, tools)
+        | _ => return (msgs.toList, imgs.toList, tools)
+      | _ => return (msgs.toList, imgs.toList, tools)
+    return (msgs.toList, imgs.toList, tools)
+  | _ => return ([], [], [])
+
+/-- Extract `[{"role":"...","content":"..."}]` from an OpenAI chat request JSON body,
+    scanning top-level object keys with full quote/escape/nesting awareness. -/
+def parseChatMessagesJson (body : String) : List ChatMessage :=
+  (parseChatRequestFullJson body).1
+
+/-- Structured assistant output decoded from Qwen4 `<think>...</think>` and `<tool_call>...</tool_call>` control IDs. -/
+structure ParsedAssistantResponse where
+  reasoning? : Option String := none
+  content    : String := ""
+  /-- `(functionName, argumentsJsonObjectString)` pairs. -/
+  toolCalls  : List (String × String) := []
+  deriving Repr, Inhabited
+
+private def escapeJsonStrLocal (s : String) : String := Id.run do
+  let mut out := ""
+  for c in s.toList do
+    if c == '\"' then out := out ++ "\\\""
+    else if c == '\\' then out := out ++ "\\\\"
+    else if c == '\n' then out := out ++ "\\n"
+    else if c == '\r' then out := out ++ "\\r"
+    else if c == '\t' then out := out ++ "\\t"
+    else out := out.push c
+  return out
+
+private def isValidJsonNumber (s : String) : Bool := Id.run do
+  let cs0 := s.toList
+  let cs1 := match cs0 with | '-' :: r => r | r => r
+  if cs1.isEmpty then return false
+  let mut cs := cs1
+  let mut intDigits := 0
+  while !cs.isEmpty && '0' ≤ cs.head! && cs.head! ≤ '9' do
+    intDigits := intDigits + 1
+    cs := cs.tail!
+  if intDigits == 0 then return false
+  if intDigits > 1 && cs1.head! == '0' then return false
+  if !cs.isEmpty && cs.head! == '.' then
+    cs := cs.tail!
+    let mut fracDigits := 0
+    while !cs.isEmpty && '0' ≤ cs.head! && cs.head! ≤ '9' do
+      fracDigits := fracDigits + 1
+      cs := cs.tail!
+    if fracDigits == 0 then return false
+  if !cs.isEmpty && (cs.head! == 'e' || cs.head! == 'E') then
+    cs := cs.tail!
+    if !cs.isEmpty && (cs.head! == '+' || cs.head! == '-') then
+      cs := cs.tail!
+    let mut expDigits := 0
+    while !cs.isEmpty && '0' ≤ cs.head! && cs.head! ≤ '9' do
+      expDigits := expDigits + 1
+      cs := cs.tail!
+    if expDigits == 0 then return false
+  return cs.isEmpty
+
+private def isValidJsonLiteral (s : String) : Bool :=
+  let t := s.trimAscii.toString
+  if t.isEmpty then false
+  else if t == "true" || t == "false" || t == "null" then true
+  else if t.startsWith "{" || t.startsWith "[" || t.startsWith "\"" then
+    match skipJsonValue t.toList with
+    | some rest => (skipWsChars rest).isEmpty
+    | none => false
+  else isValidJsonNumber t
+
+/-- Parse Qwen4 `<function=NAME>\n<parameter=KEY>\nVAL\n</parameter>\n</function>` inner markup
+    into `(NAME, "{\"KEY\":...}")`. -/
+def parseQwen4ToolXmlBlock (raw : String) : Option (String × String) := Id.run do
+  let parts := raw.splitOn "<function="
+  let _ :: afterFn :: _ := parts | return none
+  let fnSplit := afterFn.splitOn ">"
+  let fnNameRaw :: bodyRest := fnSplit | return none
+  let fnName := fnNameRaw.trimAscii.toString
+  if fnName.isEmpty then return none
+  let body := (String.intercalate ">" bodyRest).splitOn "</function>" |>.headD ""
+  let paramChunks := body.splitOn "<parameter="
+  let mut kvPairs : Array String := #[]
+  for chunk in paramChunks.drop 1 do
+    let kSplit := chunk.splitOn ">"
+    match kSplit with
+    | kRaw :: vRest =>
+      let k := kRaw.trimAscii.toString
+      let vFull := (String.intercalate ">" vRest).splitOn "</parameter>" |>.headD ""
+      let mut v := vFull
+      if v.startsWith "\r\n" then v := (v.drop 2).toString
+      else if v.startsWith "\n" then v := (v.drop 1).toString
+      if v.endsWith "\r\n" then v := (v.dropEnd 2).toString
+      else if v.endsWith "\n" then v := (v.dropEnd 1).toString
+      let vJson := if isValidJsonLiteral v then v.trimAscii.toString else "\"" ++ escapeJsonStrLocal v ++ "\""
+      kvPairs := kvPairs.push ("\"" ++ escapeJsonStrLocal k ++ "\":" ++ vJson)
+    | [] => pure ()
+  return some (fnName, "{" ++ String.intercalate "," kvPairs.toList ++ "}")
+
+/-- Split generated assistant tokens (`thinkPrefilled = true` when prompt ended with `<think>`)
+    into `reasoning_content`, visible `content`, and structured `tool_calls`. -/
+def parseAssistantResponseTokens (tok : Qwen4Tokenizer) (tokens : List Nat)
+    (thinkPrefilled : Bool := false) : ParsedAssistantResponse := Id.run do
+  let valid := (truncateAtStopToken tok tokens).toArray.map (·.toUInt32)
+  let n := valid.size
+  let mut idx := 0
+  let mut reasoning? : Option String := none
+  if thinkPrefilled || (n > 0 && valid[0]! == qwen4ThinkOId) then
+    let startR := if n > 0 && valid[0]! == qwen4ThinkOId then 1 else 0
+    let mut closeIdx? : Option Nat := none
+    for i in [startR:n] do
+      if closeIdx?.isNone && valid[i]! == qwen4ThinkCId then
+        closeIdx? := some i
+    match closeIdx? with
+    | some ci =>
+      if thinkPrefilled && ci == startR then
+        -- Empty think block (`reasoning_effort = off` prefilled `</think>` or immediate `</think>`)
+        reasoning? := none
+      else
+        reasoning? := some (decodeIds tok (valid.extract startR ci) true)
+      idx := ci + 1
+    | none =>
+      if thinkPrefilled then
+        -- Budget exhausted inside `<think>` before `</think>`: expose partial reasoning cleanly
+        reasoning? := some (decodeIds tok (valid.extract startR n) true)
+        idx := n
+  let mut firstTc := n
+  for i in [idx:n] do
+    if firstTc == n && valid[i]! == qwen4ToolCallOId then
+      firstTc := i
+  let contentRaw := decodeIds tok (valid.extract idx firstTc) true
+  let content := if reasoning?.isSome && contentRaw.startsWith "\n" then (contentRaw.drop 1).toString else contentRaw
+  let mut toolCalls : Array (String × String) := #[]
+  let mut p := firstTc
+  while p < n do
+    if valid[p]! == qwen4ToolCallOId then
+      let mut closeTc := n
+      for j in [p + 1 : n] do
+        if closeTc == n && valid[j]! == qwen4ToolCallCId then
+          closeTc := j
+      let inner := decodeIds tok (valid.extract (p + 1) closeTc) true
+      if let some tc := parseQwen4ToolXmlBlock inner then
+        toolCalls := toolCalls.push tc
+      p := closeTc + 1
+    else
+      p := p + 1
+  return { reasoning?, content, toolCalls := toolCalls.toList }
 
 end LeanInfer.Host

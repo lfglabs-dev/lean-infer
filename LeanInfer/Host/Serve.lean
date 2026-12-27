@@ -25,7 +25,12 @@ open LeanSys.Posix
 
 def serveModelId : String := "qwen4-35b-a3b-linfer"
 
-def serveAliases : List String := ["qwen4-35b-a3b", "qwen4-35b-a3b-engram"]
+def serveAliases : List String :=
+  [ "qwen4-35b-a3b"
+  , "qwen4-35b-a3b-engram"
+  , "qwen4-35b-a3b-heretic-v3"
+  , "qwen4-35b-a3b-uncensored-heretic-v3"
+  , "qwen3.8-flash-next" ]
 
 /-- Loopback next token. Same recurrence the CPU MTP oracle uses. -/
 def loopbackNext (history : List Nat) : Nat :=
@@ -170,46 +175,195 @@ def jsonStreamFlag (body : String) : Bool :=
   let compact := stripJsonWs body
   (compact.splitOn "\"stream\":true").length > 1
 
-/-- `false` only when `"enable_thinking":false` is explicitly requested. -/
+/-- `true` when `"include_usage":true` is requested inside `stream_options`. -/
+def jsonIncludeUsageFlag (body : String) : Bool :=
+  let compact := stripJsonWs body
+  (compact.splitOn "\"include_usage\":true").length > 1
+
+/-- `false` only when `"enable_thinking":false` or `"reasoning_effort":"off"` / `"none"` is requested. -/
 def jsonThinkingFlag (body : String) : Bool :=
   let compact := stripJsonWs body
-  (compact.splitOn "\"enable_thinking\":false").length ≤ 1
+  (compact.splitOn "\"enable_thinking\":false").length ≤ 1 &&
+  (compact.splitOn "\"reasoning_effort\":\"off\"").length ≤ 1 &&
+  (compact.splitOn "\"reasoning_effort\":\"none\"").length ≤ 1
 
-/-- Value of the first `"max_tokens":N` field, or `default`. -/
+/-- Extract effective Qwen4 `reasoning_effort` (`"xhigh" | "high" | "low" | "off"`). -/
+def jsonReasoningEffort (body : String) : String :=
+  if !jsonThinkingFlag body then "off"
+  else
+    let compact := stripJsonWs body
+    if (compact.splitOn "\"reasoning_effort\":\"xhigh\"").length > 1 ||
+       (compact.splitOn "\"reasoning_effort\":\"max\"").length > 1 then "xhigh"
+    else if (compact.splitOn "\"reasoning_effort\":\"low\"").length > 1 ||
+            (compact.splitOn "\"reasoning_effort\":\"minimal\"").length > 1 then "low"
+    else if (compact.splitOn "\"reasoning_effort\":\"medium\"").length > 1 ||
+            (compact.splitOn "\"reasoning_effort\":\"high\"").length > 1 then "high"
+    else "high"
+
+/-- Value of the first `"max_tokens":N` or `"max_completion_tokens":N` field, or `default`. -/
 def jsonMaxTokens (body : String) (default : Nat) : Nat := Id.run do
   let compact := stripJsonWs body
-  let key := "\"max_tokens\":"
-  let parts := compact.splitOn key
-  match parts with
+  for key in ["\"max_completion_tokens\":", "\"max_tokens\":"] do
+    let parts := compact.splitOn key
+    match parts with
+    | _ :: rest :: _ =>
+      let digits := (rest.takeWhile fun c => '0' ≤ c && c ≤ '9')
+      if let some n := digits.toNat? then
+        return n
+    | _ => pure ()
+  return default
+
+private def parseAsciiFloat? (s : String) : Option Float := Id.run do
+  if s.isEmpty then return none
+  let mut cs := s.toList
+  let mut neg := false
+  match cs with
+  | '-' :: rest => neg := true; cs := rest
+  | '+' :: rest => cs := rest
+  | _ => pure ()
+  let mut intPart : Nat := 0
+  let mut hasDigits := false
+  while !cs.isEmpty && '0' ≤ cs.head! && cs.head! ≤ '9' do
+    intPart := intPart * 10 + (cs.head!.toNat - '0'.toNat)
+    hasDigits := true
+    cs := cs.tail!
+  let mut frac : Float := 0.0
+  let mut scale : Float := 0.1
+  if !cs.isEmpty && cs.head! == '.' then
+    cs := cs.tail!
+    while !cs.isEmpty && '0' ≤ cs.head! && cs.head! ≤ '9' do
+      frac := frac + Float.ofNat (cs.head!.toNat - '0'.toNat) * scale
+      scale := scale * 0.1
+      hasDigits := true
+      cs := cs.tail!
+  if !hasDigits then return none
+  let val := Float.ofNat intPart + frac
+  return some (if neg then -val else val)
+
+private def jsonFloatField (compact key : String) (default : Float) : Float :=
+  match compact.splitOn key with
   | _ :: rest :: _ =>
-    let digits := (rest.takeWhile fun c => '0' ≤ c && c ≤ '9')
-    match digits.toNat? with
-    | some n => n
-    | none => default
+    let tok := (rest.takeWhile fun c => ('0' ≤ c && c ≤ '9') || c == '.' || c == '-' || c == '+').toString
+    (parseAsciiFloat? tok).getD default
   | _ => default
+
+private def jsonNatField (compact key : String) (default : Nat) : Nat :=
+  match compact.splitOn key with
+  | _ :: rest :: _ =>
+    let tok := rest.takeWhile fun c => '0' ≤ c && c ≤ '9'
+    tok.toNat?.getD default
+  | _ => default
+
+def parseSamplingParamsJson (body : String) : Qwen4Runtime.SamplingParams :=
+  let compact := stripJsonWs body
+  let temp := jsonFloatField compact "\"temperature\":" 0.0
+  let topP := jsonFloatField compact "\"top_p\":" 1.0
+  let topK := jsonNatField compact "\"top_k\":" 0
+  let pres := jsonFloatField compact "\"presence_penalty\":" 0.0
+  let freq := jsonFloatField compact "\"frequency_penalty\":" 0.0
+  let seedNat := jsonNatField compact "\"seed\":" 0
+  { temperature      := if temp < 0.0 then 0.0 else temp
+    topP             := if topP ≤ 0.0 || topP > 1.0 then 1.0 else topP
+    topK             := topK
+    presencePenalty  := pres
+    frequencyPenalty := freq
+    seed             := seedNat.toUInt64 }
 
 /-- Tokens requested for one loopback completion (capped at 32). -/
 def requestedTokens (body : String) : Nat :=
   let n := jsonMaxTokens body 8
   if n == 0 then 1 else min n 32
 
-/-- Tokens requested when a real `.linfer` model is loaded (capped at 4096, default 64). -/
+/-- Tokens requested when a real `.linfer` model is loaded (capped at 32768, default 256). -/
 def requestedRuntimeTokens (body : String) : Nat :=
-  let n := jsonMaxTokens body 64
-  if n == 0 then 1 else min n 4096
+  let n := jsonMaxTokens body 256
+  if n == 0 then 1 else min n 32768
+
+private def pushU32LE (ba : ByteArray) (v : UInt32) : ByteArray :=
+  ba |>.push v.toUInt8
+     |>.push (v >>> 8).toUInt8
+     |>.push (v >>> 16).toUInt8
+     |>.push (v >>> 24).toUInt8
+
+/-- Resolve `image_url` entries (`data:image/...;base64,...`, `file://...`, local path, or `http(s)://...`)
+    into the length-prefixed `imagesBlob` consumed by `residentPrefillMm`. -/
+def resolveImagesBlob (urls : List String) : IO ByteArray := do
+  if urls.isEmpty then return ByteArray.empty
+  let mut out := pushU32LE ByteArray.empty urls.length.toUInt32
+  for u in urls do
+    let trimmed := u.trimAscii.toString
+    let imgBytes ←
+      if trimmed.startsWith "data:" then
+        match trimmed.splitOn ";base64," with
+        | _ :: b64 :: tail =>
+          let payload := String.intercalate ";base64," (b64 :: tail)
+          match decodeBase64Flex? payload with
+          | some ba => pure ba
+          | none => throw (IO.userError "invalid base64 data URI in image_url")
+        | _ => throw (IO.userError "unsupported data URI in image_url (expected ;base64,)")
+      else if trimmed.startsWith "http://" || trimmed.startsWith "https://" then
+        let tmpPath := s!"/tmp/linfer_img_{← IO.monoNanosNow}.bin"
+        try
+          let res ← IO.Process.output {
+            cmd := "/usr/bin/curl"
+            args := #["-fsSL", "--max-time", "15", "-o", tmpPath, trimmed]
+          }
+          if res.exitCode != 0 then
+            throw (IO.userError s!"failed to fetch image_url ({res.exitCode})")
+          IO.FS.readBinFile tmpPath
+        finally
+          try IO.FS.removeFile tmpPath catch _ => pure ()
+      else if trimmed.startsWith "file://" then
+        IO.FS.readBinFile (trimmed.drop 7).toString
+      else if trimmed.startsWith "/" then
+        IO.FS.readBinFile trimmed
+      else
+        match decodeBase64Flex? trimmed with
+        | some ba => pure ba
+        | none => throw (IO.userError "unrecognized image_url scheme")
+    if imgBytes.isEmpty then
+      throw (IO.userError "empty image payload")
+    out := pushU32LE out imgBytes.size.toUInt32
+    out := out ++ imgBytes
+  return out
+
+def maxServeBodyBytes : Nat := 67108864 -- 64 MiB (multimodal base64 images, 64k+ tool contexts, audio uploads)
 
 def completionTextJson (text : String) : String :=
   "{\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion\",\"model\":\"" ++ serveModelId ++
     "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" ++
     jsonEscape text ++ "\"},\"finish_reason\":\"stop\"}]}"
 
-def completionTextWithStatsJson (text : String) (st : Qwen4Runtime.RuntimeGenStats) : String :=
+private def formatToolCallsJson (tcs : List (String × String)) : String := Id.run do
+  let mut items : Array String := #[]
+  let mut idx := 0
+  for (fnName, argsJson) in tcs do
+    items := items.push (
+      "{\"id\":\"call_" ++ toString idx ++ "\",\"type\":\"function\",\"function\":{\"name\":\"" ++
+      jsonEscape fnName ++ "\",\"arguments\":\"" ++ jsonEscape argsJson ++ "\"}}")
+    idx := idx + 1
+  return "[" ++ joinComma items.toList ++ "]"
+
+def completionParsedWithStatsJson (parsed : ParsedAssistantResponse) (st : Qwen4Runtime.RuntimeGenStats)
+    (maxNewTokens : Nat) : String :=
   let preMs := max st.prefillMs 1
   let decTenths := Qwen4Runtime.decodeRateTenths st.emittedTokens st.decodeMs
   let preTenths := (st.promptTokens * 10000) / preMs
+  let hasTools := !parsed.toolCalls.isEmpty
+  let finishReason :=
+    if hasTools then "tool_calls"
+    else if st.emittedTokens ≥ maxNewTokens then "length"
+    else "stop"
+  let reasoningField := match parsed.reasoning? with
+    | some r => ",\"reasoning_content\":\"" ++ jsonEscape r ++ "\""
+    | none => ""
+  let toolsField := if hasTools then ",\"tool_calls\":" ++ formatToolCallsJson parsed.toolCalls else ""
+  let contentField :=
+    if hasTools && parsed.content.isEmpty then "\"content\":null"
+    else "\"content\":\"" ++ jsonEscape parsed.content ++ "\""
   "{\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion\",\"model\":\"" ++ serveModelId ++
-    "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" ++
-    jsonEscape text ++ "\"},\"finish_reason\":\"stop\"}]," ++
+    "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\"," ++ contentField ++
+    reasoningField ++ toolsField ++ "},\"finish_reason\":\"" ++ finishReason ++ "\"}]," ++
     "\"usage\":{\"prompt_tokens\":" ++ toString st.promptTokens ++
     ",\"completion_tokens\":" ++ toString st.emittedTokens ++
     ",\"total_tokens\":" ++ toString (st.promptTokens + st.emittedTokens) ++ "}," ++
@@ -221,6 +375,9 @@ def completionTextWithStatsJson (text : String) (st : Qwen4Runtime.RuntimeGenSta
     ",\"mtp_drafted\":" ++ toString st.mtpDrafted ++
     ",\"mtp_accepted\":" ++ toString st.mtpAccepted ++ "}}"
 
+def completionTextWithStatsJson (text : String) (st : Qwen4Runtime.RuntimeGenStats) : String :=
+  completionParsedWithStatsJson { content := text } st (st.emittedTokens + 1)
+
 def completionJson (tokens : List Nat) : String :=
   completionTextJson (natListJson tokens)
 
@@ -229,6 +386,33 @@ def sseTextChunk (piece : String) (finish : Bool) : String :=
   "data: {\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++
     serveModelId ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" ++
     jsonEscape piece ++ "\"}" ++ finishField ++ "}]}\n\n"
+
+def sseReasoningChunk (piece : String) : String :=
+  "data: {\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++
+    serveModelId ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"" ++
+    jsonEscape piece ++ "\"},\"finish_reason\":null}]}\n\n"
+
+def sseRoleChunk : String :=
+  "data: {\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++
+    serveModelId ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n"
+
+def sseToolCallChunk (idx : Nat) (fnName argsJson : String) : String :=
+  "data: {\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++
+    serveModelId ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" ++
+    toString idx ++ ",\"id\":\"call_" ++ toString idx ++
+    "\",\"type\":\"function\",\"function\":{\"name\":\"" ++ jsonEscape fnName ++
+    "\",\"arguments\":\"" ++ jsonEscape argsJson ++ "\"}}]},\"finish_reason\":null}]}\n\n"
+
+def sseFinishChunk (reason : String) : String :=
+  "data: {\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++
+    serveModelId ++ "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" ++
+    jsonEscape reason ++ "\"}]}\n\n"
+
+def sseUsageChunk (st : Qwen4Runtime.RuntimeGenStats) : String :=
+  "data: {\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++
+    serveModelId ++ "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" ++ toString st.promptTokens ++
+    ",\"completion_tokens\":" ++ toString st.emittedTokens ++
+    ",\"total_tokens\":" ++ toString (st.promptTokens + st.emittedTokens) ++ "}}\n\n"
 
 def sseChunk (tokens : List Nat) (finish : Bool) : String :=
   sseTextChunk (natListJson tokens) finish
@@ -301,22 +485,26 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
   if req.method == "GET" && req.path == "/v1/models" then
     return HttpResponse.json 200 modelsJson
   if req.method == "POST" && req.path == "/v1/chat/completions" then
-    if body.utf8ByteSize > 262144 then
+    if req.bodySlice.len > maxServeBodyBytes then
       return HttpResponse.json 413 (errorJson "request body too large")
     let trimmed := body.trimAscii.toString
     if trimmed.isEmpty || !trimmed.startsWith "{" || !trimmed.endsWith "}" then
       return HttpResponse.json 400 (errorJson "malformed body")
     match state.runtime with
     | some rt =>
-      let promptIds : Array UInt32 := match state.tokenizer with
+      let effort := jsonReasoningEffort body
+      let thinkPrefilled := effort != "off"
+      let (promptIds, imgUrls) : Array UInt32 × List String := match state.tokenizer with
         | some tok =>
-          let msgs := parseChatMessagesJson body
-          encodeChatMessages tok msgs true (if jsonThinkingFlag body then "high" else "off")
+          let (msgs, urls, tools) := parseChatRequestFullJson body
+          (encodeChatMessagesFull tok msgs true effort tools, urls)
         | none =>
-          #[rt.dims.eosTokenId.toUInt32]
+          (#[rt.dims.eosTokenId.toUInt32], [])
+      let imagesBlob ← resolveImagesBlob imgUrls
+      let sampling := parseSamplingParamsJson body
       let maxNew := requestedRuntimeTokens body
       let (tokens, stats) ← try
-        rt.generateTokens promptIds maxNew state.mtpWidth state.tokenizer 64 8 true
+        rt.generateTokensStream promptIds maxNew state.mtpWidth state.tokenizer 64 8 true imagesBlob sampling none
       catch e =>
         telemetrySet 0 0 0
         throw e
@@ -325,8 +513,8 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
         if jsonStreamFlag body then
           return { status := 200, contentType := "text/event-stream", body := sseDecodedBody tok tokens |>.toUTF8 }
         else
-          let text := decodeIds tok (tokens.toArray.map (·.toUInt32)) true
-          return HttpResponse.json 200 (completionTextWithStatsJson text stats)
+          let parsed := parseAssistantResponseTokens tok tokens thinkPrefilled
+          return HttpResponse.json 200 (completionParsedWithStatsJson parsed stats maxNew)
       | none =>
         if jsonStreamFlag body then
           return { status := 200, contentType := "text/event-stream", body := sseBody tokens |>.toUTF8 }
@@ -341,8 +529,8 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
         else
           return HttpResponse.json 200 (completionJson tokens)
       | some tok =>
-        let msgs := parseChatMessagesJson body
-        let promptIds := encodeChatMessages tok msgs true (if jsonThinkingFlag body then "high" else "off")
+        let (msgs, _, tools) := parseChatRequestFullJson body
+        let promptIds := encodeChatMessagesFull tok msgs true (jsonReasoningEffort body) tools
         let tokens := decodeTokensSeeded promptIds state.mtpWidth (requestedTokens body) (some tok)
         if jsonStreamFlag body then
           return { status := 200, contentType := "text/event-stream", body := sseDecodedBody tok tokens |>.toUTF8 }
@@ -363,18 +551,278 @@ def serveRoutes (state : ServeState) : Array RouteEntry :=
 def dispatchServe (state : ServeState) (req : HttpRequest) : IO HttpResponse :=
   dispatchRoutes (serveRoutes state) req
 
+private def parseHexAscii? (s : String) : Option Nat := Id.run do
+  let bytes := (s.splitOn ";" |>.headD "").trimAscii.toString.toUTF8
+  if bytes.isEmpty then return none
+  let mut acc : Nat := 0
+  for i in [:bytes.size] do
+    let b := bytes.get! i
+    let d? :=
+      if 48 ≤ b && b ≤ 57 then some (b.toNat - 48)
+      else if 97 ≤ b && b ≤ 102 then some (b.toNat - 87)
+      else if 65 ≤ b && b ≤ 70 then some (b.toNat - 55)
+      else none
+    let some d := d? | return none
+    acc := acc * 16 + d
+  return some acc
+
+private def findCrLf? (ba : ByteArray) (start : Nat) : Option Nat := Id.run do
+  if start + 1 ≥ ba.size then return none
+  for i in [start : ba.size - 1] do
+    if ba.get! i == 13 && ba.get! (i + 1) == 10 then
+      return some i
+  return none
+
+/-- Bounded 64 MiB HTTP/1.1 request reader supporting `Content-Length` and `Transfer-Encoding: chunked`. -/
+def readLargeHttpRequestFromFd (fd : Fd) (expectedBearer? : Option String := none) :
+    IO (Except String HttpRequest) := do
+  let mut buf ← readStreamChunk fd 65536
+  if buf.isEmpty then
+    return .error "empty_socket_read"
+  let mut tries := 0
+  while (findHeaderEnd? buf).isNone && tries < 32 && buf.size < 65536 do
+    let more ← readStreamChunk fd 16384
+    if more.isEmpty then break
+    buf := buf ++ more
+    tries := tries + 1
+  let some bodyStart := findHeaderEnd? buf
+    | return .error "missing_header_terminator"
+  let headStr := String.fromUTF8Lossy (buf.extract 0 (bodyStart - 4))
+  let lines := headStr.splitOn "\r\n"
+  let reqLine :: hdrLines := lines
+    | return .error "empty_request_line"
+  let parts := reqLine.trimAscii.toString.splitOn " "
+  let (method, rawPath) ← match parts with
+    | m :: p :: _ => pure (m.trimAscii.toString, p.trimAscii.toString)
+    | _ => return .error "malformed_request_line"
+  let path := rawPath.splitOn "?" |>.headD rawPath
+  if method != "GET" && method != "POST" then
+    return .error s!"unsupported_method:{method}"
+  let mut headers : Array (String × String) := #[]
+  let mut contentLen : Nat := 0
+  let mut isChunked := false
+  let mut authBearer : Option String := none
+  for ln in hdrLines do
+    let t := ln.trimAscii.toString
+    if !t.isEmpty then
+      match t.splitOn ":" with
+      | k :: rest =>
+        let kTrim := k.trimAscii.toString
+        let vTrim := (String.intercalate ":" rest).trimAscii.toString
+        headers := headers.push (kTrim, vTrim)
+        if asciiEqIgnoreCase kTrim "content-length" then
+          contentLen := parseNatAscii vTrim
+        else if asciiEqIgnoreCase kTrim "transfer-encoding" then
+          if (vTrim.toLower.splitOn "chunked").length > 1 then isChunked := true
+        else if asciiEqIgnoreCase kTrim "authorization" then
+          if vTrim.startsWith "Bearer " then
+            authBearer := some (vTrim.drop 7).trimAscii.toString
+      | [] => pure ()
+  if headers.size > 64 then
+    return .error "too_many_headers"
+  if let some reqTok := expectedBearer? then
+    if authBearer != some reqTok then
+      return .error "unauthorized_bearer_token"
+  if isChunked then
+    let mut rawBody := buf.extract bodyStart buf.size
+    let mut decoded := ByteArray.empty
+    let mut pos := 0
+    let mut done := false
+    let mut chunkSafety := 0
+    while !done && chunkSafety < 131072 do
+      chunkSafety := chunkSafety + 1
+      while (findCrLf? rawBody pos).isNone do
+        let more ← readStreamChunk fd 65536
+        if more.isEmpty then return .error "truncated_chunked_header"
+        rawBody := rawBody ++ more
+      let some lineEnd := findCrLf? rawBody pos
+        | return .error "truncated_chunked_header"
+      let szLine := String.fromUTF8Lossy (rawBody.extract pos lineEnd)
+      let some csz := parseHexAscii? szLine
+        | return .error "invalid_chunk_size"
+      pos := lineEnd + 2
+      if csz == 0 then
+        done := true
+      else
+        if decoded.size + csz > maxServeBodyBytes then
+          return .error "payload_too_large"
+        while rawBody.size < pos + csz + 2 do
+          let more ← readStreamChunk fd 65536
+          if more.isEmpty then return .error "truncated_chunk_body"
+          rawBody := rawBody ++ more
+        decoded := decoded ++ rawBody.extract pos (pos + csz)
+        pos := pos + csz + 2
+        if pos > 1048576 then
+          rawBody := rawBody.extract pos rawBody.size
+          pos := 0
+    return .ok {
+      method := method, path := path, headers := headers
+      contentLength := decoded.size, authBearer := authBearer
+      bodySlice := ByteSlice.ofByteArray decoded }
+  else
+    if contentLen > maxServeBodyBytes then
+      return .error "payload_too_large"
+    let mut bodyTries := 0
+    while buf.size - bodyStart < contentLen && bodyTries < 65536 do
+      let rem := contentLen - (buf.size - bodyStart)
+      let chunk ← readStreamChunk fd (Nat.min rem 262144)
+      if chunk.isEmpty then break
+      buf := buf ++ chunk
+      bodyTries := bodyTries + 1
+    if buf.size - bodyStart < contentLen then
+      return .error "content_length_mismatch"
+    let effLen := if method == "GET" && contentLen == 0 then buf.size - bodyStart else contentLen
+    let rootSlice := ByteSlice.ofByteArray buf
+    let some bodySlice := ByteSlice.subSlice? rootSlice bodyStart effLen
+      | return .error "invalid_body_slice"
+    return .ok {
+      method := method, path := path, headers := headers
+      contentLength := effLen, authBearer := authBearer
+      bodySlice := bodySlice }
+
+private structure SseStreamCursor where
+  inThink       : Bool
+  stripLeadNl   : Bool := false
+  inToolCall    : Bool := false
+  pendingUtf8   : ByteArray := ByteArray.empty
+  toolTokens    : Array UInt32 := #[]
+  toolCount     : Nat := 0
+
+/-- Stream `/v1/chat/completions` incrementally over `clientFd`, flushing SSE chunks after every speculative verify step. -/
+private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qwen4Runtime) (body : String) : IO Unit := do
+  let trimmed := body.trimAscii.toString
+  if trimmed.isEmpty || !trimmed.startsWith "{" || !trimmed.endsWith "}" then
+    let resp := HttpResponse.json 400 (errorJson "malformed body")
+    discard <| writeAll clientFd resp.toWireBytes false
+    return
+  let effort := jsonReasoningEffort body
+  let thinkPrefilled := effort != "off"
+  let includeUsage := jsonIncludeUsageFlag body
+  let (promptIds, imgUrls) : Array UInt32 × List String := match state.tokenizer with
+    | some tok =>
+      let (msgs, urls, tools) := parseChatRequestFullJson body
+      (encodeChatMessagesFull tok msgs true effort tools, urls)
+    | none =>
+      (#[rt.dims.eosTokenId.toUInt32], [])
+  let imagesBlob ← try
+    resolveImagesBlob imgUrls
+  catch e =>
+    let resp := HttpResponse.json 400 (errorJson (toString e))
+    discard <| writeAll clientFd resp.toWireBytes false
+    return
+  let sampling := parseSamplingParamsJson body
+  let maxNew := requestedRuntimeTokens body
+  let sseHead :=
+    "HTTP/1.1 200 OK\r\n" ++
+    "Content-Type: text/event-stream; charset=utf-8\r\n" ++
+    "Cache-Control: no-cache\r\n" ++
+    "X-Accel-Buffering: no\r\n" ++
+    "Connection: close\r\n\r\n" ++
+    sseRoleChunk
+  match ← writeAll clientFd sseHead.toUTF8 false with
+  | .error _ => return
+  | .ok _ => pure ()
+  let curRef ← IO.mkRef ({ inThink := thinkPrefilled } : SseStreamCursor)
+  let onStep (stepToks : List Nat) : IO Unit := do
+    match state.tokenizer with
+    | none =>
+      let mut wire := ""
+      for t in stepToks do
+        wire := wire ++ sseChunk [t] false
+      if !wire.isEmpty then
+        discard <| writeAll clientFd wire.toUTF8 false
+    | some tok =>
+      let mut cur ← curRef.get
+      let mut wire := ""
+      let flushPending (c : SseStreamCursor) : (SseStreamCursor × String) :=
+        if c.pendingUtf8.isEmpty then (c, "")
+        else
+          let tail := String.fromUTF8Lossy c.pendingUtf8
+          let chunk :=
+            if tail.isEmpty then ""
+            else if c.inThink then sseReasoningChunk tail
+            else sseTextChunk tail false
+          ({ c with pendingUtf8 := ByteArray.empty }, chunk)
+      for tNat in stepToks do
+        let tid := tNat.toUInt32
+        if !isQwen4StopToken tok tid then
+          if cur.inThink then
+            if tid == qwen4ThinkCId then
+              let (c1, extra) := flushPending cur
+              wire := wire ++ extra
+              cur := { c1 with inThink := false, stripLeadNl := true }
+            else if tid < tok.firstSpecial && tid.toNat < tok.idToBytes.size then
+              cur := { cur with pendingUtf8 := cur.pendingUtf8 ++ tok.idToBytes[tid.toNat]! }
+              let (ready, rem) := splitCompleteUtf8Prefix cur.pendingUtf8
+              cur := { cur with pendingUtf8 := rem }
+              if !ready.isEmpty then
+                let piece := String.fromUTF8Lossy ready
+                if !piece.isEmpty then wire := wire ++ sseReasoningChunk piece
+          else if cur.inToolCall then
+            if tid == qwen4ToolCallCId then
+              let inner := decodeIds tok cur.toolTokens true
+              if let some (fnName, argsJson) := parseQwen4ToolXmlBlock inner then
+                wire := wire ++ sseToolCallChunk cur.toolCount fnName argsJson
+                cur := { cur with inToolCall := false, toolTokens := #[], toolCount := cur.toolCount + 1 }
+              else
+                cur := { cur with inToolCall := false, toolTokens := #[] }
+            else
+              cur := { cur with toolTokens := cur.toolTokens.push tid }
+          else
+            if tid == qwen4ToolCallOId then
+              let (c1, extra) := flushPending cur
+              wire := wire ++ extra
+              cur := { c1 with inToolCall := true, toolTokens := #[] }
+            else if tid < tok.firstSpecial && tid.toNat < tok.idToBytes.size then
+              cur := { cur with pendingUtf8 := cur.pendingUtf8 ++ tok.idToBytes[tid.toNat]! }
+              let (ready, rem) := splitCompleteUtf8Prefix cur.pendingUtf8
+              cur := { cur with pendingUtf8 := rem }
+              if !ready.isEmpty then
+                let mut piece := String.fromUTF8Lossy ready
+                if cur.stripLeadNl && piece.startsWith "\n" then
+                  piece := (piece.drop 1).toString
+                cur := { cur with stripLeadNl := false }
+                if !piece.isEmpty then wire := wire ++ sseTextChunk piece false
+      curRef.set cur
+      if !wire.isEmpty then
+        discard <| writeAll clientFd wire.toUTF8 false
+  try
+    let (_, stats) ← rt.generateTokensStream promptIds maxNew state.mtpWidth state.tokenizer 64 8 true imagesBlob sampling (some onStep)
+    let cur ← curRef.get
+    let mut tailWire := ""
+    if !cur.pendingUtf8.isEmpty then
+      let remTxt := String.fromUTF8Lossy cur.pendingUtf8
+      if !remTxt.isEmpty then
+        tailWire := tailWire ++ (if cur.inThink then sseReasoningChunk remTxt else sseTextChunk remTxt false)
+    let finishReason :=
+      if cur.toolCount > 0 then "tool_calls"
+      else if stats.emittedTokens ≥ maxNew then "length"
+      else "stop"
+    tailWire := tailWire ++ sseFinishChunk finishReason
+    if includeUsage then
+      tailWire := tailWire ++ sseUsageChunk stats
+    tailWire := tailWire ++ "data: [DONE]\n\n"
+    discard <| writeAll clientFd tailWire.toUTF8 false
+  catch e =>
+    telemetrySet 0 0 0
+    let errChunk := "data: " ++ errorJson (toString e) ++ "\n\ndata: [DONE]\n\n"
+    discard <| writeAll clientFd errChunk.toUTF8 false
+
 /-- Daemon accept loop: serves `GET /health` and `GET /v1/models` immediately on the accept thread
-    while running at most `state.parallel` `POST /v1/chat/completions` generations on dedicated background tasks,
-    so live telemetry polling sees `prefilling` / `decoding` transitions without CDSP contention. -/
+    while running at most `state.parallel` `POST` generations on dedicated background tasks,
+    with 64 MiB request support and incremental per-step SSE socket flushing. -/
 private def serveDaemonConcurrent (listenFd : Fd) (state : ServeState) : IO Unit := do
   let mut active : Array (Task (Except IO.Error Unit)) := #[]
   try
     while true do
       match ← tcpAcceptPoll listenFd 1000 with
       | .ok clientFd =>
-        match ← readHttpRequestFromFd clientFd none with
+        match ← readLargeHttpRequestFromFd clientFd none with
         | .error errMsg =>
-          let code := if errMsg == "unauthorized_bearer_token" then 401 else 400
+          let code :=
+            if errMsg == "unauthorized_bearer_token" then 401
+            else if errMsg == "payload_too_large" then 413
+            else 400
           let resp := HttpResponse.json code s!"\{\"ok\":false,\"error\":\"{jsonEscape errMsg}\"}"
           discard <| writeAll clientFd resp.toWireBytes false
           discard <| closeFd clientFd
@@ -386,11 +834,23 @@ private def serveDaemonConcurrent (listenFd : Fd) (state : ServeState) : IO Unit
               active ← active.filterM fun t => return !(← IO.hasFinished t)
             let t ← IO.asTask (prio := .dedicated) do
               try
-                let resp ← try
-                  dispatchServe state req
-                catch e =>
-                  pure (HttpResponse.json 500 (errorJson (toString e)))
-                discard <| writeAll clientFd resp.toWireBytes false
+                let bodyStr := req.bodySlice.toStringLossy
+                match state.runtime with
+                | some rt =>
+                  if req.path == "/v1/chat/completions" && jsonStreamFlag bodyStr then
+                    streamChatCompletionFd clientFd state rt bodyStr
+                  else
+                    let resp ← try
+                      dispatchServe state req
+                    catch e =>
+                      pure (HttpResponse.json 500 (errorJson (toString e)))
+                    discard <| writeAll clientFd resp.toWireBytes false
+                | none =>
+                  let resp ← try
+                    dispatchServe state req
+                  catch e =>
+                    pure (HttpResponse.json 500 (errorJson (toString e)))
+                  discard <| writeAll clientFd resp.toWireBytes false
               finally
                 discard <| closeFd clientFd
             active := active.push t

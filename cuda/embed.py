@@ -10,13 +10,16 @@ import tempfile
 MODULES = [
     ("projection.cu", "f4496ed1ae4f2147ba242ac7fbdaa17db757f47cfab3f07541b2489c3961b311", "linfer_cuda_ptx",
      ["--cuda-gpu-arch=sm_75", "-ffp-contract=off"], [b"linfer_projection", b"linfer_grouped_projection"], None),
-    ("resident.cu", "bf247ec2510d9eee7748a833e0cd247462a5aedf8518d84c1ab8d89df7f47507", "linfer_resident_ptx",
+    ("resident.cu", "318267e5028a0b8a4e8935f1b20db9323d99f6b0d45c296ed25d13170ebbfd6c", "linfer_resident_ptx",
      ["--cuda-gpu-arch=sm_90", "-Xclang", "-target-feature", "-Xclang", "+ptx80", "-ffp-contract=off", "-std=c++17"],
      [b"_Z6k_gemmILi4ELi1EEv4Jobs", b"_Z7k_hpickPKfPKiiPi", b"_Z5k_hupILi4EEvPKfS1_3MatiPfS3_P2QAS5_", b"_Z8k_repackILi7EEvPh",
-      b"_Z9k_gemm_tcILi32EEv4Jobs", b"_Z13k_expertw_tc7PKhmiifPKiPK2QAiPf", b"k_df_select_walk"], None),
+      b"_Z9k_gemm_tcILi32EEv4Jobs", b"_Z13k_expertw_tc7PKhmiifPKiPK2QAiPf", b"k_df_select_walk", b"k_inject_vis"], None),
     ("sm121a.cu", "e1c3b590a81a8d81ed346ab0142c258df2b626943bf9a0474e4bde042c06b040", "linfer_sm121a_ptx",
      ["--cuda-gpu-arch=sm_90", "-Xclang", "-target-feature", "-Xclang", "+ptx80", "-ffp-contract=off", "-std=c++17"],
      [b"k_quant_fp4", b"k_gemm_omma32", b"k_expertw_omma"], (b"9.0", b"sm_121a")),
+    ("vit.cu", "afe7a5fd7a5ecfadb12d58c5f3c5c93e5d4c5b5de5e3ae32a54826d81244d8f8", "linfer_vit_ptx",
+     ["--cuda-gpu-arch=sm_90", "-Xclang", "-target-feature", "-Xclang", "+ptx80", "-ffp-contract=off", "-std=c++17"],
+     [b"k_vit_patch_pos", b"k_vit_ln_bf16", b"k_vit_gemm_bf16", b"k_vit_rope2d", b"k_vit_flash_attn_bf16"], None),
 ]
 
 

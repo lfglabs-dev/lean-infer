@@ -3369,6 +3369,30 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_prefill(b_lean_obj_arg tokens, 
              : g_resident_ops->prefill(g_resident, (const int32_t *)lean_sarray_cptr(tokens), (int)n, mtp != 0, &next);
     return resident_done(rc, lean_box_uint32((uint32_t)next));
 }
+LEAN_EXPORT lean_obj_res linfer_resident_session_prefill_mm(b_lean_obj_arg tokens, b_lean_obj_arg images, uint32_t mtp) {
+    int32_t next = 0, exp_len = 0;
+    resident_lock();
+    if (g_resident) g_resident_ops->clear(g_resident);
+    size_t n = lean_sarray_size(tokens) / 4;
+    size_t ilen = lean_sarray_size(images);
+    int rc = EINVAL;
+    if (g_resident && n && n <= INT_MAX && lean_sarray_size(tokens) % 4 == 0) {
+#ifdef LINFER_ENABLE_CUDA
+        if (g_resident_ops == &cuda_ops) {
+            rc = linfer_resident_prefill_mm((LinferResident *)g_resident, (const int32_t *)lean_sarray_cptr(tokens),
+                                            (int)n, ilen ? lean_sarray_cptr(images) : NULL, ilen, mtp != 0, &next, &exp_len);
+        } else
+#endif
+        if (ilen == 0) {
+            exp_len = (int32_t)n;
+            rc = g_resident_ops->prefill(g_resident, (const int32_t *)lean_sarray_cptr(tokens), (int)n, mtp != 0, &next);
+        } else {
+            rc = ENOTSUP;
+        }
+    }
+    uint64_t packed = ((uint64_t)(uint32_t)exp_len << 32) | (uint64_t)(uint32_t)next;
+    return resident_done(rc, lean_box_uint64(packed));
+}
 LEAN_EXPORT lean_obj_res linfer_resident_session_draft(uint32_t token) { /* low half: token, high half: probability bits */
     int32_t next = 0;
     float prob = 0.f;
@@ -3430,6 +3454,7 @@ static lean_obj_res resident_absent(void) { return linfer_err("built without a r
 LEAN_EXPORT lean_obj_res linfer_resident_session_open(b_lean_obj_arg model, b_lean_obj_arg engram, b_lean_obj_arg rope) { (void)model; (void)engram; (void)rope; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_close(uint32_t tag) { (void)tag; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_prefill(b_lean_obj_arg tokens, uint32_t mtp) { (void)tokens; (void)mtp; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_resident_session_prefill_mm(b_lean_obj_arg tokens, b_lean_obj_arg images, uint32_t mtp) { (void)tokens; (void)images; (void)mtp; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_draft(uint32_t token) { (void)token; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_verify(b_lean_obj_arg tokens, uint32_t logits) { (void)tokens; (void)logits; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_accept(uint32_t n) { (void)n; return resident_absent(); }
