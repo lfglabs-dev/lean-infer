@@ -51,9 +51,9 @@ DEV int dp4_ss1(unsigned x) { int r; asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r
 DEV int dp4_ss(unsigned a, unsigned b, int c) { int r; asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c)); return r; }
 DEV float f16(uint16_t h) { float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h)); return f; }
 DEV unsigned e2m1x4_s8x4(unsigned n) { // 4 E2M1 nibbles in low 4 bits of each byte -> 4 signed int8 (exact 2 * E2M1)
-    unsigned mag = n & 0x07070707u, pos, neg;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pos) : "r"(0x03020100u), "r"(0x0c080604u), "r"(mag));
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(neg) : "r"(0xfdfeff00u), "r"(0xf4f8fafcu), "r"(mag));
+    unsigned mag = n & 0x07070707u, lo16 = (mag | (mag >> 4)) & 0x00ff00ffu, sel = lo16 | (lo16 >> 8), pos, neg;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pos) : "r"(0x03020100u), "r"(0x0c080604u), "r"(sel));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(neg) : "r"(0xfdfeff00u), "r"(0xf4f8fafcu), "r"(sel));
     unsigned m = ((n & 0x08080808u) >> 3) * 0xffu;
     return (pos & ~m) | (neg & m);
 }

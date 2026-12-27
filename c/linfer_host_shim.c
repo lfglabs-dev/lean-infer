@@ -915,7 +915,7 @@ LEAN_EXPORT lean_obj_res linfer_bank_open(b_lean_obj_arg path, uint64_t file_off
     const char *s = lean_string_cstr(path);
     size_t n = strlen(s);
     if (n == 0 || n + 1 != lean_string_size(path)) return linfer_err("invalid bank path", EINVAL);
-    if (file_off % LINFER_PAGE != 0 || byte_len == 0 || byte_len > (16ULL << 30))
+    if (file_off % LINFER_PAGE != 0 || byte_len == 0 || byte_len > (64ULL << 30))
         return linfer_err("invalid bank offset or byte_len", EINVAL);
     int fd = open_uncached(s, O_RDONLY);
     if (fd < 0) return linfer_err("uncached open failed", errno);

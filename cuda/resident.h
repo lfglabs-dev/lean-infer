@@ -229,7 +229,11 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
     RDRIVER(X)
 #undef X
     const char *mc_env = getenv("LINFER_MAX_CONTEXT");
-    int mp = mc_env ? atoi(mc_env) : 8192;
+    int mp = 8192;
+    if (mc_env && *mc_env >= '0' && *mc_env <= '9') {
+        mp = 0;
+        for (const char *p = mc_env; *p >= '0' && *p <= '9' && mp < 100000; ++p) mp = mp * 10 + (*p - '0');
+    }
     if (mp < RMAXPOS) mp = RMAXPOS;
     if (mp > 65536) mp = 65536;
     r->maxpos = mp;
