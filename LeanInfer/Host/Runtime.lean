@@ -1119,7 +1119,7 @@ private def forwardMoe (rt : Qwen4Runtime) (pfx : String) (mTokens : Nat)
   let some dnBh := lookupBankHandle? rt.bankIds tDn.bankId
     | throw (IO.userError s!"Qwen4Runtime: missing bank {tDn.bankId}")
   let fmtTag := quantFormatToTag tGu.fmt
-  if tGu.fmt != tDn.fmt || tGu.hadBlock != tDn.hadBlock || fmtTag > 3 then
+  if tGu.fmt != tDn.fmt || tGu.hadBlock != tDn.hadBlock || (fmtTag > 3 && fmtTag != 7) then
     throw (IO.userError s!"Qwen4Runtime: unsupported expert format mismatch in `{pfx}`")
   let routed ← rt.tic
   let out ← moeRouted guBh tGu.inBankOffset.toUInt64 dnBh tDn.inBankOffset.toUInt64
@@ -1311,30 +1311,187 @@ def decodeRateTenths (emitted elapsedMs : Nat) : Nat :=
 /-- Smallest probability of a whole draft chain that is still worth verifying (`SPEC_CARDS/CUDA_RESIDENT.md`). -/
 private def residentDraftFloor : Float := 0.5
 
-/-- Positions of a resident session (`RMAXPOS` in `cuda/resident.h`, `VMAXPOS` in `vulkan/resident.h`). -/
-private def residentPositions : Nat := 2048
+/-- Positions of a resident session (`LINFER_MAX_CONTEXT` in `cuda/resident.h`, `VMAXPOS` in `vulkan/resident.h`). -/
+private def getResidentPositions : IO Nat := do
+  match ← IO.getEnv "LINFER_RESIDENT" with
+  | some "vulkan" => pure 2048
+  | _ =>
+    match (← IO.getEnv "LINFER_MAX_CONTEXT").bind String.toNat? with
+    | some n => pure (max 2048 (min n 131072))
+    | none => pure 65536
 
-/-- `generateTokens` on the resident session: greedy tokens, drafts accepted by `verifyMtpDraft` alone.
-    When other requests are present (`--parallel`), the chat moves to a slot for good. -/
-private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (promptIds : Array Nat) (maxNewTokens mtpWidth : Nat)
-    (isStop : Nat → Bool) (publish : Nat → Nat → IO Unit) : IO (List Nat × RuntimeGenStats) := do
-  let width := if rt.hasMtp then max 1 (min mtpWidth mtpMaxTreeNodes) else 1
+/-- Sampling parameters for OpenAI `/v1/chat/completions`. Default (`temperature = 0`) is exact greedy. -/
+structure SamplingParams where
+  temperature      : Float := 0.0
+  topP             : Float := 1.0
+  topK             : Nat   := 0
+  presencePenalty  : Float := 0.0
+  frequencyPenalty : Float := 0.0
+  seed             : UInt64 := 0x9E3779B97F4A7C15
+  deriving Repr, Inhabited
+
+namespace SamplingParams
+def isGreedy (sp : SamplingParams) : Bool :=
+  sp.temperature ≤ 1.0e-5 || sp.topK == 1
+end SamplingParams
+
+/-- Fast top-K / top-P / temperature / presence+frequency-penalty sampler over unboxed F32 `logitsBa[byteOff .. byteOff + 4*vocabSize)`. -/
+def sampleFromLogitsBa (logitsBa : ByteArray) (byteOff vocabSize : Nat)
+    (sp : SamplingParams) (seenCounts : Array UInt16) (rng : UInt64) : Nat × UInt64 := Id.run do
+  let kCap :=
+    let rawK := if sp.topK > 0 then min sp.topK 128 else 64
+    max 1 (min rawK vocabSize)
+  let hasPen := sp.presencePenalty != 0.0 || sp.frequencyPenalty != 0.0
+  let mut topVals : Array Float := Array.replicate kCap (-1.0e38)
+  let mut topIds  : Array Nat   := Array.replicate kCap 0
+  let mut minIdx  : Nat := 0
+  let mut minVal  : Float := -1.0e38
+  for v in [:vocabSize] do
+    let o := byteOff + v * 4
+    let bits := (logitsBa.get! o).toUInt32 ||| ((logitsBa.get! (o + 1)).toUInt32 <<< 8) |||
+                ((logitsBa.get! (o + 2)).toUInt32 <<< 16) ||| ((logitsBa.get! (o + 3)).toUInt32 <<< 24)
+    let mut lg := (Float32.ofBits bits).toFloat
+    if hasPen && v < seenCounts.size then
+      let c := seenCounts[v]!
+      if c > 0 then
+        lg := lg - sp.presencePenalty - sp.frequencyPenalty * Float.ofNat c.toNat
+    if lg > minVal then
+      topVals := topVals.set! minIdx lg
+      topIds  := topIds.set! minIdx v
+      let mut mIdx := 0
+      let mut mVal := topVals[0]!
+      for j in [1:kCap] do
+        let vj := topVals[j]!
+        if vj < mVal then
+          mVal := vj
+          mIdx := j
+      minIdx := mIdx
+      minVal := mVal
+  -- Insertion-sort the `kCap` finalists descending (`kCap <= 128`).
+  for i in [1:kCap] do
+    let kv := topVals[i]!
+    let ki := topIds[i]!
+    let mut j := i
+    while j > 0 && topVals[j - 1]! < kv do
+      topVals := topVals.set! j topVals[j - 1]!
+      topIds  := topIds.set! j topIds[j - 1]!
+      j := j - 1
+    topVals := topVals.set! j kv
+    topIds  := topIds.set! j ki
+  if sp.isGreedy then
+    return (topIds[0]!, rng)
+  let invT := 1.0 / (if sp.temperature > 1.0e-5 then sp.temperature else 1.0)
+  let maxLg := topVals[0]!
+  let mut probs : Array Float := Array.mkEmpty kCap
+  let mut pSum : Float := 0.0
+  for i in [:kCap] do
+    let w := if topVals[i]! ≤ -1.0e37 then 0.0 else Float.exp ((topVals[i]! - maxLg) * invT)
+    probs := probs.push w
+    pSum := pSum + w
+  if pSum ≤ 0.0 then
+    return (topIds[0]!, rng)
+  -- Apply top-p nucleus cutoff over normalized descending probabilities.
+  let effTopP := if sp.topP ≤ 0.0 then 1.0 else if sp.topP > 1.0 then 1.0 else sp.topP
+  let mut cum : Float := 0.0
+  let mut keepN : Nat := 0
+  for i in [:kCap] do
+    if keepN == 0 || cum < effTopP then
+      cum := cum + (probs[i]! / pSum)
+      keepN := i + 1
+  let mut keptSum : Float := 0.0
+  for i in [:keepN] do
+    keptSum := keptSum + probs[i]!
+  let rng1 := splitMix64 rng
+  let u01 : Float := (Float.ofNat ((rng1 >>> 11).toNat)) / 9007199254740992.0
+  let target := u01 * keptSum
+  let mut acc : Float := 0.0
+  for i in [:keepN] do
+    acc := acc + probs[i]!
+    if target ≤ acc then
+      return (topIds[i]!, rng1)
+  return (topIds[keepN - 1]!, rng1)
+
+/-- `generateTokens` on the resident session: greedy (`DFlash 2` / `MTP` speculative) or sampled (`temperature` / `top_p` / `top_k`),
+    with optional multimodal `imagesBlob` and incremental per-step `onStep?` streaming callback. -/
+private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (promptIds : Array Nat)
+    (imagesBlob : ByteArray) (maxNewTokens mtpWidth : Nat) (sampling : SamplingParams)
+    (onStep? : Option (List Nat → IO Unit)) (isStop : Nat → Bool)
+    (publish : Nat → Nat → IO Unit) : IO (List Nat × RuntimeGenStats) := do
+  let greedy := sampling.isGreedy
+  let width := if greedy && rt.hasMtp then max 1 (min mtpWidth mtpMaxTreeNodes) else 1
+  let residentPositions ← getResidentPositions
   let t0 ← IO.monoMsNow
-  let crowded := (← residentCrowded 0) != 0
-  let first ← residentPrefill (u32ArrayToByteArray (promptIds.map (·.toUInt32))) (if width > 1 then 1 else 0)
+  if !greedy then
+    -- Sampled decode: prefill `prompt[0..n-1)` (when `n >= 2` and last prompt token is text) so token #0 is sampled from true logits too.
+    let mut rng := if sampling.seed == 0 then (t0.toUInt64 ^^^ 0x9E3779B97F4A7C15) else sampling.seed
+    let mut counts : Array UInt16 := Array.replicate rt.dims.vocabSize 0
+    let bumpCount (cs : Array UInt16) (tid : Nat) : Array UInt16 :=
+      if tid < cs.size then
+        let cur := cs[tid]!
+        cs.set! tid (if cur < 65535 then cur + 1 else cur)
+      else cs
+    let canSplitLast := promptIds.size ≥ 2 && promptIds.back! != qwen4ImagePadId.toNat
+    let mut expPromptLen := promptIds.size
+    let mut firstTok := 0
+    if canSplitLast then
+      let prefixIds := promptIds.extract 0 (promptIds.size - 1)
+      let pk ← residentPrefillMm (u32ArrayToByteArray (prefixIds.map (·.toUInt32))) imagesBlob 0
+      expPromptLen := (pk >>> 32).toNat + 1
+      let lastPromptTok := promptIds.back!.toUInt32
+      let vOut ← residentVerify (u32ArrayToByteArray #[lastPromptTok]) 1
+      residentAccept 1
+      let (s0, rng1) := sampleFromLogitsBa vOut 4 rt.dims.vocabSize sampling counts rng
+      firstTok := s0
+      rng := rng1
+    else
+      let pk ← residentPrefillMm (u32ArrayToByteArray (promptIds.map (·.toUInt32))) imagesBlob 0
+      expPromptLen := (pk >>> 32).toNat
+      firstTok := pk.toUInt32.toNat
+    let t1 ← IO.monoMsNow
+    let stats0 : RuntimeGenStats := {
+      promptTokens := expPromptLen, emittedTokens := 0, prefillMs := t1 - t0
+      decodeMs := 0, mtpSteps := 0, mtpAccepted := 0 }
+    if maxNewTokens == 0 || isStop firstTok then return ([], stats0)
+    counts := bumpCount counts firstTok
+    if let some cb := onStep? then cb [firstTok]
+    let mut emitted : Array Nat := #[firstTok]
+    let mut anchor := firstTok
+    while emitted.size < maxNewTokens && expPromptLen + emitted.size < residentPositions do
+      let vOut ← residentVerify (u32ArrayToByteArray #[anchor.toUInt32]) 1
+      residentAccept 1
+      let (nxt, rngNext) := sampleFromLogitsBa vOut 4 rt.dims.vocabSize sampling counts rng
+      rng := rngNext
+      if isStop nxt then break
+      counts := bumpCount counts nxt
+      emitted := emitted.push nxt
+      anchor := nxt
+      if let some cb := onStep? then cb [nxt]
+      publish emitted.size ((← IO.monoMsNow) - t1)
+    return (emitted.toList, { stats0 with emittedTokens := emitted.size, decodeMs := (← IO.monoMsNow) - t1 })
+
+  let crowded := imagesBlob.isEmpty && ((← residentCrowded 0) != 0)
+  let (expPromptLen, first) ←
+    if imagesBlob.isEmpty then
+      let f ← residentPrefill (u32ArrayToByteArray (promptIds.map (·.toUInt32))) (if width > 1 then 1 else 0)
+      pure (promptIds.size, f)
+    else
+      let pk ← residentPrefillMm (u32ArrayToByteArray (promptIds.map (·.toUInt32))) imagesBlob (if width > 1 then 1 else 0)
+      pure ((pk >>> 32).toNat, pk.toUInt32)
   let t1 ← IO.monoMsNow
   let mut stats : RuntimeGenStats := {
-    promptTokens := promptIds.size, emittedTokens := 0, prefillMs := t1 - t0
+    promptTokens := expPromptLen, emittedTokens := 0, prefillMs := t1 - t0
     decodeMs := 0, mtpSteps := 0, mtpAccepted := 0 }
   if maxNewTokens == 0 || isStop first.toNat then return ([], stats)
+  if let some cb := onStep? then cb [first.toNat]
   let mut emitted : Array Nat := #[first.toNat]
   let mut anchor := first.toNat
   let mut stopped := false
   while !stopped && emitted.size < maxNewTokens do
-    if (← slot?.get).isNone then
+    if imagesBlob.isEmpty && (← slot?.get).isNone then
       if crowded || (← residentCrowded 0) != 0 then slot?.set (some (← residentMove 0))
     -- The anchor sits at position `prompt + emitted - 1`; drafts must fit behind it.
-    let room := residentPositions + 1 - promptIds.size - emitted.size
+    let room := residentPositions + 1 - expPromptLen - emitted.size
+    if expPromptLen + emitted.size ≥ residentPositions then break
     let w := min (min width (maxNewTokens - emitted.size + 1)) (max 1 room)
     let mut chain : Array Nat := #[anchor]
     let mut target : List Nat := []
@@ -1365,32 +1522,39 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
     | some slot => residentKeep slot r.emittedTokens.length.toUInt32
     | none => residentAccept r.emittedTokens.length.toUInt32
     stats := { stats with mtpSteps := stats.mtpSteps + 1, mtpAccepted := stats.mtpAccepted + r.emittedTokens.length - 1 }
+    let mut stepValid : Array Nat := #[]
     for tok in r.emittedTokens do
       if !stopped && emitted.size < maxNewTokens then
         if isStop tok then stopped := true
         else
           emitted := emitted.push tok
+          stepValid := stepValid.push tok
           anchor := tok
+    if !stepValid.isEmpty then
+      if let some cb := onStep? then cb stepValid.toList
     publish emitted.size ((← IO.monoMsNow) - t1)
   return (emitted.toList, { stats with emittedTokens := emitted.size, decodeMs := (← IO.monoMsNow) - t1 })
 
 /-- `residentLoop` as owner of the session; gives back the session or the slot at the end, also after an error. -/
-private def generateResident (rt : Qwen4Runtime) (promptIds : Array Nat) (maxNewTokens mtpWidth : Nat)
+private def generateResident (rt : Qwen4Runtime) (promptIds : Array Nat) (imagesBlob : ByteArray)
+    (maxNewTokens mtpWidth : Nat) (sampling : SamplingParams) (onStep? : Option (List Nat → IO Unit))
     (isStop : Nat → Bool) (publish : Nat → Nat → IO Unit) : IO (List Nat × RuntimeGenStats) := do
   let slot? ← IO.mkRef none
   residentTake 0
   try
-    residentLoop slot? rt promptIds maxNewTokens mtpWidth isStop publish
+    residentLoop slot? rt promptIds imagesBlob maxNewTokens mtpWidth sampling onStep? isStop publish
   finally
     match ← slot?.get with
     | some slot => residentDrop slot
     | none => residentRelease 0
 
-/-- Prefill `promptIds` in `prefillChunk` batches, then decode up to `maxNewTokens` using
-    lossless `blk.40` MTP speculative tree verification (`mtpWidth = 1..8`). -/
-def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens : Nat)
+/-- Prefill `promptIds` (+ optional multimodal `imagesBlob`), then decode up to `maxNewTokens` with optional
+    `SamplingParams` and real-time `onStep?` token streaming callback. -/
+def generateTokensStream (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens : Nat)
     (mtpWidth : Nat := 1) (tok? : Option Qwen4Tokenizer := none) (prefillChunk : Nat := 64)
-    (engramWorkers : Nat := 8) (publishTelemetry : Bool := false) :
+    (engramWorkers : Nat := 8) (publishTelemetry : Bool := false)
+    (imagesBlob : ByteArray := ByteArray.empty) (sampling : SamplingParams := {})
+    (onStep? : Option (List Nat → IO Unit) := none) :
     IO (List Nat × RuntimeGenStats) := do
   rt.trimExpertCaches
   let d := rt.dims
@@ -1411,7 +1575,7 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
     let total (n : Nat) : IO Nat := do
       let old ← counted.modifyGet fun k => (k, n)
       served.modifyGet fun k => (k + n - old, k + n - old)
-    let result ← rt.generateResident pIds maxNewTokens mtpWidth isStop fun n ms => do
+    let result ← rt.generateResident pIds imagesBlob maxNewTokens mtpWidth sampling onStep? isStop fun n ms => do
       if publishTelemetry then
         telemetrySet 2 (decodeRateTenths n ms).toUInt32 (← total n).toUInt32
     if publishTelemetry then
@@ -1468,6 +1632,7 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
                   decodeMs := t2 - t1, mtpSteps := 0, mtpAccepted := 0 })
 
   let baseGen := prevTelem.tokensGenerated
+  if let some cb := onStep? then cb [firstTok]
   let mut emitted : Array Nat := #[firstTok]
   let mut curAnchor := firstTok
   let mut steps := 0
@@ -1489,6 +1654,7 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
       if isStop nxt then break
       emitted := emitted.push nxt
       curAnchor := nxt
+      if let some cb := onStep? then cb [nxt]
     else
       -- Invariant entering every MTP step: `cache.mtpQsa.seqLen == cache.seqLen - 1`, with exact `idxTail` intact.
       let mut draftChain : Array Nat := #[curAnchor]
@@ -1538,13 +1704,17 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
         rt.toc rollbackStart nAcc "mtp_rollback"
 
       let mut hitStop := false
+      let mut stepValid : Array Nat := #[]
       for tok in stepEmitted do
         if !hitStop && emitted.size < maxNewTokens then
           if isStop tok then
             hitStop := true
           else
             emitted := emitted.push tok
+            stepValid := stepValid.push tok
             curAnchor := tok
+      if !stepValid.isEmpty then
+        if let some cb := onStep? then cb stepValid.toList
       if hitStop then break
 
     if publishTelemetry then
@@ -1564,6 +1734,14 @@ def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens 
     mtpSteps      := steps
     mtpAccepted   := acceptedExtra
     mtpDrafted    := drafted })
+
+/-- Prefill `promptIds` in `prefillChunk` batches, then decode up to `maxNewTokens` using
+    lossless `blk.40` MTP / `DFlash 2` speculative tree verification (`mtpWidth = 1..8`). -/
+def generateTokens (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewTokens : Nat)
+    (mtpWidth : Nat := 1) (tok? : Option Qwen4Tokenizer := none) (prefillChunk : Nat := 64)
+    (engramWorkers : Nat := 8) (publishTelemetry : Bool := false) :
+    IO (List Nat × RuntimeGenStats) :=
+  rt.generateTokensStream promptIds maxNewTokens mtpWidth tok? prefillChunk engramWorkers publishTelemetry
 
 private def checkedPpl (nllSum : Float) (count : Nat) : IO Float := do
   if count == 0 then throw (IO.userError "evalPerplexity scored no tokens")

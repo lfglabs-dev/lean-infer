@@ -18,15 +18,16 @@ typedef enum {
 } LinferBackendKind;
 
 /* Bitmask of supported QuantFormat tags matching BlockGraph.QuantFormat:
-   0=hq2Had, 1=hq3Had, 2=hq4Tile, 3=hq8Tile, 4=hqPage4K (Engram-only), 5=bf16, 6=f32. */
+   0=hq2Had, 1=hq3Had, 2=hq4Tile, 3=hq8Tile, 4=hqPage4K (Engram-only), 5=bf16, 6=f32, 7=nvfp4Tile. */
 enum {
-    LINFER_QMASK_HQ2  = 1u << 0,
-    LINFER_QMASK_HQ3  = 1u << 1,
-    LINFER_QMASK_HQ4  = 1u << 2,
-    LINFER_QMASK_HQ8  = 1u << 3,
-    LINFER_QMASK_BF16 = 1u << 5,
-    LINFER_QMASK_F32  = 1u << 6,
-    LINFER_QMASK_ALL  = 0x6fu
+    LINFER_QMASK_HQ2   = 1u << 0,
+    LINFER_QMASK_HQ3   = 1u << 1,
+    LINFER_QMASK_HQ4   = 1u << 2,
+    LINFER_QMASK_HQ8   = 1u << 3,
+    LINFER_QMASK_BF16  = 1u << 5,
+    LINFER_QMASK_F32   = 1u << 6,
+    LINFER_QMASK_NVFP4 = 1u << 7,
+    LINFER_QMASK_ALL   = 0x6fu
 };
 
 enum {
@@ -114,7 +115,7 @@ static inline uint32_t linfer_backend_registered_count(void) {
 }
 
 static inline int linfer_backend_supports_fmt(const LinferBackendVtable *vt, uint32_t fmt_tag) {
-    if (!vt || fmt_tag > 6u) return 0;
+    if (!vt || fmt_tag > 7u) return 0;
     return (vt->caps.quant_mask & (1u << fmt_tag)) != 0u;
 }
 

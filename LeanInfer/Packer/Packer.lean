@@ -1,3 +1,4 @@
+import LeanInfer.Pack.Nvfp4Math
 import LeanInfer.Packer.Safetensors
 import LeanInfer.Packer.HessianMixedPrecision
 
@@ -427,6 +428,353 @@ def packHqPagePayload? (w : Array Float) (rows cols : Nat) : Option ByteArray :=
   if out.size != QuantFormat.hqPage4K.tiledBytes rows cols then return none
   return some out
 
+/-! ## Calibrated `nvfp4Tile` Packer (FourOverSix + Dense Rotated Hessian + Outlier Protection) & Lossless Importers -/
+
+/-- Canonical 15 non-`-0` `FP4 E2M1` codes (`0..7` and `9..15`). -/
+def canonicalE2m1Codes : List Nat := [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15]
+
+/-- `Δᵢ = vᵢ - effScale · e2m1(cᵢ)` residual vector on a 16-element NVFP4 micro-block. -/
+def nvfp4DeltaVec (vs : Array Float) (effScale : Float) (codes : Array Nat) : Array Float :=
+  Array.ofFn (n := min vs.size codes.size) fun i =>
+    vs[i.val]! - effScale * Nvfp4.e2m1ToFloat codes[i.val]!
+
+/-- Bounded `O(16)` coordinate descent over canonical `FP4 E2M1` codes minimizing `Δᵀ H Δ` on a 16-weight
+    micro-block under the rotated-domain dense Hessian `H = R diag(h) R`. -/
+def refineNvfp4CodesDense (vs : Array Float) (H : Array (Array Float)) (effScale : Float)
+    (codes : Array Nat) (passes : Nat := 2) : Array Nat := Id.run do
+  let n := min vs.size (min H.size codes.size)
+  if n == 0 || effScale == 0.0 then return codes
+  let mut cs := codes
+  let mut d := nvfp4DeltaVec vs effScale cs
+  for _ in [0:passes] do
+    let mut changed := false
+    for i in [0:n] do
+      let row := H[i]!
+      let mut cross := 0.0
+      for j in [0:n] do
+        if j != i then
+          cross := cross + row[j]! * d[j]!
+      let hii := row[i]!
+      let di := d[i]!
+      let vi := vs[i]!
+      let mut bestU := cs[i]!
+      let mut bestObj := 0.0
+      for u in canonicalE2m1Codes do
+        let cand := vi - effScale * Nvfp4.e2m1ToFloat u
+        let obj := (cand - di) * ((cand + di) * hii + 2.0 * cross)
+        if obj < bestObj then
+          bestObj := obj
+          bestU := u
+      if bestU != cs[i]! then
+        cs := cs.set! i bestU
+        d := d.set! i (vi - effScale * Nvfp4.e2m1ToFloat bestU)
+        changed := true
+    if !changed then return cs
+  return cs
+
+/-- Dense rotated-domain FourOverSix (`max ∈ {4.0, 6.0}`) block-16 `UE4M3` + `E2M1` optimizer.
+    Accepts updates only when `Δᵀ H Δ` strictly improves over the unweighted FourOverSix baseline. -/
+def quantizeNvfp4Block16Rotated (vs : Array Float) (H : Array (Array Float)) (scale2 : Float)
+    (passes : Nat := 2) : UInt8 × Array Nat := Id.run do
+  let (ms0, c0) := Nvfp4.quantizeBlock16FourOverSix vs #[] scale2
+  let amax := vs.foldl (fun m v => max m (Float.abs v)) 0.0
+  if amax == 0.0 || !(scale2 > 0.0) || passes == 0 then
+    return (ms0, c0)
+  let eff0 := scale2 * (Nvfp4.e4m3ToFloat? ms0).getD 0.0
+  let mut bestMs := ms0
+  let mut bestC := c0
+  let mut bestQ := denseQuad H (nvfp4DeltaVec vs eff0 c0)
+  for maxCap in [6.0, 4.0] do
+    let base := amax / (maxCap * scale2)
+    for ratio in [0.8, 0.925, 1.0, 1.1] do
+      let cb := Nvfp4.floatToUe4m3Byte (base * ratio)
+      let eff := scale2 * (Nvfp4.e4m3ToFloat? cb).getD 0.0
+      if eff > 0.0 then
+        let initC := Array.ofFn (n := 16) fun i => Nvfp4.floatToE2m1Code (vs[i.val]! / eff)
+        let cc := refineNvfp4CodesDense vs H eff initC 1
+        let qc := denseQuad H (nvfp4DeltaVec vs eff cc)
+        if qc < bestQ then
+          bestMs := cb
+          bestC := cc
+          bestQ := qc
+  let bestEff := scale2 * (Nvfp4.e4m3ToFloat? bestMs).getD 0.0
+  if passes > 1 && bestEff > 0.0 then
+    let cc2 := refineNvfp4CodesDense vs H bestEff bestC (passes - 1)
+    let qc2 := denseQuad H (nvfp4DeltaVec vs bestEff cc2)
+    if qc2 < bestQ then
+      bestC := cc2
+      bestQ := qc2
+  return (bestMs, bestC)
+
+/-- Calibrated FourOverSix + Hessian-aware `nvfp4Tile` super-tile packer for any positive `[rows, cols]`
+    (zero-padding to `[padTo64 rows, padTo64 cols]`). Uses diagonal Hessian weighting when `hadBlock = 0`
+    and dense rotated-domain Hessian `H' = R diag(h) R` refinement when `hadBlock ≥ 64`. -/
+def packNvfp4CalibratedPadded? (w hw : Array Float) (rows cols : Nat)
+    (hadBlock : Nat := 0) (densePasses : Nat := 2) : Option ByteArray := Id.run do
+  if rows == 0 || cols == 0 || w.size != rows * cols || hw.size != rows * cols then return none
+  let pr := QuantFormat.padTo64 rows
+  let pc := QuantFormat.padTo64 cols
+  if hadBlock != 0 then
+    if pc != cols || hadBlock < 64 || cols % hadBlock != 0 || !ModelArchSpec.isPowerOfTwo hadBlock then
+      return none
+  let wp := padMatrix w rows cols pr pc
+  let hwp := padMatrix hw rows cols pr pc
+  let wr ← match (if hadBlock > 0 then fwhtBlocks? wp hadBlock else some wp) with
+    | some v => pure v
+    | none => return none
+  let colTiles := pc / 64
+  let totalBytes := (pr / 64) * colTiles * Nvfp4.stBytes
+  let mut buf := ByteArray.mk (Array.replicate totalBytes (0 : UInt8))
+  for r4 in [0 : pr / 4] do
+    let rBase := r4 * 4
+    let mut stripMax := 0.0
+    for dr in [0:4] do
+      let rowOff := (rBase + dr) * pc
+      for c in [0:pc] do
+        let a := Float.abs wr[rowOff + c]!
+        if a > stripMax then stripMax := a
+    let s2Bits : UInt32 := if stripMax == 0.0 then 0 else f32Bits (stripMax / (6.0 * 448.0))
+    let s2Val := f32BitsToFloat s2Bits
+    for cg in [0:colTiles] do
+      let st := Nvfp4.superTileBase pc rBase cg
+      let g4 := (rBase % 64) / 4
+      buf := putU32LE buf (st + Nvfp4.scale2Off + g4 * 4) s2Bits
+      buf := putU32LE buf (st + Nvfp4.inScaleOff + g4 * 4) 0
+      for dr in [0:4] do
+        let r := rBase + dr
+        let lr := r % 64
+        let mut rowCodes : Array Nat := Array.mkEmpty 64
+        for blk in [0:4] do
+          let cStart := r * pc + cg * 64 + blk * 16
+          let vs := wr.extract cStart (cStart + 16)
+          let (msByte, c16) :=
+            if hadBlock == 0 then
+              Nvfp4.quantizeBlock16FourOverSix vs (hwp.extract cStart (cStart + 16)) s2Val
+            else
+              let blockStart := (cStart / hadBlock) * hadBlock
+              let hRaw := hwp.extract blockStart (blockStart + hadBlock)
+              let hBlock := hRaw.map (fun x => if x > 0.0 then x else 0.0)
+              let hSum := hBlock.foldl (· + ·) 0.0
+              let uniform := hBlock.isEmpty || hBlock.all (fun x => x == hBlock[0]!)
+              if hSum == 0.0 || uniform then
+                Nvfp4.quantizeBlock16FourOverSix vs #[] s2Val
+              else
+                match rotatedHessianGroup? hBlock (cStart - blockStart) 16 with
+                | none => Nvfp4.quantizeBlock16FourOverSix vs #[] s2Val
+                | some H => quantizeNvfp4Block16Rotated vs H s2Val densePasses
+          buf := buf.set! (st + Nvfp4.microOff + lr * 4 + blk) msByte
+          rowCodes := rowCodes ++ c16
+        let pBytes := Nvfp4.packGroup64 rowCodes
+        for i in [0:32] do
+          buf := buf.set! (st + Nvfp4.nibOff + lr * 32 + i) pBytes[i]!
+  return some buf
+
+/-- Heuristic + statistical activation-outlier projection detector for BF16 → NVFP4 calibration:
+    flags known sensitive projections (`down_proj`, `out_proj`, `o_proj`, `conv`, `lm_head`, `embed`, `aux_ctc`)
+    or tensors whose input importance crest factor `max(h) / mean(h)` exceeds `crestMax`. -/
+def isOutlierSensitiveProjection (name : String) (hw : Array Float) (crestMax : Float := 16.0) : Bool :=
+  let knownName :=
+    (name.splitOn "down_proj").length > 1 ||
+    (name.splitOn "out_proj").length > 1 ||
+    (name.splitOn "o_proj").length > 1 ||
+    (name.splitOn "conv").length > 1 ||
+    (name.splitOn "lm_head").length > 1 ||
+    (name.splitOn "aux_ctc").length > 1 ||
+    (name.splitOn "token_emb").length > 1 ||
+    (name.splitOn "tok_embd").length > 1
+  if knownName then true
+  else if hw.isEmpty then false
+  else
+    let pos := hw.map (fun x => if x > 0.0 then x else 0.0)
+    let mean := pos.foldl (· + ·) 0.0 / pos.size.toFloat
+    let peak := pos.foldl max 0.0
+    mean > 0.0 && peak > crestMax * mean
+
+/-- Check that an IEEE binary32 bit pattern is finite (`exponent != 0xFF`). -/
+def isFiniteF32Bits (b : UInt32) : Bool :=
+  (b &&& 0x7F800000) != 0x7F800000
+
+/-- **Lossless NVFP4 importer** (`0` re-quantization error) from pre-calibrated raw planes:
+    - `packedNibbles`: `rows × (cols / 2)` `U8` bytes of packed `E2M1` nibbles (low nibble = even col).
+    - `microScales`: `rows × (cols / 16)` `F8_E4M3` / `UE4M3` micro-scale bytes (`0x7F`/`0xFF` NaN rejected!).
+    - `scale2Bits`: `1` scalar `F32` word, or `(padTo64 rows) / 4` per-4-row `F32` words, or
+      `((padTo64 rows) / 64) * ((padTo64 cols) / 64) * 16` per-super-tile-4-row `F32` words.
+    - `inScaleBits`: empty (defaults to `0`), `1` scalar `F32` word, or matching `scale2Bits`.
+    Zero-pads trailing rows/columns when `rows` or `cols` is not a multiple of `64` (`cols % 16 == 0`),
+    copying every nibble byte, micro-scale byte, and IEEE binary32 scale word bit-for-bit! -/
+def importNvfp4RawPlanes?
+    (packedNibbles microScales : ByteArray)
+    (scale2Bits inScaleBits : Array UInt32)
+    (rows cols : Nat) : Option ByteArray := Id.run do
+  if rows == 0 || cols == 0 || cols % 16 != 0 then return none
+  let rowNibBytes := cols / 2
+  let rowScaleBytes := cols / 16
+  if packedNibbles.size != rows * rowNibBytes || microScales.size != rows * rowScaleBytes then
+    return none
+  for i in [0:microScales.size] do
+    if !validE4m3ScaleByte (microScales.get! i).toNat then return none
+  for b in scale2Bits do
+    if !isFiniteF32Bits b then return none
+  for b in inScaleBits do
+    if !isFiniteF32Bits b then return none
+  let pr := QuantFormat.padTo64 rows
+  let pc := QuantFormat.padTo64 cols
+  let colTiles := pc / 64
+  let numRow4 := pr / 4
+  let numTileRow4 := (pr / 64) * colTiles * 16
+  if scale2Bits.size != 1 && scale2Bits.size != numRow4 && scale2Bits.size != numTileRow4 then
+    return none
+  if !inScaleBits.isEmpty && inScaleBits.size != 1 &&
+      inScaleBits.size != numRow4 && inScaleBits.size != numTileRow4 then
+    return none
+  let totalBytes := (pr / 64) * colTiles * Nvfp4.stBytes
+  let mut buf := ByteArray.mk (Array.replicate totalBytes (0 : UInt8))
+  for rb in [0 : pr / 64] do
+    for cg in [0:colTiles] do
+      let st := (rb * colTiles + cg) * Nvfp4.stBytes
+      for g4 in [0:16] do
+        let globalR4 := rb * 16 + g4
+        let tileG4 := (rb * colTiles + cg) * 16 + g4
+        let s2 : UInt32 :=
+          if scale2Bits.size == 1 then scale2Bits[0]!
+          else if scale2Bits.size == numRow4 then scale2Bits[globalR4]!
+          else scale2Bits[tileG4]!
+        let ins : UInt32 :=
+          if inScaleBits.isEmpty then 0
+          else if inScaleBits.size == 1 then inScaleBits[0]!
+          else if inScaleBits.size == numRow4 then inScaleBits[globalR4]!
+          else inScaleBits[tileG4]!
+        buf := putU32LE buf (st + Nvfp4.scale2Off + g4 * 4) s2
+        buf := putU32LE buf (st + Nvfp4.inScaleOff + g4 * 4) ins
+      for lr in [0:64] do
+        let r := rb * 64 + lr
+        if r < rows then
+          for blk in [0:4] do
+            let cBlk := cg * 4 + blk
+            if cBlk < rowScaleBytes then
+              let ms := microScales.get! (r * rowScaleBytes + cBlk)
+              buf := buf.set! (st + Nvfp4.microOff + lr * 4 + blk) ms
+              for k in [0:8] do
+                let nb := packedNibbles.get! (r * rowNibBytes + cBlk * 8 + k)
+                buf := buf.set! (st + Nvfp4.nibOff + lr * 32 + blk * 8 + k) nb
+  return some buf
+
+/-- Reference dequantizer straight from raw ModelOpt / Basalt `(weight U8, weight_scale F8_E4M3, weight_scale_2 F32)`
+    planes so `verify` can assert `maxAbsDiff == 0.0` (`0` re-quantization error). -/
+def dequantizeNvfp4RawPlanes?
+    (packedNibbles microScales : ByteArray)
+    (scale2Bits : Array UInt32)
+    (rows cols : Nat) : Option (Array Float) := Id.run do
+  if rows == 0 || cols == 0 || cols % 16 != 0 then return none
+  let rowNibBytes := cols / 2
+  let rowScaleBytes := cols / 16
+  if packedNibbles.size != rows * rowNibBytes || microScales.size != rows * rowScaleBytes then
+    return none
+  let pr := QuantFormat.padTo64 rows
+  let numRow4 := pr / 4
+  if scale2Bits.size != 1 && scale2Bits.size != numRow4 then return none
+  let mut out : Array Float := Array.mkEmpty (rows * cols)
+  for r in [0:rows] do
+    let s2b := if scale2Bits.size == 1 then scale2Bits[0]! else scale2Bits[r / 4]!
+    let s2 := f32BitsToFloat s2b
+    if !s2.isFinite then return none
+    for blk in [0:rowScaleBytes] do
+      let ms ← match Nvfp4.e4m3ToFloat? (microScales.get! (r * rowScaleBytes + blk)) with
+        | some v => pure v
+        | none => return none
+      let eff := s2 * ms
+      for k in [0:8] do
+        let byte := (packedNibbles.get! (r * rowNibBytes + blk * 8 + k)).toNat
+        out := out.push (eff * Nvfp4.e2m1ToFloat (byte % 16))
+        out := out.push (eff * Nvfp4.e2m1ToFloat ((byte / 16) % 16))
+  return some out
+
+/-- **Lossless Basalt v2 (`36 B / 64 weights`: `4 B UE4M3 scales + 32 B E2M1 nibbles` + `F32` global scale)**
+    transcoder into `.linfer` `nvfp4Tile` super-tile bytes (`0` re-quantization error).
+    Supports both single matrices (`numSubMatrices = 1`, `scale2Bits.size = 1`) and stacked MoE expert
+    matrices (`numSubMatrices = E`, `rows % E = 0`, `(rows / E) % 4 = 0`, `scale2Bits.size = E`). -/
+def importBasaltNvfp4Groups?
+    (groups36B : ByteArray)
+    (subMatrixScale2Bits : Array UInt32)
+    (rows cols : Nat)
+    (scalesFirst : Bool := true)
+    (splitBlock16Nibbles : Bool := true) : Option ByteArray := Id.run do
+  if rows == 0 || cols == 0 || cols % 64 != 0 || subMatrixScale2Bits.isEmpty then return none
+  let eCount := subMatrixScale2Bits.size
+  if rows % eCount != 0 then return none
+  let subRows := rows / eCount
+  if eCount > 1 && subRows % 4 != 0 then return none
+  let groupsPerRow := cols / 64
+  if groups36B.size != rows * groupsPerRow * 36 then return none
+  let mut nibs := ByteArray.mk (Array.replicate (rows * (cols / 2)) (0 : UInt8))
+  let mut mscales := ByteArray.mk (Array.replicate (rows * (cols / 16)) (0 : UInt8))
+  for r in [0:rows] do
+    for g in [0:groupsPerRow] do
+      let srcOff := (r * groupsPerRow + g) * 36
+      let scOff := if scalesFirst then srcOff else srcOff + 32
+      let nbOff := if scalesFirst then srcOff + 4 else srcOff
+      for b in [0:4] do
+        mscales := mscales.set! (r * (cols / 16) + g * 4 + b) (groups36B.get! (scOff + b))
+      if splitBlock16Nibbles then
+        -- Basalt v2 stores each 16-weight sub-block (8 bytes b[0..7]) in GGML Q4_0 split order:
+        -- low nibbles b[0..7] & 0xF hold cols 0..7; high nibbles b[0..7] >> 4 hold cols 8..15.
+        for b in [0:4] do
+          let subSrc := nbOff + b * 8
+          let subDst := r * (cols / 2) + g * 32 + b * 8
+          for j in [0:4] do
+            let b0 := (groups36B.get! (subSrc + 2 * j)).toNat
+            let b1 := (groups36B.get! (subSrc + 2 * j + 1)).toNat
+            nibs := nibs.set! (subDst + j)      (UInt8.ofNat ((b0 % 16) + 16 * (b1 % 16)))
+            nibs := nibs.set! (subDst + 4 + j)  (UInt8.ofNat ((b0 / 16) + 16 * (b1 / 16)))
+      else
+        for k in [0:32] do
+          nibs := nibs.set! (r * (cols / 2) + g * 32 + k) (groups36B.get! (nbOff + k))
+  let pr := QuantFormat.padTo64 rows
+  let scale2PerRow4 : Array UInt32 :=
+    if eCount == 1 then #[subMatrixScale2Bits[0]!]
+    else
+      Array.ofFn (n := pr / 4) fun g4 =>
+        let r := g4.val * 4
+        if r < rows then subMatrixScale2Bits[r / subRows]! else 0
+  return importNvfp4RawPlanes? nibs mscales scale2PerRow4 #[] rows cols
+
+/-- Detect and losslessly extract ModelOpt NVFP4 `(weight U8, weight_scale F8_E4M3, weight_scale_2 F32, optional input_scale F32)`
+    from a parsed `safetensors` buffer for source tensor name `srcName` (accepts either `<prefix>` or `<prefix>.weight`). -/
+def findModelOptNvfp4InSafetensors?
+    (buf : ByteArray) (dataStart : Nat) (index : Array SafetensorInfo)
+    (srcName : String) (rows cols : Nat) :
+    Option (ByteArray × ByteArray × Array UInt32 × Array UInt32) := do
+  if rows == 0 || cols == 0 || cols % 16 != 0 then none
+  let baseName :=
+    if srcName.endsWith ".weight" then
+      String.ofList (srcName.toList.take (srcName.length - 7))
+    else srcName
+  let wName := baseName ++ ".weight"
+  let wsName := baseName ++ ".weight_scale"
+  let ws2Name := baseName ++ ".weight_scale_2"
+  let insName := baseName ++ ".input_scale"
+  let wInfo ← (index.find? (fun t => t.name == wName)).orElse (fun _ => index.find? (fun t => t.name == srcName))
+  if wInfo.dtype != "U8" || wInfo.shape != #[rows, cols / 2] then none
+  let wsInfo ← index.find? (fun t => t.name == wsName)
+  if wsInfo.dtype != "F8_E4M3" || wsInfo.shape != #[rows, cols / 16] then none
+  let ws2Info ← index.find? (fun t => t.name == ws2Name)
+  if ws2Info.dtype != "F32" then none
+  let wBytes ← readSafetensorRawBytes? buf dataStart wInfo
+  let wsBytes ← readSafetensorRawBytes? buf dataStart wsInfo
+  let ws2Raw ← readSafetensorRawBytes? buf dataStart ws2Info
+  if ws2Raw.size == 0 || ws2Raw.size % 4 != 0 then none
+  let ws2Words := Array.ofFn (n := ws2Raw.size / 4) fun i => readU32LE ws2Raw (i.val * 4)
+  let insWords : Array UInt32 ←
+    match index.find? (fun t => t.name == insName) with
+    | none => some #[]
+    | some insInfo =>
+      if insInfo.dtype != "F32" then none
+      else do
+        let insRaw ← readSafetensorRawBytes? buf dataStart insInfo
+        if insRaw.size == 0 || insRaw.size % 4 != 0 then none
+        some (Array.ofFn (n := insRaw.size / 4) fun i => readU32LE insRaw (i.val * 4))
+  some (wBytes, wsBytes, ws2Words, insWords)
+
 /-! ## Pack plan (JSON) -/
 
 /-- One pack-plan entry: which `safetensors` tensor feeds which `.linfer` tensor. -/
@@ -445,24 +793,26 @@ structure PackPlanEntry where
 
 /-- Canonical `QuantFormat` names accepted in pack plans. -/
 def quantFormatOfName? : String → Option QuantFormat
-  | "hq2Had"   => some .hq2Had
-  | "hq3Had"   => some .hq3Had
-  | "hq4Tile"  => some .hq4Tile
-  | "hq8Tile"  => some .hq8Tile
-  | "hqPage4K" => some .hqPage4K
-  | "bf16"     => some .bf16
-  | "f32"      => some .f32
-  | _          => none
+  | "hq2Had"    => some .hq2Had
+  | "hq3Had"    => some .hq3Had
+  | "hq4Tile"   => some .hq4Tile
+  | "hq8Tile"   => some .hq8Tile
+  | "hqPage4K"  => some .hqPage4K
+  | "bf16"      => some .bf16
+  | "f32"       => some .f32
+  | "nvfp4Tile" => some .nvfp4Tile
+  | _           => none
 
 /-- Canonical pack-plan name of a `QuantFormat` (inverse of `quantFormatOfName?`). -/
 def quantFormatName : QuantFormat → String
-  | .hq2Had   => "hq2Had"
-  | .hq3Had   => "hq3Had"
-  | .hq4Tile  => "hq4Tile"
-  | .hq8Tile  => "hq8Tile"
-  | .hqPage4K => "hqPage4K"
-  | .bf16     => "bf16"
-  | .f32      => "f32"
+  | .hq2Had    => "hq2Had"
+  | .hq3Had    => "hq3Had"
+  | .hq4Tile   => "hq4Tile"
+  | .hq8Tile   => "hq8Tile"
+  | .hqPage4K  => "hqPage4K"
+  | .bf16      => "bf16"
+  | .f32       => "f32"
+  | .nvfp4Tile => "nvfp4Tile"
 
 private def planField? (v : JVal) (k : String) : Except String JVal :=
   match JVal.field? v k with

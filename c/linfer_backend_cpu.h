@@ -17,7 +17,7 @@ static const LinferBackendVtable g_linfer_backend_cpu = {
         .tile_align_bytes      = 64u,
         .dma_granularity_bytes = 4096u,
         .m_threshold           = 1u,
-        .quant_mask            = LINFER_QMASK_ALL,
+        .quant_mask            = LINFER_QMASK_ALL | LINFER_QMASK_NVFP4,
         .flags                 = LINFER_BFLAG_UNIFIED_MEM,
     },
     .available = linfer_cpu_available,

@@ -131,6 +131,44 @@ def putU32LE (b : ByteArray) (off : Nat) (v : UInt32) : ByteArray :=
 def getU32LE (b : ByteArray) (off : Nat) : UInt32 :=
   (getU16LE b off).toUInt32 ||| ((getU16LE b (off + 2)).toUInt32 <<< 16)
 
+/-- Round-to-nearest encode of a finite `Float` to IEEE-754 binary32 bits. -/
+def f32ToBits (x : Float) : UInt32 :=
+  if x != x then
+    0x7FC00000
+  else
+    let sign : UInt32 := if x < 0.0 then 0x80000000 else 0
+    let a := Float.abs x
+    if a == 0.0 then
+      sign
+    else if a ≥ 3.4028235677973366e38 then
+      sign ||| 0x7F800000
+    else
+      let (_, e) := a.frExp
+      let ex := e - 1
+      if ex < -126 then
+        let k := (Float.scaleB a 149).round
+        if k ≥ 8388608.0 then sign ||| 0x00800000 else sign ||| UInt32.ofNat k.toUInt64.toNat
+      else
+        let frac := (Float.scaleB a (-ex) - 1.0) * 8388608.0
+        let mant := frac.round.toUInt64.toNat
+        let (ex', mant') := if mant ≥ 8388608 then (ex + 1, 0) else (ex, mant)
+        if ex' > 127 then
+          sign ||| 0x7F800000
+        else
+          sign ||| (UInt32.ofNat (ex' + 127).toNat <<< 23) ||| UInt32.ofNat mant'
+
+/-- Decode an IEEE-754 binary32 bit pattern into `Float`, including subnormals, `±Inf`, and `NaN`. -/
+def f32OfBits (b : UInt32) : Float :=
+  let sign : Float := if b &&& 0x80000000 != 0 then -1.0 else 1.0
+  let ex : Nat := ((b >>> 23) &&& 0xFF).toNat
+  let mant : Nat := (b &&& 0x7FFFFF).toNat
+  if ex == 0 then
+    sign * Float.scaleB (Float.ofNat mant) (-149)
+  else if ex == 255 then
+    if mant == 0 then sign * (1.0 / 0.0) else 0.0 / 0.0
+  else
+    sign * Float.scaleB (1.0 + Float.ofNat mant / 8388608.0) ((ex : Int) - 127)
+
 /-! ## Generic uniform-grid group quantizer -/
 
 /-- Uniform reconstruction grid `level(u) = u + offset`, `u ∈ [0, levels)`. -/
@@ -405,6 +443,246 @@ def hadGemm? (t : PackedTile) (x : Array Float) : Option (Array Float) := do
 def gemvRef (w : Array Float) (rows cols : Nat) (x : Array Float) : Array Float :=
   Array.ofFn (n := rows) fun r => dotRef (w.extract (r.val * cols) (r.val * cols + cols)) x
 
+/-! ## `NVFP4` (`nvfp4Tile`, `2432 B = 19 × 128 B` `64 × 64` super-tile, FourOverSix + optional FWHT) -/
+
+namespace Nvfp4
+
+def stBytes : Nat := 2432
+def nibOff : Nat := 0        -- 64 rows × 32 B = 2048 B packed E2M1 nibbles
+def microOff : Nat := 2048   -- 64 rows × 4 B  = 256 B block-16 E4M3/UE4M3 micro-scales
+def scale2Off : Nat := 2304  -- 16 × 4 B       = 64 B IEEE binary32 weight_scale_2 (1 per 4 rows)
+def inScaleOff : Nat := 2368 -- 16 × 4 B       = 64 B IEEE binary32 input_scale (0 when dynamic)
+
+/-- Exact signed `Float` value of a 4-bit `FP4 E2M1` code (`0..15`). -/
+def e2m1ToFloat (c : Nat) : Float :=
+  let mag : Float :=
+    match c % 8 with
+    | 0 => 0.0
+    | 1 => 0.5
+    | 2 => 1.0
+    | 3 => 1.5
+    | 4 => 2.0
+    | 5 => 3.0
+    | 6 => 4.0
+    | _ => 6.0
+  if (c % 16) < 8 then mag else -mag
+
+/-- Hardware-matching IEEE/PTX `cvt.rn.satfinite.e2m1x2.f32` round-to-nearest-even encoder (`0..15`). -/
+def floatToE2m1Code (x : Float) : Nat :=
+  if x != x then 0
+  else
+    let a := Float.abs x
+    let mag : Nat :=
+      if a ≤ 0.25 then 0
+      else if a < 0.75 then 1
+      else if a ≤ 1.25 then 2
+      else if a < 1.75 then 3
+      else if a ≤ 2.5 then 4
+      else if a < 3.5 then 5
+      else if a ≤ 5.0 then 6
+      else 7
+    if mag == 0 then 0 else if x < 0.0 then 8 + mag else mag
+
+/-- Fail-closed OCP `FP8 E4M3` byte decode (`none` on `0x7F` / `0xFF` NaN). -/
+def e4m3ToFloat? (b : UInt8) : Option Float :=
+  if (b.toNat % 128) == 127 then none
+  else
+    let sign : Float := if (b &&& 0x80) != 0 then -1.0 else 1.0
+    let exp : Nat := ((b >>> 3) &&& 0x0F).toNat
+    let mant : Nat := (b &&& 0x07).toNat
+    if exp == 0 then
+      some (sign * Float.scaleB (Float.ofNat mant) (-9))
+    else
+      some (sign * Float.scaleB (1.0 + Float.ofNat mant / 8.0) ((Int.ofNat exp) - 7))
+
+/-- Round-to-nearest unsigned non-NaN `UE4M3` micro-scale byte (`0x00..0x7E`, max `448.0`). -/
+def floatToUe4m3Byte (x : Float) : UInt8 :=
+  if !(x > 0.0) then 0
+  else if x ≥ 448.0 then 0x7E
+  else
+    let (_, e) := x.frExp
+    let ex := e - 1
+    if ex < -6 then
+      let m := (Float.scaleB x 9).round.toUInt64.toNat
+      if m ≥ 8 then 0x08 else UInt8.ofNat m
+    else
+      let frac := (Float.scaleB x (-ex) - 1.0) * 8.0
+      let mant := frac.round.toUInt64.toNat
+      let (ex', mant') := if mant ≥ 8 then (ex + 1, 0) else (ex, mant)
+      if ex' > 8 then 0x7E
+      else
+        let raw := (ex' + 7).toNat * 8 + mant'
+        if raw ≥ 127 then 0x7E else UInt8.ofNat raw
+
+/-- Pack 64 `E2M1` codes (`0..15`) into 32 bytes (low nibble = even col, high nibble = odd col). -/
+def packGroup64 (codes : Array Nat) : Array UInt8 :=
+  Array.ofFn (n := 32) fun i =>
+    UInt8.ofNat ((codes[2 * i.val]! % 16) + 16 * (codes[2 * i.val + 1]! % 16))
+
+/-- Unpack 64 `E2M1` codes (`0..15`) from `bytes` starting at `base`. -/
+def unpackGroup64 (bytes : ByteArray) (base : Nat) : Array Nat :=
+  Array.ofFn (n := 64) fun i =>
+    let b := (bytes.get! (base + i.val / 2)).toNat
+    if i.val % 2 == 0 then b % 16 else (b / 16) % 16
+
+/-- FourOverSix (`max ∈ {4.0, 6.0}`) weighted MSE block-16 `UE4M3` micro-scale & `E2M1` code search
+    given outer 4-row `scale2 > 0`. Evaluates candidate `UE4M3` bytes around both `amax / (6 · scale2)`
+    and `amax / (4 · scale2)` plus weighted least-squares `UE4M3` refinement. -/
+def quantizeBlock16FourOverSix (vs ws : Array Float) (scale2 : Float) : UInt8 × Array Nat := Id.run do
+  let amax := vs.foldl (fun m v => max m (Float.abs v)) 0.0
+  if amax == 0.0 || !(scale2 > 0.0) then
+    return (0, Array.replicate 16 0)
+  let useW := ws.size == 16 && (ws.foldl (fun s x => s + (if x > 0.0 then x else 0.0)) 0.0) > 0.0
+  let wOf (i : Nat) : Float := if useW then (if ws[i]! > 0.0 then ws[i]! else 0.0) else 1.0
+  let evalByte (msByte : UInt8) : Float × Array Nat := Id.run do
+    let ms := (e4m3ToFloat? msByte).getD 0.0
+    let eff := scale2 * ms
+    let codes := Array.ofFn (n := 16) fun i =>
+      if eff == 0.0 then 0 else floatToE2m1Code (vs[i.val]! / eff)
+    let mut err := 0.0
+    for i in [0:16] do
+      let d := vs[i]! - eff * e2m1ToFloat codes[i]!
+      err := err + wOf i * d * d
+    return (err, codes)
+  let mut bestMs : UInt8 := floatToUe4m3Byte (amax / (6.0 * scale2))
+  let (e0, c0) := evalByte bestMs
+  let mut bestErr := e0
+  let mut bestCodes := c0
+  for maxCap in [6.0, 4.0] do
+    let base := amax / (maxCap * scale2)
+    for ratio in [0.75, 0.85, 0.925, 1.0, 1.075, 1.15] do
+      let center := (floatToUe4m3Byte (base * ratio)).toNat
+      let lo := if center ≥ 2 then center - 2 else 0
+      let hi := min 126 (center + 2)
+      for candNat in [lo : hi + 1] do
+        let cb := UInt8.ofNat candNat
+        let (err, codes) := evalByte cb
+        if err < bestErr then
+          bestErr := err
+          bestMs := cb
+          bestCodes := codes
+        let mut num := 0.0
+        let mut den := 0.0
+        for i in [0:16] do
+          let w := wOf i
+          let l := e2m1ToFloat codes[i]!
+          num := num + w * vs[i]! * l
+          den := den + w * l * l
+        if den > 0.0 then
+          let lsqB := floatToUe4m3Byte ((num / den) / scale2)
+          let (err2, codes2) := evalByte lsqB
+          if err2 < bestErr then
+            bestErr := err2
+            bestMs := lsqB
+            bestCodes := codes2
+  return (bestMs, bestCodes)
+
+/-- Base byte offset of `64 × 64` `nvfp4Tile` super-tile `(r / 64, cg)`. -/
+def superTileBase (cols r cg : Nat) : Nat :=
+  ((r / 64) * (cols / 64) + cg) * stBytes
+
+/-- Quantize + pack a `[rows, cols]` matrix (`rows % 64 = 0`, `cols % 64 = 0`) into `nvfp4Tile` bytes
+    using FourOverSix (`max ∈ {4.0, 6.0}`) block-16 `UE4M3` micro-scales, per-4-row `F32` `scale_2`,
+    and optional `FWHT` rotation (`hadBlock = 0` or power-of-two `≥ 64` dividing `cols`). -/
+def quantizeTileWeighted? (w hw : Array Float) (rows cols : Nat) (hadBlock : Nat := 0) :
+    Option ByteArray := do
+  if !superTileShapeOk rows cols || w.size != rows * cols || hw.size != rows * cols then none
+  if hadBlock != 0 && (hadBlock < 64 || cols % hadBlock != 0 || !ModelArchSpec.isPowerOfTwo hadBlock) then none
+  let wr ← if hadBlock > 0 then fwhtBlocks? w hadBlock else some w
+  let colTiles := cols / 64
+  let totalBytes := (rows / 64) * colTiles * stBytes
+  return Id.run do
+    let mut buf := ByteArray.mk (Array.replicate totalBytes (0 : UInt8))
+    for r4 in [0 : rows / 4] do
+      let rBase := r4 * 4
+      let mut stripMax := 0.0
+      for dr in [0:4] do
+        let rowOff := (rBase + dr) * cols
+        for c in [0:cols] do
+          let a := Float.abs wr[rowOff + c]!
+          if a > stripMax then stripMax := a
+      let s2Bits : UInt32 := if stripMax == 0.0 then 0 else f32ToBits (stripMax / (6.0 * 448.0))
+      let s2Val := f32OfBits s2Bits
+      for cg in [0:colTiles] do
+        let st := superTileBase cols rBase cg
+        let g4 := (rBase % 64) / 4
+        buf := putU32LE buf (st + scale2Off + g4 * 4) s2Bits
+        buf := putU32LE buf (st + inScaleOff + g4 * 4) 0
+        for dr in [0:4] do
+          let r := rBase + dr
+          let lr := r % 64
+          let mut rowCodes : Array Nat := Array.mkEmpty 64
+          for blk in [0:4] do
+            let cStart := r * cols + cg * 64 + blk * 16
+            let vs := wr.extract cStart (cStart + 16)
+            let ws := if hadBlock > 0 then #[] else hw.extract cStart (cStart + 16)
+            let (msByte, c16) := quantizeBlock16FourOverSix vs ws s2Val
+            buf := buf.set! (st + microOff + lr * 4 + blk) msByte
+            rowCodes := rowCodes ++ c16
+          let pBytes := packGroup64 rowCodes
+          for i in [0:32] do
+            buf := buf.set! (st + nibOff + lr * 32 + i) pBytes[i]!
+    return buf
+
+/-- Dequantize a packed `nvfp4Tile` buffer (`rows % 64 = 0`, `cols % 64 = 0`) in the stored domain.
+    Fails closed if byte size mismatches or any `FP8 E4M3` micro-scale byte is NaN (`0x7F`/`0xFF`),
+    or if any `F32` `scale_2` is non-finite. -/
+def dequantizeStored? (bytes : ByteArray) (rows cols : Nat) : Option (Array Float) := Id.run do
+  if !superTileShapeOk rows cols then return none
+  let colTiles := cols / 64
+  if bytes.size != (rows / 64) * colTiles * stBytes then return none
+  let mut out : Array Float := Array.mkEmpty (rows * cols)
+  for r in [0:rows] do
+    let lr := r % 64
+    let g4 := lr / 4
+    for cg in [0:colTiles] do
+      let st := superTileBase cols r cg
+      let s2 := f32OfBits (getU32LE bytes (st + scale2Off + g4 * 4))
+      if !s2.isFinite then return none
+      let codes := unpackGroup64 bytes (st + nibOff + lr * 32)
+      for blk in [0:4] do
+        let ms ← match e4m3ToFloat? (bytes.get! (st + microOff + lr * 4 + blk)) with
+          | some v => pure v
+          | none => return none
+        let eff := s2 * ms
+        for j in [0:16] do
+          out := out.push (eff * e2m1ToFloat codes[blk * 16 + j]!)
+  return some out
+
+/-- Dequantize a packed `nvfp4Tile` buffer back to the original unrotated domain (`W ≈ Wq H`). -/
+def dequantizeOriginal? (bytes : ByteArray) (rows cols hadBlock : Nat) : Option (Array Float) := do
+  let stored ← dequantizeStored? bytes rows cols
+  if hadBlock > 0 then fwhtBlocks? stored hadBlock else some stored
+
+/-- Fused `nvfp4Tile` GEMV `y = W x` directly from `2432 B` super-tile bytes (with optional `FWHT` on `x`). -/
+def gemv? (bytes : ByteArray) (rows cols hadBlock : Nat) (x : Array Float) : Option (Array Float) := do
+  if !superTileShapeOk rows cols || x.size != cols then none
+  let colTiles := cols / 64
+  if bytes.size != (rows / 64) * colTiles * stBytes then none
+  let xr ← if hadBlock > 0 then fwhtBlocks? x hadBlock else some x
+  let mut out : Array Float := Array.mkEmpty rows
+  for r in [0:rows] do
+    let lr := r % 64
+    let g4 := lr / 4
+    let mut acc := 0.0
+    for cg in [0:colTiles] do
+      let st := superTileBase cols r cg
+      let s2 := f32OfBits (getU32LE bytes (st + scale2Off + g4 * 4))
+      if !s2.isFinite then none
+      let codes := unpackGroup64 bytes (st + nibOff + lr * 32)
+      let mut tileAcc := 0.0
+      for blk in [0:4] do
+        let ms ← e4m3ToFloat? (bytes.get! (st + microOff + lr * 4 + blk))
+        let mut blkAcc := 0.0
+        for j in [0:16] do
+          blkAcc := blkAcc + e2m1ToFloat codes[blk * 16 + j]! * xr[cg * 64 + blk * 16 + j]!
+        tileAcc := tileAcc + ms * blkAcc
+      acc := acc + s2 * tileAcc
+    out := out.push acc
+  return out
+
+end Nvfp4
+
 /-! ## `HQ_PAGE`: 4096 B Engram flash page -/
 
 namespace HqPage
@@ -660,7 +938,47 @@ def testPage : IO Bool := do
        (HqPage.build? 0 (rows.push rows[0]!)).isNone)) && ok
     return ok
 
-/-- Run all CPU tile reference self-tests (including Qwen4 `.fullVector` `hadBlock = 512` & `2048`). -/
+def testNvfp4 : IO Bool := do
+  let mut ok := true
+  -- Check NaN rejection on 0x7F and 0xFF and exact values on 0x00, 0x01, 0x38, 0x7E
+  ok := (← check "NVFP4 E4M3 NaN fail-closed & UE4M3 landmarks"
+    ((Nvfp4.e4m3ToFloat? 0x7F).isNone && (Nvfp4.e4m3ToFloat? 0xFF).isNone &&
+     Nvfp4.e4m3ToFloat? 0x00 == some 0.0 &&
+     Nvfp4.e4m3ToFloat? 0x38 == some 1.0 &&
+     Nvfp4.e4m3ToFloat? 0x7E == some 448.0 &&
+     Nvfp4.floatToUe4m3Byte 1.0 == 0x38 &&
+     Nvfp4.floatToUe4m3Byte 999.0 == 0x7E)) && ok
+  for (rows, cols, hadBlock, seed) in [((64, 64, 0, 501) : Nat × Nat × Nat × UInt64),
+      (64, 128, 64, 502), (128, 128, 128, 503)] do
+    let tag := s!"NVFP4 [{rows}x{cols}] had{hadBlock}"
+    let w := gaussians seed (rows * cols) (if hadBlock > 0 then 31 else 0)
+    let hw := Array.replicate (rows * cols) 1.0
+    let x := gaussians (seed + 9) cols
+    match Nvfp4.quantizeTileWeighted? w hw rows cols hadBlock with
+    | none => ok := (← check s!"{tag} quantize" false) && ok
+    | some bytes =>
+      let expected := QuantFormat.nvfp4Tile.tiledBytes rows cols
+      ok := (← check s!"{tag} exact 2432B super-tile geometry"
+        (bytes.size == expected && bytes.size % 128 == 0)
+        s!"{bytes.size} B") && ok
+      match Nvfp4.dequantizeOriginal? bytes rows cols hadBlock, Nvfp4.gemv? bytes rows cols hadBlock x with
+      | some wd, some y =>
+        let wCos := cosineSim wd w
+        let yRef := gemvRef w rows cols x
+        let yCos := cosineSim y yRef
+        let yDeq := maxAbsDiff (gemvRef wd rows cols x) y
+        ok := (← check s!"{tag} FourOverSix weight/GEMV cosine ≥ 0.992 & fused==dequant"
+          (wCos ≥ 0.992 && yCos ≥ 0.992 && yDeq < 1.0e-8)
+          s!"wCos={wCos}, yCos={yCos}, Δ∞={yDeq}") && ok
+      | _, _ => ok := (← check s!"{tag} dequant/gemv" false) && ok
+      -- Inject 0x7F NaN micro-scale byte and verify fail-closed rejection
+      let poisoned := bytes.set! Nvfp4.microOff 0x7F
+      ok := (← check s!"{tag} rejects 0x7F NaN micro-scale fail-closed"
+        ((Nvfp4.dequantizeOriginal? poisoned rows cols hadBlock).isNone &&
+         (Nvfp4.gemv? poisoned rows cols hadBlock x).isNone)) && ok
+  return ok
+
+/-- Run all CPU tile reference self-tests (including Qwen4 `.fullVector` `hadBlock = 512` & `2048` and `NVFP4`). -/
 def runCpuTileSelfTests : IO Bool := do
   let mut ok := true
   ok := (← testFwht) && ok
@@ -675,6 +993,7 @@ def runCpuTileSelfTests : IO Bool := do
   ok := (← testSuperTile .hq4 128 128 64 0.992 24) && ok
   ok := (← testSuperTile .hq3Had 128 512 512 0.980 22) && ok
   ok := (← testSuperTile .hq2Had 64 2048 2048 0.930 23) && ok
+  ok := (← testNvfp4) && ok
   ok := (← testPage) && ok
   return ok
 

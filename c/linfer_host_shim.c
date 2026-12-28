@@ -915,7 +915,7 @@ LEAN_EXPORT lean_obj_res linfer_bank_open(b_lean_obj_arg path, uint64_t file_off
     const char *s = lean_string_cstr(path);
     size_t n = strlen(s);
     if (n == 0 || n + 1 != lean_string_size(path)) return linfer_err("invalid bank path", EINVAL);
-    if (file_off % LINFER_PAGE != 0 || byte_len == 0 || byte_len > (16ULL << 30))
+    if (file_off % LINFER_PAGE != 0 || byte_len == 0 || byte_len > (64ULL << 30))
         return linfer_err("invalid bank offset or byte_len", EINVAL);
     int fd = open_uncached(s, O_RDONLY);
     if (fd < 0) return linfer_err("uncached open failed", errno);
@@ -1029,6 +1029,42 @@ static void host_fwht64(float *x) {
             }
     for (uint32_t i = 0; i < 64u; i++) x[i] *= 0.125f;
 }
+static void host_fwht_n(float *x, uint32_t n) {
+    if (n == 64u) { host_fwht64(x); return; }
+    for (uint32_t len = 1; len < n; len <<= 1)
+        for (uint32_t i = 0; i < n; i += (len << 1))
+            for (uint32_t j = 0; j < len; j++) {
+                float a = x[i + j], b = x[i + j + len]; x[i + j] = a + b; x[i + j + len] = a - b;
+            }
+    float sc = 1.f / sqrtf((float)n);
+    for (uint32_t i = 0; i < n; i++) x[i] *= sc;
+}
+static inline float host_e2m1_to_f32(uint32_t c) {
+    static const float lut[8] = { 0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f };
+    float v = lut[c & 7u];
+    return (c & 8u) ? -v : v;
+}
+static inline float host_e4m3_to_f32(uint8_t b, int *ok) {
+    uint32_t em = b & 0x7Fu;
+    if (em == 0x7Fu) { if (ok) *ok = 0; return 0.f; }
+    uint32_t e = em >> 3, m = em & 7u;
+    float v = e ? ldexpf(1.f + (float)m * 0.125f, (int)e - 7) : ldexpf((float)m, -9);
+    return (b & 0x80u) ? -v : v;
+}
+static int validate_nvfp4_tiles(const uint8_t *w_ptr, uint32_t row_tiles, uint32_t col_tiles) {
+    size_t n_st = (size_t)row_tiles * col_tiles;
+    for (size_t t = 0; t < n_st; ++t) {
+        const uint8_t *st = w_ptr + t * 2432u;
+        for (uint32_t i = 0; i < 256u; ++i)
+            if ((st[2048u + i] & 0x7Fu) == 0x7Fu) return EINVAL;
+        for (uint32_t g = 0; g < 16u; ++g) {
+            uint32_t u;
+            memcpy(&u, st + 2304u + g * 4u, 4u);
+            if ((u & 0x7F800000u) == 0x7F800000u) return EINVAL;
+        }
+    }
+    return 0;
+}
 
 LEAN_EXPORT lean_obj_res linfer_bank_read_f32(uint64_t bank_id, uint64_t in_bank_off, uint32_t count, uint32_t dtype_tag) {
     if (count == 0u || count > (64u << 20)) return linfer_err("invalid read count", EINVAL);
@@ -1124,12 +1160,12 @@ LEAN_EXPORT lean_obj_res linfer_bank_embed_row(uint64_t bank_id, uint64_t in_ban
         if (delta > UINT64_MAX - in_bank_off) return linfer_err("embed_row offset overflow", EOVERFLOW);
         return linfer_bank_read_f32(bank_id, in_bank_off + delta, cols, fmt_tag);
     }
-    if (fmt_tag > 3u) return linfer_err("unsupported embed fmt_tag", EINVAL);
+    if (fmt_tag > 3u && fmt_tag != 7u) return linfer_err("unsupported embed fmt_tag", EINVAL);
     pthread_once(&g_gemm_once, gemm_init_once);
-    uint32_t cdsp_fmt = 3u - fmt_tag;
-    uint32_t bits = (cdsp_fmt == 0u) ? 8u : (cdsp_fmt == 1u) ? 4u : (cdsp_fmt == 2u) ? 3u : 2u;
+    uint32_t cdsp_fmt = (fmt_tag <= 3u) ? (3u - fmt_tag) : 0u;
+    uint32_t bits = (fmt_tag == 7u) ? 4u : ((cdsp_fmt == 0u) ? 8u : (cdsp_fmt == 1u) ? 4u : (cdsp_fmt == 2u) ? 3u : 2u);
     float offset = (cdsp_fmt == 0u) ? -128.f : (cdsp_fmt == 1u) ? -8.f : (cdsp_fmt == 2u) ? -4.f : -1.5f;
-    uint32_t gb = 8u * bits, pb = 64u * gb, total_st = pb + 128u;
+    uint32_t gb = 8u * bits, pb = 64u * gb, total_st = (fmt_tag == 7u) ? 2432u : (pb + 128u);
     uint32_t pad_rows = (rows + 63u) & ~63u, pad_cols = (cols + 63u) & ~63u;
     uint32_t col_tiles = pad_cols >> 6, rt = row_idx >> 6, lr = row_idx & 63u;
     uint64_t need_w = (uint64_t)(pad_rows >> 6) * col_tiles * total_st;
@@ -1147,16 +1183,39 @@ LEAN_EXPORT lean_obj_res linfer_bank_embed_row(uint64_t bank_id, uint64_t in_ban
         if (rrc != 0) { free(tmp); bank_release(b); return linfer_err("paged embed pread failed", rrc); }
         rt_ptr = tmp;
     } else rt_ptr = b->ptr + rt_off;
+    if (fmt_tag == 7u && validate_nvfp4_tiles(rt_ptr, 1u, col_tiles) != 0) {
+        if (tmp) free(tmp);
+        bank_release(b);
+        return linfer_err("nvfp4Tile NaN/non-finite scale rejected", EINVAL);
+    }
     float *row_pad = (float *)calloc(pad_cols, sizeof(float));
     if (!row_pad) { if (tmp) free(tmp); bank_release(b); return linfer_err("calloc failed", ENOMEM); }
     uint8_t u64[64];
-    for (uint32_t cg = 0; cg < col_tiles; cg++) {
-        const uint8_t *st = rt_ptr + (size_t)cg * total_st, *gp = st + lr * gb;
-        uint16_t sb = (uint16_t)st[pb + lr * 2u] | ((uint16_t)st[pb + lr * 2u + 1u] << 8);
-        float sc = host_fp16_to_f32(sb), *dst = row_pad + (cg << 6);
-        unpack_group64(gp, cdsp_fmt, bits, u64);
-        for (uint32_t k = 0; k < 64u; k++) dst[k] = sc * ((float)u64[k] + offset);
-        if (had_block == 64u && fmt_tag <= 2u) host_fwht64(dst);
+    if (fmt_tag == 7u) {
+        for (uint32_t cg = 0; cg < col_tiles; cg++) {
+            const uint8_t *st = rt_ptr + (size_t)cg * 2432u, *gp = st + lr * 32u, *ms = st + 2048u + lr * 4u;
+            float s2, *dst = row_pad + (cg << 6);
+            memcpy(&s2, st + 2304u + (lr >> 2) * 4u, 4u);
+            for (uint32_t blk = 0; blk < 4u; blk++) {
+                float eff = s2 * host_e4m3_to_f32(ms[blk], NULL);
+                for (uint32_t k = 0; k < 8u; k++) {
+                    uint8_t nb = gp[blk * 8u + k];
+                    dst[blk * 16u + 2u * k]      = eff * host_e2m1_to_f32(nb & 15u);
+                    dst[blk * 16u + 2u * k + 1u] = eff * host_e2m1_to_f32(nb >> 4);
+                }
+            }
+        }
+        if (had_block >= 64u && (had_block & (had_block - 1u)) == 0u && (cols % had_block) == 0u)
+            for (uint32_t off = 0; off < cols; off += had_block) host_fwht_n(row_pad + off, had_block);
+    } else {
+        for (uint32_t cg = 0; cg < col_tiles; cg++) {
+            const uint8_t *st = rt_ptr + (size_t)cg * total_st, *gp = st + lr * gb;
+            uint16_t sb = (uint16_t)st[pb + lr * 2u] | ((uint16_t)st[pb + lr * 2u + 1u] << 8);
+            float sc = host_fp16_to_f32(sb), *dst = row_pad + (cg << 6);
+            unpack_group64(gp, cdsp_fmt, bits, u64);
+            for (uint32_t k = 0; k < 64u; k++) dst[k] = sc * ((float)u64[k] + offset);
+            if (had_block == 64u && fmt_tag <= 2u) host_fwht64(dst);
+        }
     }
     if (tmp) free(tmp);
     bank_release(b);
@@ -1416,6 +1475,53 @@ static void host_gemm_range(const HostGemmCtx *c, uint32_t r0, uint32_t r1) {
         }
         return;
     }
+    if (c->fmt_tag == 7u) {
+        uint32_t ct = c->col_tiles;
+        for (uint32_t r = r0; r < r1; r++) {
+            uint32_t rt = r >> 6, lr = r & 63u;
+            for (uint32_t m = 0; m < c->m_tok; m++) {
+                float acc = 0.f;
+                const float *xm = c->x_raw ? (c->x_raw + (size_t)m * c->cols) : NULL;
+                for (uint32_t cg = 0; cg < ct; cg++) {
+                    const uint8_t *st = c->w_ptr + (size_t)(rt * ct + cg) * 2432u;
+                    const uint8_t *gp = st + lr * 32u, *ms = st + 2048u + lr * 4u;
+                    float s2, tile_acc = 0.f;
+                    memcpy(&s2, st + 2304u + (lr >> 2) * 4u, 4u);
+                    if (xm) {
+                        uint32_t base_c = cg << 6;
+                        for (uint32_t blk = 0; blk < 4u; blk++) {
+                            float blk_acc = 0.f, msf = host_e4m3_to_f32(ms[blk], NULL);
+                            uint32_t bc = base_c + (blk << 4);
+                            for (uint32_t k = 0; k < 8u; k++) {
+                                uint8_t nb = gp[blk * 8u + k];
+                                uint32_t c0 = bc + 2u * k;
+                                float x0 = (c0 < c->cols) ? xm[c0] : 0.f;
+                                float x1 = (c0 + 1u < c->cols) ? xm[c0 + 1u] : 0.f;
+                                blk_acc += host_e2m1_to_f32(nb & 15u) * x0 + host_e2m1_to_f32(nb >> 4) * x1;
+                            }
+                            tile_acc += msf * blk_acc;
+                        }
+                        acc += s2 * tile_acc;
+                    } else {
+                        size_t idx = (size_t)m * ct + cg;
+                        const int8_t *xq = c->xq_all + idx * 64u;
+                        for (uint32_t blk = 0; blk < 4u; blk++) {
+                            float blk_acc = 0.f, msf = host_e4m3_to_f32(ms[blk], NULL);
+                            for (uint32_t k = 0; k < 8u; k++) {
+                                uint8_t nb = gp[blk * 8u + k];
+                                blk_acc += host_e2m1_to_f32(nb & 15u) * (float)xq[blk * 16u + 2u * k] +
+                                           host_e2m1_to_f32(nb >> 4)  * (float)xq[blk * 16u + 2u * k + 1u];
+                            }
+                            tile_acc += msf * blk_acc;
+                        }
+                        acc += s2 * tile_acc * c->xs_all[idx];
+                    }
+                }
+                c->y_out[(size_t)m * c->rows + r] = acc;
+            }
+        }
+        return;
+    }
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     if (g_use_avx2) { host_gemm_quant_range_avx2(c, r0, r1); return; }
 #elif defined(LINFER_ARM_DOT)
@@ -1516,7 +1622,11 @@ static void quant_act_tiles(const float *x_in, uint32_t m_tok, uint32_t cols, ui
     for (uint32_t m = 0; m < m_tok; m++) {
         if (pad_cols > cols) memset(x_work + cols, 0, (size_t)(pad_cols - cols) * 4u);
         memcpy(x_work, x_in + (size_t)m * cols, (size_t)cols * 4u);
-        if (do_fwht) for (uint32_t cg = 0; cg < ct; cg++) host_fwht64(x_work + (cg << 6));
+        if (do_fwht >= 64u) {
+            for (uint32_t off = 0; off < cols; off += do_fwht) host_fwht_n(x_work + off, do_fwht);
+        } else if (do_fwht) {
+            for (uint32_t cg = 0; cg < ct; cg++) host_fwht64(x_work + (cg << 6));
+        }
         for (uint32_t cg = 0; cg < ct; cg++) {
             const float *xg = x_work + (cg << 6);
             float amax = 0.f;
@@ -1557,7 +1667,7 @@ static int quant_acts_make(const LinferGemmDesc *d, QuantActs *q) {
     q->bias = (float *)malloc(tiles * sizeof(float));
     float *work = (float *)calloc(pad_cols, sizeof(float));
     if (!q->xq || !q->xs || !q->bias || !work) { quant_acts_free(q); free(work); return ENOMEM; }
-    quant_act_tiles(d->x_in, d->m_tokens, d->cols, d->had_block == 64u, d->offset, q->xq, q->xs, q->bias, work);
+    quant_act_tiles(d->x_in, d->m_tokens, d->cols, d->had_block, d->offset, q->xq, q->xs, q->bias, work);
     free(work);
     return 0;
 }
@@ -1573,14 +1683,32 @@ static int cpu_gemm_run(const LinferGemmDesc *d) {
         if (rc) { free(tmp_w); return rc; }
         w_ptr = tmp_w;
     } else w_ptr = d->bank_ptr + d->in_bank_off;
+    uint32_t ct = (d->cols + 63u) >> 6;
+    if (d->fmt_tag == 7u && validate_nvfp4_tiles(w_ptr, (d->rows + 63u) >> 6, ct) != 0) {
+        free(tmp_w);
+        return EINVAL;
+    }
     QuantActs q = {0};
     if (d->fmt_tag <= 3u) {
         int rc = quant_acts_make(d, &q);
         if (rc) { free(tmp_w); return rc; }
     }
+    float *x_rot = NULL;
+    const float *x_use = d->x_in;
+    if (d->fmt_tag == 7u && d->had_block >= 64u) {
+        size_t x_cnt = (size_t)d->m_tokens * d->cols;
+        x_rot = (float *)malloc(x_cnt * sizeof(float));
+        if (!x_rot) { free(tmp_w); return ENOMEM; }
+        memcpy(x_rot, d->x_in, x_cnt * sizeof(float));
+        for (uint32_t m = 0; m < d->m_tokens; ++m)
+            for (uint32_t off = 0; off < d->cols; off += d->had_block)
+                host_fwht_n(x_rot + (size_t)m * d->cols + off, d->had_block);
+        x_use = x_rot;
+    }
     uint32_t gb = 8u * d->bits, pb = 64u * gb, rows = d->rows, m_tokens = d->m_tokens;
-    HostGemmCtx ctx = { d->fmt_tag, d->cdsp_fmt, d->bits, gb, pb, pb + 128u, m_tokens, rows, d->cols,
-                        (d->cols + 63u) >> 6, w_ptr, d->x_in, q.xs, q.bias, q.xq, d->y_out };
+    uint32_t tst = (d->fmt_tag == 7u) ? 2432u : (pb + 128u);
+    HostGemmCtx ctx = { d->fmt_tag, d->cdsp_fmt, d->bits, gb, pb, tst, m_tokens, rows, d->cols,
+                        ct, w_ptr, x_use, q.xs, q.bias, q.xq, d->y_out };
     if ((uint64_t)rows * d->cols * m_tokens < 262144ULL) {
         host_gemm_range(&ctx, 0u, rows);
     } else if (rows < 64u && m_tokens >= 4u) {
@@ -1591,6 +1719,7 @@ static int cpu_gemm_run(const LinferGemmDesc *d) {
         GemmStealCtx sctx = { ctx, 0u, step, 0u };
         par_run((rows + step - 1u) / step, host_gemm_steal_par, &sctx);
     }
+    free(x_rot);
     quant_acts_free(&q);
     free(tmp_w);
     return 0;
@@ -1616,7 +1745,7 @@ static int linfer_cdsp_gemm(const LinferGemmDesc *d, int *rc) {
 #ifdef LINFER_ENABLE_CUDA
 static int linfer_cuda_gemm(const LinferGemmDesc *d, int *rc) {
     const char *mib = getenv("LINFER_CUDA_MIB");
-    if (!mib || d->cdsp_h64 || d->fmt_tag > 3u) return 0;
+    if (!mib || d->cdsp_h64 || (d->fmt_tag > 3u && d->fmt_tag != 7u)) return 0;
     QuantActs q = {0};
     if ((*rc = quant_acts_make(d, &q))) return 1;
     *rc = cuda_projection(mib, (LinferBank *)d->bank, d->bank_id, d->in_bank_off, d->need_w, q.xq, q.xs, q.bias,
@@ -1630,25 +1759,29 @@ LEAN_EXPORT lean_obj_res linfer_bank_gemm(uint64_t cdsp_h64, uint64_t src_bank_i
     if (!lean_is_sarray(x_obj)) return linfer_err("x_f32 is not a ByteArray", EINVAL);
     if (!m_tokens || m_tokens > 4096u || !rows || rows > 300000u || !cols || cols > 65536u)
         return linfer_err("gemm shape rejected", EINVAL);
-    if (fmt_tag > 6u || fmt_tag == 4u) return linfer_err("unsupported gemm fmt_tag", EINVAL);
+    if (fmt_tag > 7u || fmt_tag == 4u) return linfer_err("unsupported gemm fmt_tag", EINVAL);
     pthread_once(&g_gemm_once, gemm_init_once);
     uint64_t x_need = (uint64_t)m_tokens * cols * 4u, y_need = (uint64_t)m_tokens * rows * 4u;
     if (lean_sarray_size(x_obj) != x_need) return linfer_err("x_f32 byte length mismatch", EINVAL);
     uint32_t cdsp_fmt = (fmt_tag <= 3u) ? (3u - fmt_tag) : 0u;
-    uint32_t bits = (cdsp_fmt == 0u) ? 8u : (cdsp_fmt == 1u) ? 4u : (cdsp_fmt == 2u) ? 3u : 2u;
-    float offset = (cdsp_fmt == 0u) ? -128.f : (cdsp_fmt == 1u) ? -8.f : (cdsp_fmt == 2u) ? -4.f : -1.5f;
+    uint32_t bits = (fmt_tag == 7u) ? 7u : ((cdsp_fmt == 0u) ? 8u : (cdsp_fmt == 1u) ? 4u : (cdsp_fmt == 2u) ? 3u : 2u);
+    float offset = (fmt_tag == 7u) ? 0.f : ((cdsp_fmt == 0u) ? -128.f : (cdsp_fmt == 1u) ? -8.f : (cdsp_fmt == 2u) ? -4.f : -1.5f);
     uint32_t pad_rows = (rows + 63u) & ~63u, ct = (cols + 63u) >> 6;
-    uint64_t need_w = (fmt_tag <= 3u) ? ((uint64_t)(pad_rows >> 6) * ct * (512u * bits + 128u))
+    uint64_t need_w = (fmt_tag == 7u) ? ((uint64_t)(pad_rows >> 6) * ct * 2432ULL)
+                    : (fmt_tag <= 3u) ? ((uint64_t)(pad_rows >> 6) * ct * (512u * bits + 128u))
                                       : ((uint64_t)rows * cols * ((fmt_tag == 5u) ? 2u : 4u));
     LinferBank *b = bank_acquire(src_bank_id);
     if (!b) return linfer_err("invalid src_bank_id", EINVAL);
     if (in_bank_off > b->byte_len || need_w > b->byte_len - in_bank_off) {
         bank_release(b); return linfer_err("gemm weight slice out of bounds", EINVAL);
     }
+    uint32_t eff_had = (fmt_tag == 7u && had_block >= 64u && (had_block & (had_block - 1u)) == 0u && (cols % had_block) == 0u)
+                     ? had_block
+                     : ((had_block == 64u && fmt_tag <= 2u) ? 64u : 0u);
     lean_object *y_ba = lean_alloc_sarray(1, (size_t)y_need, (size_t)y_need);
     LinferGemmDesc d = {
         .fmt_tag = fmt_tag, .cdsp_fmt = cdsp_fmt, .bits = bits,
-        .had_block = (had_block == 64u && fmt_tag <= 2u) ? 64u : 0u,
+        .had_block = eff_had,
         .m_tokens = m_tokens, .rows = rows, .cols = cols, .offset = offset,
         .bank = b, .bank_ptr = b->paged ? NULL : b->ptr, .bank_id = src_bank_id,
         .bank_bytes = b->byte_len, .bank_slot = (uint32_t)(b - g_banks),
@@ -2290,6 +2423,10 @@ static void moe_routed_par(const void *vctx, uint32_t tid, uint32_t nth) {
         int rc = gu_w && dn_w ? 0 : ENOMEM;
         if (!rc && !hit && c->b_gu->paged) rc = moe_read_expert(c->b_gu, gu, gu_w, (size_t)c->gu_one);
         if (!rc && !hit && c->b_dn->paged) rc = moe_read_expert(c->b_dn, dn, dn_w, (size_t)c->dn_one);
+        if (!rc && c->fmt_tag == 7u) {
+            rc = validate_nvfp4_tiles(gu_w, gu_rows >> 6, ct_h);
+            if (!rc) rc = validate_nvfp4_tiles(dn_w, c->h_dim >> 6, ct_ei);
+        }
         if (rc) {
             if (slot) moe_cache_release(slot, 0);
             __atomic_store_n(&c->err_rc, rc, __ATOMIC_RELAXED);
@@ -2928,14 +3065,14 @@ LEAN_EXPORT lean_obj_res linfer_cdsp_close(uint64_t h64) {
 /* Host and CUDA experts share quantized inputs. The CDSP reads the floats. */
 static int moe_acts_make(const LinferMoeDesc *d, MoeRoutedCtx *c, QuantActs *q) {
     LinferGemmDesc g = { .x_in = d->x_in, .m_tokens = d->m_tokens, .cols = c->h_dim,
-                         .had_block = c->do_fwht ? 64u : 0u, .offset = c->offset };
+                         .had_block = c->do_fwht, .offset = c->offset };
     int rc = quant_acts_make(&g, q);
     if (!rc) { c->xq_in = q->xq; c->xs_in = q->xs; c->bias_in = q->bias; }
     return rc;
 }
 
 static int linfer_cdsp_moe(const LinferMoeDesc *d, int *rc) {
-    if (!d->cdsp_h64 || (d->paged && d->m_tokens < cdsp_m_threshold())) return 0;
+    if (!d->cdsp_h64 || d->fmt_tag > 3u || (d->paged && d->m_tokens < cdsp_m_threshold())) return 0;
     *rc = moe_routed_cdsp(d->cdsp_h64, (const MoeRoutedCtx *)d->ctx, d->x_in);
     return 1;
 }
@@ -2969,7 +3106,7 @@ static int linfer_cpu_moe(const LinferMoeDesc *d, int *rc) {
 LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off, uint64_t dn_bank_id, uint64_t dn_off, uint32_t fmt_tag, uint32_t had_block, uint32_t m_tok, uint32_t h_dim, uint32_t num_exp, uint32_t top_k, uint32_t ei, b_lean_obj_arg x_obj, b_lean_obj_arg rlog_obj, b_lean_obj_arg sh_out_obj, b_lean_obj_arg sh_gate_obj, uint64_t expert_cdsp) {
     if (!lean_is_sarray(x_obj) || !lean_is_sarray(rlog_obj) || !lean_is_sarray(sh_out_obj) || !lean_is_sarray(sh_gate_obj))
         return linfer_err("moe_routed arg is not ByteArray", EINVAL);
-    if (fmt_tag > 3u || !m_tok || m_tok > 4096u || h_dim < 64u || h_dim > 16384u || (h_dim & 63u) ||
+    if ((fmt_tag > 3u && fmt_tag != 7u) || !m_tok || m_tok > 4096u || h_dim < 64u || h_dim > 16384u || (h_dim & 63u) ||
         !num_exp || num_exp > 1024u || !top_k || top_k > num_exp || top_k > 32u ||
         ei < 64u || ei > 16384u || (ei & 63u))
         return linfer_err("moe_routed shape rejected", EINVAL);
@@ -2986,10 +3123,14 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
     if (use_cuda) return linfer_err("CUDA experts not compiled", ENOTSUP);
 #endif
     pthread_once(&g_gemm_once, gemm_init_once);
-    uint32_t cdsp_fmt = 3u - fmt_tag;
-    uint32_t bits = (cdsp_fmt == 0u) ? 8u : (cdsp_fmt == 1u) ? 4u : (cdsp_fmt == 2u) ? 3u : 2u;
-    float offset = (cdsp_fmt == 0u) ? -128.f : (cdsp_fmt == 1u) ? -8.f : (cdsp_fmt == 2u) ? -4.f : -1.5f;
-    uint32_t gb = 8u * bits, pb = 64u * gb, tst = pb + 128u, do_fwht = (had_block == 64u && fmt_tag <= 2u) ? 1u : 0u;
+    uint32_t cdsp_fmt = (fmt_tag <= 3u) ? (3u - fmt_tag) : 0u;
+    uint32_t bits = (fmt_tag == 7u) ? 7u : ((cdsp_fmt == 0u) ? 8u : (cdsp_fmt == 1u) ? 4u : (cdsp_fmt == 2u) ? 3u : 2u);
+    float offset = (fmt_tag == 7u) ? 0.f : ((cdsp_fmt == 0u) ? -128.f : (cdsp_fmt == 1u) ? -8.f : (cdsp_fmt == 2u) ? -4.f : -1.5f);
+    uint32_t gb = 8u * ((fmt_tag == 7u) ? 4u : bits), pb = 64u * gb;
+    uint32_t tst = (fmt_tag == 7u) ? 2432u : (pb + 128u);
+    uint32_t do_fwht = (fmt_tag == 7u && had_block >= 64u && (had_block & (had_block - 1u)) == 0u && (h_dim % had_block) == 0u && (ei % had_block) == 0u)
+                     ? had_block
+                     : ((had_block == 64u && fmt_tag <= 2u) ? 64u : 0u);
     uint32_t ct_h = h_dim >> 6, ct_ei = ei >> 6, gu_rows = 2u * ei;
     uint64_t gu_one = (uint64_t)(gu_rows >> 6) * ct_h * tst, dn_one = (uint64_t)ct_h * ct_ei * tst;
     LinferBank *b_gu = bank_acquire(gu_bank_id);
@@ -3094,6 +3235,9 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
 /* GPU-resident sessions (SPEC_CARDS/CUDA_RESIDENT.md, SPEC_CARDS/VULKAN_RESIDENT.md): at most one per process. */
 #ifdef LINFER_ENABLE_CUDA
 #include "../cuda/share.h"
+#include "../cuda/cohere_asr.h"
+#include "../cuda/qwen35_ocr.h"
+#include "../cuda/qwen3_tei.h"
 #endif
 #ifdef LINFER_ENABLE_VULKAN
 #include "../vulkan/resident.h"
@@ -3228,6 +3372,30 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_prefill(b_lean_obj_arg tokens, 
              : g_resident_ops->prefill(g_resident, (const int32_t *)lean_sarray_cptr(tokens), (int)n, mtp != 0, &next);
     return resident_done(rc, lean_box_uint32((uint32_t)next));
 }
+LEAN_EXPORT lean_obj_res linfer_resident_session_prefill_mm(b_lean_obj_arg tokens, b_lean_obj_arg images, uint32_t mtp) {
+    int32_t next = 0, exp_len = 0;
+    resident_lock();
+    if (g_resident) g_resident_ops->clear(g_resident);
+    size_t n = lean_sarray_size(tokens) / 4;
+    size_t ilen = lean_sarray_size(images);
+    int rc = EINVAL;
+    if (g_resident && n && n <= INT_MAX && lean_sarray_size(tokens) % 4 == 0) {
+#ifdef LINFER_ENABLE_CUDA
+        if (g_resident_ops == &cuda_ops) {
+            rc = linfer_resident_prefill_mm((LinferResident *)g_resident, (const int32_t *)lean_sarray_cptr(tokens),
+                                            (int)n, ilen ? lean_sarray_cptr(images) : NULL, ilen, mtp != 0, &next, &exp_len);
+        } else
+#endif
+        if (ilen == 0) {
+            exp_len = (int32_t)n;
+            rc = g_resident_ops->prefill(g_resident, (const int32_t *)lean_sarray_cptr(tokens), (int)n, mtp != 0, &next);
+        } else {
+            rc = ENOTSUP;
+        }
+    }
+    uint64_t packed = ((uint64_t)(uint32_t)exp_len << 32) | (uint64_t)(uint32_t)next;
+    return resident_done(rc, lean_box_uint64(packed));
+}
 LEAN_EXPORT lean_obj_res linfer_resident_session_draft(uint32_t token) { /* low half: token, high half: probability bits */
     int32_t next = 0;
     float prob = 0.f;
@@ -3284,11 +3452,594 @@ static int resident_step(uint32_t slot, uint32_t tok, uint32_t width, lean_objec
 RESIDENT_CHAT(linfer_resident_session_step, (uint32_t slot, uint32_t tok, uint32_t width), lean_object *, ((void)slot, (void)tok, (void)width, SHARED(resident_step(slot, tok, width, &out), ENOTSUP)), out ? out : lean_box(0))
 RESIDENT_CHAT(linfer_resident_session_keep, (uint32_t slot, uint32_t n), int, ((void)slot, (void)n, SHARED(slot < RCHATS && n <= RSTEP ? linfer_resident_keep(g_share.r, (int)slot, (int)n) : EINVAL, ENOTSUP)), ((void)out, lean_box(0)))
 RESIDENT_CHAT(linfer_resident_session_drop, (uint32_t slot), int, ((void)slot, SHARED(slot < RCHATS ? s_drop(&g_share, (int)slot) : EINVAL, ENOTSUP)), ((void)out, lean_box(0)))
+
+#ifdef LINFER_ENABLE_CUDA
+static LinferCohereAsr g_cohere_asr;
+static int g_cohere_asr_open = 0;
+static pthread_mutex_t g_cohere_asr_open_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void asr_sse_piece_cb(const char *piece, size_t len, void *user) {
+    int fd = *(const int *)user;
+    if (fd <= 0 || len == 0) return;
+    char esc[1024];
+    size_t eo = 0;
+    for (size_t i = 0; i < len && eo + 8 < sizeof(esc); ++i) {
+        unsigned char c = (unsigned char)piece[i];
+        if (c == '"') { esc[eo++] = '\\'; esc[eo++] = '"'; }
+        else if (c == '\\') { esc[eo++] = '\\'; esc[eo++] = '\\'; }
+        else if (c == '\n') { esc[eo++] = '\\'; esc[eo++] = 'n'; }
+        else if (c == '\r') { esc[eo++] = '\\'; esc[eo++] = 'r'; }
+        else if (c == '\t') { esc[eo++] = '\\'; esc[eo++] = 't'; }
+        else if (c >= 0x20u) { esc[eo++] = (char)c; }
+    }
+    esc[eo] = '\0';
+    char pkt[1280];
+    int n = snprintf(
+        pkt, sizeof(pkt),
+        "data: {\"id\":\"chatcmpl-asr\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"}}]}\n\n",
+        esc
+    );
+    if (n <= 0) return;
+    size_t total = (size_t)n < sizeof(pkt) ? (size_t)n : sizeof(pkt) - 1u;
+    size_t off = 0;
+    while (off < total) {
+        ssize_t w = send(fd, pkt + off, total - off, MSG_NOSIGNAL);
+        if (w > 0) off += (size_t)w;
+        else if (w < 0 && errno == EINTR) continue;
+        else break;
+    }
+}
+
+LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_open(b_lean_obj_arg path) {
+    if (strlen(lean_string_cstr(path)) + 1 != lean_string_size(path))
+        return linfer_err("cohere asr open: NUL in path", EINVAL);
+    pthread_mutex_lock(&g_cohere_asr_open_mu);
+    if (g_cohere_asr_open) {
+        pthread_mutex_unlock(&g_cohere_asr_open_mu);
+        return linfer_err("cohere asr session already open", EBUSY);
+    }
+    int rc = linfer_cohere_asr_open(&g_cohere_asr, lean_string_cstr(path));
+    if (rc == 0) g_cohere_asr_open = 1;
+    pthread_mutex_unlock(&g_cohere_asr_open_mu);
+    return rc ? linfer_err("cohere asr open", rc) : lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_close(uint32_t tag) {
+    (void)tag;
+    pthread_mutex_lock(&g_cohere_asr_open_mu);
+    if (g_cohere_asr_open) {
+        linfer_cohere_asr_close(&g_cohere_asr);
+        g_cohere_asr_open = 0;
+    }
+    pthread_mutex_unlock(&g_cohere_asr_open_mu);
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_transcribe(
+    b_lean_obj_arg audio, b_lean_obj_arg lang, uint32_t clean_mode, uint32_t want_words, uint32_t stream_fd
+) {
+    if (!g_cohere_asr_open) return linfer_err("cohere asr not open", EINVAL);
+    if (!lean_is_sarray(audio)) return linfer_err("cohere asr audio is not ByteArray", EINVAL);
+    const uint8_t *abuf = lean_sarray_cptr(audio);
+    size_t alen = lean_sarray_size(audio);
+    const char *lstr = lean_string_cstr(lang);
+    int sfd = (int)stream_fd;
+    LinferAsrResult res;
+    int rc = linfer_cohere_asr_transcribe(
+        &g_cohere_asr, abuf, alen, lstr, clean_mode != 0, want_words != 0,
+        sfd > 0 ? asr_sse_piece_cb : NULL, sfd > 0 ? &sfd : NULL, &res
+    );
+    if (rc != 0) return linfer_err("cohere asr transcribe", rc);
+
+    uint32_t lang_len = (uint32_t)strlen(res.detected_lang);
+    uint32_t text_len = res.text ? (uint32_t)strlen(res.text) : 0u;
+    uint32_t n_words = (uint32_t)(res.n_words > 0 ? res.n_words : 0);
+    size_t words_bytes = 0;
+    for (uint32_t i = 0; i < n_words; ++i) {
+        words_bytes += 12u + strlen(res.words[i].word);
+    }
+    size_t total = 20u + (size_t)lang_len + (size_t)text_len + words_bytes;
+    lean_object *out = lean_alloc_sarray(1, total, total);
+    uint8_t *p = lean_sarray_cptr(out);
+    uint32_t was_auto = (uint32_t)(res.lang_was_auto ? 1u : 0u);
+    uint32_t dur_ms = (uint32_t)(res.duration_s >= 0.f ? (res.duration_s * 1000.f + 0.5f) : 0.f);
+    memcpy(p + 0, &was_auto, 4);
+    memcpy(p + 4, &dur_ms, 4);
+    memcpy(p + 8, &lang_len, 4);
+    memcpy(p + 12, &text_len, 4);
+    memcpy(p + 16, &n_words, 4);
+    size_t o = 20u;
+    if (lang_len) { memcpy(p + o, res.detected_lang, lang_len); o += lang_len; }
+    if (text_len) { memcpy(p + o, res.text, text_len); o += text_len; }
+    for (uint32_t i = 0; i < n_words; ++i) {
+        uint32_t scs = (uint32_t)(res.words[i].start_s >= 0.f ? (res.words[i].start_s * 100.f + 0.5f) : 0.f);
+        uint32_t ecs = (uint32_t)(res.words[i].end_s >= 0.f ? (res.words[i].end_s * 100.f + 0.5f) : 0.f);
+        uint32_t wl = (uint32_t)strlen(res.words[i].word);
+        memcpy(p + o, &scs, 4); o += 4;
+        memcpy(p + o, &ecs, 4); o += 4;
+        memcpy(p + o, &wl, 4);  o += 4;
+        if (wl) { memcpy(p + o, res.words[i].word, wl); o += wl; }
+    }
+    linfer_cohere_asr_free_result(&res);
+    return lean_io_result_mk_ok(out);
+}
+
+static LinferOcrSession *g_qwen35_ocr = NULL;
+static pthread_mutex_t g_qwen35_ocr_open_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void ocr_sse_piece_cb(const char *piece, size_t len, void *user) {
+    int fd = *(const int *)user;
+    if (fd <= 0 || len == 0) return;
+    char esc[1024];
+    size_t eo = 0;
+    for (size_t i = 0; i < len && eo + 8 < sizeof(esc); ++i) {
+        unsigned char c = (unsigned char)piece[i];
+        if (c == '"') { esc[eo++] = '\\'; esc[eo++] = '"'; }
+        else if (c == '\\') { esc[eo++] = '\\'; esc[eo++] = '\\'; }
+        else if (c == '\n') { esc[eo++] = '\\'; esc[eo++] = 'n'; }
+        else if (c == '\r') { esc[eo++] = '\\'; esc[eo++] = 'r'; }
+        else if (c == '\t') { esc[eo++] = '\\'; esc[eo++] = 't'; }
+        else if (c >= 0x20u) { esc[eo++] = (char)c; }
+    }
+    esc[eo] = '\0';
+    char pkt[1280];
+    int n = snprintf(
+        pkt, sizeof(pkt),
+        "data: {\"id\":\"chatcmpl-ocr\",\"object\":\"chat.completion.chunk\",\"model\":\"lighton-ocr-3-4b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},\"finish_reason\":null}]}\n\n",
+        esc
+    );
+    if (n <= 0) return;
+    size_t total = (size_t)n < sizeof(pkt) ? (size_t)n : sizeof(pkt) - 1u;
+    size_t off = 0;
+    while (off < total) {
+        ssize_t w = send(fd, pkt + off, total - off, MSG_NOSIGNAL);
+        if (w > 0) off += (size_t)w;
+        else if (w < 0 && errno == EINTR) continue;
+        else break;
+    }
+}
+
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_open(
+    b_lean_obj_arg locr_path, b_lean_obj_arg vit_path, b_lean_obj_arg lora_path
+) {
+    const char *lp = lean_string_cstr(locr_path);
+    const char *vp = lean_string_cstr(vit_path);
+    const char *ap = lean_string_cstr(lora_path);
+    if (strlen(lp) + 1 != lean_string_size(locr_path) ||
+        strlen(vp) + 1 != lean_string_size(vit_path) ||
+        strlen(ap) + 1 != lean_string_size(lora_path))
+        return linfer_err("qwen35 ocr open: NUL in path", EINVAL);
+    pthread_mutex_lock(&g_qwen35_ocr_open_mu);
+    if (g_qwen35_ocr != NULL) {
+        pthread_mutex_unlock(&g_qwen35_ocr_open_mu);
+        return linfer_err("qwen35 ocr session already open", EBUSY);
+    }
+    int rc = linfer_qwen35_ocr_open(
+        &g_qwen35_ocr,
+        lp,
+        vp[0] ? vp : NULL,
+        ap[0] ? ap : NULL
+    );
+    pthread_mutex_unlock(&g_qwen35_ocr_open_mu);
+    return rc ? linfer_err("qwen35 ocr open", rc) : lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_close(uint32_t tag) {
+    (void)tag;
+    pthread_mutex_lock(&g_qwen35_ocr_open_mu);
+    if (g_qwen35_ocr != NULL) {
+        linfer_qwen35_ocr_close(g_qwen35_ocr);
+        g_qwen35_ocr = NULL;
+    }
+    pthread_mutex_unlock(&g_qwen35_ocr_open_mu);
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_reload_lora(
+    b_lean_obj_arg lora_path, uint32_t force
+) {
+    const char *ap = lean_string_cstr(lora_path);
+    if (strlen(ap) + 1 != lean_string_size(lora_path))
+        return linfer_err("qwen35 ocr reload lora: NUL in path", EINVAL);
+    if (!g_qwen35_ocr) return linfer_err("qwen35 ocr not open", EINVAL);
+    int rc = linfer_qwen35_ocr_reload_lora(g_qwen35_ocr, ap, force != 0);
+    if (rc != 0) return linfer_err("qwen35 ocr reload lora", rc);
+    char info[160];
+    pthread_mutex_lock(&g_qwen35_ocr->mu);
+    snprintf(info, sizeof(info), "%d:%s", g_qwen35_ocr->lora_active ? 1 : 0, g_qwen35_ocr->lora_name);
+    pthread_mutex_unlock(&g_qwen35_ocr->mu);
+    return lean_io_result_mk_ok(lean_mk_string(info));
+}
+
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_run(
+    b_lean_obj_arg img, uint32_t max_tokens, uint32_t max_edge, b_lean_obj_arg lora_override, uint32_t stream_fd
+) {
+    if (!g_qwen35_ocr) return linfer_err("qwen35 ocr not open", EINVAL);
+    if (!lean_is_sarray(img)) return linfer_err("qwen35 ocr img is not ByteArray", EINVAL);
+    const char *ov = lean_string_cstr(lora_override);
+    if (strlen(ov) + 1 != lean_string_size(lora_override))
+        return linfer_err("qwen35 ocr run: NUL in lora_override", EINVAL);
+    const char *ov_arg = NULL;
+    if (ov[0] != '\0') {
+        ov_arg = (strcmp(ov, "__NONE__") == 0) ? "" : ov;
+    }
+    const uint8_t *ibuf = lean_sarray_cptr(img);
+    size_t ilen = lean_sarray_size(img);
+    int sfd = (int)stream_fd;
+    LinferOcrResult res;
+    int rc = linfer_qwen35_ocr_run(
+        g_qwen35_ocr, ibuf, ilen, NULL, 0,
+        (int)max_tokens, (int)max_edge, ov_arg,
+        sfd > 0 ? ocr_sse_piece_cb : NULL, sfd > 0 ? &sfd : NULL, &res
+    );
+    if (rc != 0) return linfer_err("qwen35 ocr run", rc);
+
+    uint32_t lname_len = (uint32_t)strlen(res.lora_name);
+    uint32_t text_len = res.text ? (uint32_t)strlen(res.text) : 0u;
+    size_t total = 44u + (size_t)lname_len + (size_t)text_len;
+    lean_object *out = lean_alloc_sarray(1, total, total);
+    uint8_t *p = lean_sarray_cptr(out);
+    uint32_t u_nvis = (uint32_t)(res.visual_tokens > 0 ? res.visual_tokens : 0);
+    uint32_t u_ptok = (uint32_t)(res.prompt_tokens > 0 ? res.prompt_tokens : 0);
+    uint32_t u_gtok = (uint32_t)(res.generated_tokens > 0 ? res.generated_tokens : 0);
+    uint32_t u_step = (uint32_t)(res.verify_steps > 0 ? res.verify_steps : 0);
+    uint32_t u_lact = (uint32_t)(res.lora_active ? 1u : 0u);
+    uint32_t u_vit  = (uint32_t)(res.vit_ms >= 0.0 ? (res.vit_ms * 1000.0 + 0.5) : 0.0);
+    uint32_t u_pf   = (uint32_t)(res.prefill_ms >= 0.0 ? (res.prefill_ms * 1000.0 + 0.5) : 0.0);
+    uint32_t u_dec  = (uint32_t)(res.decode_ms >= 0.0 ? (res.decode_ms * 1000.0 + 0.5) : 0.0);
+    uint32_t u_tot  = (uint32_t)(res.elapsed_ms >= 0.0 ? (res.elapsed_ms * 1000.0 + 0.5) : 0.0);
+    memcpy(p +  0, &u_nvis, 4);
+    memcpy(p +  4, &u_ptok, 4);
+    memcpy(p +  8, &u_gtok, 4);
+    memcpy(p + 12, &u_step, 4);
+    memcpy(p + 16, &u_lact, 4);
+    memcpy(p + 20, &u_vit,  4);
+    memcpy(p + 24, &u_pf,   4);
+    memcpy(p + 28, &u_dec,  4);
+    memcpy(p + 32, &u_tot,  4);
+    memcpy(p + 36, &lname_len, 4);
+    memcpy(p + 40, &text_len,  4);
+    size_t o = 44u;
+    if (lname_len) { memcpy(p + o, res.lora_name, lname_len); o += lname_len; }
+    if (text_len)  { memcpy(p + o, res.text, text_len); o += text_len; }
+    linfer_qwen35_ocr_free_result(&res);
+    return lean_io_result_mk_ok(out);
+}
+
+static LinferTeiSession *g_qwen3_tei = NULL;
+static pthread_mutex_t g_qwen3_tei_open_mu = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    char *data;
+    size_t len, cap;
+    int oom;
+} TeiStrBuf;
+
+static int tei_sb_reserve(TeiStrBuf *b, size_t add) {
+    if (b->oom) return -1;
+    if (b->len + add + 1u <= b->cap) return 0;
+    size_t nc = b->cap ? b->cap * 2u : 4096u;
+    while (nc < b->len + add + 1u) nc *= 2u;
+    char *np = (char *)realloc(b->data, nc);
+    if (!np) { b->oom = 1; return -1; }
+    b->data = np;
+    b->cap = nc;
+    return 0;
+}
+
+static void tei_sb_append(TeiStrBuf *b, const char *s, size_t n) {
+    if (n == 0 || tei_sb_reserve(b, n) != 0) return;
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+}
+
+static void tei_sb_cstr(TeiStrBuf *b, const char *s) {
+    tei_sb_append(b, s, strlen(s));
+}
+
+static void tei_sb_char(TeiStrBuf *b, char c) {
+    tei_sb_append(b, &c, 1u);
+}
+
+static void tei_sb_json_escaped(TeiStrBuf *b, const char *s, size_t n) {
+    static const char k_hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"') tei_sb_append(b, "\\\"", 2u);
+        else if (c == '\\') tei_sb_append(b, "\\\\", 2u);
+        else if (c == '\n') tei_sb_append(b, "\\n", 2u);
+        else if (c == '\r') tei_sb_append(b, "\\r", 2u);
+        else if (c == '\t') tei_sb_append(b, "\\t", 2u);
+        else if (c == '\b') tei_sb_append(b, "\\b", 2u);
+        else if (c == '\f') tei_sb_append(b, "\\f", 2u);
+        else if (c < 0x20u) {
+            char u[6] = { '\\', 'u', '0', '0', k_hex[c >> 4], k_hex[c & 15u] };
+            tei_sb_append(b, u, 6u);
+        } else {
+            tei_sb_char(b, (char)c);
+        }
+    }
+}
+
+static void tei_sb_float(TeiStrBuf *b, float v) {
+    if (!isfinite(v)) v = 0.0f;
+    char tmp[48];
+    int n = snprintf(tmp, sizeof(tmp), "%.8g", (double)v);
+    if (n > 0) tei_sb_append(b, tmp, (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1u);
+    else tei_sb_char(b, '0');
+}
+
+static void tei_sb_base64(TeiStrBuf *b, const uint8_t *src, size_t n) {
+    static const char k_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t out_n = ((n + 2u) / 3u) * 4u;
+    if (tei_sb_reserve(b, out_n) != 0) return;
+    char *dst = b->data + b->len;
+    size_t o = 0, i = 0;
+    for (; i + 3u <= n; i += 3u) {
+        uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1u] << 8) | (uint32_t)src[i + 2u];
+        dst[o++] = k_b64[(v >> 18) & 63u];
+        dst[o++] = k_b64[(v >> 12) & 63u];
+        dst[o++] = k_b64[(v >> 6) & 63u];
+        dst[o++] = k_b64[v & 63u];
+    }
+    if (i < n) {
+        uint32_t v = (uint32_t)src[i] << 16;
+        if (i + 1u < n) v |= (uint32_t)src[i + 1u] << 8;
+        dst[o++] = k_b64[(v >> 18) & 63u];
+        dst[o++] = k_b64[(v >> 12) & 63u];
+        dst[o++] = (i + 1u < n) ? k_b64[(v >> 6) & 63u] : '=';
+        dst[o++] = '=';
+    }
+    b->len += o;
+    b->data[b->len] = '\0';
+}
+
+static int tei_unpack_docs(
+    const uint8_t *buf, size_t sz,
+    const char ***out_ptrs, size_t **out_lens, int *out_n
+) {
+    if (sz < 4u) return EINVAL;
+    uint32_t n = 0;
+    memcpy(&n, buf, 4u);
+    if (n > 4096u) return EINVAL;
+    *out_n = (int)n;
+    if (n == 0u) { *out_ptrs = NULL; *out_lens = NULL; return 0; }
+    const char **ptrs = (const char **)malloc((size_t)n * sizeof(char *));
+    size_t *lens = (size_t *)malloc((size_t)n * sizeof(size_t));
+    if (!ptrs || !lens) { free((void *)ptrs); free(lens); return ENOMEM; }
+    size_t cur = 4u;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (cur + 4u > sz) { free((void *)ptrs); free(lens); return EINVAL; }
+        uint32_t sl = 0;
+        memcpy(&sl, buf + cur, 4u);
+        cur += 4u;
+        if (cur + (size_t)sl > sz) { free((void *)ptrs); free(lens); return EINVAL; }
+        ptrs[i] = (const char *)(buf + cur);
+        lens[i] = (size_t)sl;
+        cur += (size_t)sl;
+    }
+    if (cur != sz) { free((void *)ptrs); free(lens); return EINVAL; }
+    *out_ptrs = ptrs;
+    *out_lens = lens;
+    return 0;
+}
+
+typedef struct {
+    int index;
+    float score;
+} TeiRankedItem;
+
+static int tei_cmp_ranked_desc(const void *a, const void *b) {
+    const TeiRankedItem *x = (const TeiRankedItem *)a;
+    const TeiRankedItem *y = (const TeiRankedItem *)b;
+    if (x->score > y->score) return -1;
+    if (x->score < y->score) return 1;
+    return (x->index < y->index) ? -1 : (x->index > y->index ? 1 : 0);
+}
+
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_open(b_lean_obj_arg ltei_path) {
+    const char *lp = lean_string_cstr(ltei_path);
+    if (strlen(lp) + 1 != lean_string_size(ltei_path))
+        return linfer_err("qwen3 tei open: NUL in path", EINVAL);
+    pthread_mutex_lock(&g_qwen3_tei_open_mu);
+    if (g_qwen3_tei != NULL) {
+        pthread_mutex_unlock(&g_qwen3_tei_open_mu);
+        return linfer_err("qwen3 tei session already open", EBUSY);
+    }
+    int rc = linfer_qwen3_tei_open(&g_qwen3_tei, lp);
+    pthread_mutex_unlock(&g_qwen3_tei_open_mu);
+    return rc ? linfer_err("qwen3 tei open", rc) : lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_close(uint32_t tag) {
+    (void)tag;
+    pthread_mutex_lock(&g_qwen3_tei_open_mu);
+    if (g_qwen3_tei != NULL) {
+        linfer_qwen3_tei_close(g_qwen3_tei);
+        g_qwen3_tei = NULL;
+    }
+    pthread_mutex_unlock(&g_qwen3_tei_open_mu);
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_rerank(
+    b_lean_obj_arg query, b_lean_obj_arg instruction, b_lean_obj_arg docs_packed,
+    uint32_t max_len, uint32_t raw_scores, uint32_t return_text, uint32_t top_n
+) {
+    if (!g_qwen3_tei) return linfer_err("qwen3 tei not open", EINVAL);
+    if (!lean_is_sarray(docs_packed)) return linfer_err("qwen3 tei docs_packed is not ByteArray", EINVAL);
+    const char *qp = lean_string_cstr(query);
+    size_t qlen = lean_string_size(query) > 0 ? lean_string_size(query) - 1u : 0u;
+    const char *ip = lean_string_cstr(instruction);
+    size_t ilen = lean_string_size(instruction) > 0 ? lean_string_size(instruction) - 1u : 0u;
+
+    const char **docs = NULL;
+    size_t *dlens = NULL;
+    int n_docs = 0;
+    int rc = tei_unpack_docs(lean_sarray_cptr(docs_packed), lean_sarray_size(docs_packed), &docs, &dlens, &n_docs);
+    if (rc != 0) return linfer_err("qwen3 tei unpack docs", rc);
+    if (n_docs == 0) {
+        lean_object *empty_out = lean_alloc_sarray(1, 2u, 2u);
+        memcpy(lean_sarray_cptr(empty_out), "[]", 2u);
+        return lean_io_result_mk_ok(empty_out);
+    }
+
+    float *scores = (float *)malloc((size_t)n_docs * sizeof(float));
+    TeiRankedItem *items = (TeiRankedItem *)malloc((size_t)n_docs * sizeof(TeiRankedItem));
+    if (!scores || !items) {
+        free(scores); free(items); free((void *)docs); free(dlens);
+        return linfer_err("qwen3 tei rerank alloc", ENOMEM);
+    }
+    int tot_toks = 0;
+    rc = linfer_qwen3_tei_rerank(
+        g_qwen3_tei, qp, qlen, ilen > 0 ? ip : NULL, ilen,
+        docs, dlens, n_docs, (int)max_len, raw_scores != 0 ? 1 : 0, scores, &tot_toks
+    );
+    if (rc != 0) {
+        free(scores); free(items); free((void *)docs); free(dlens);
+        return linfer_err("qwen3 tei rerank", rc);
+    }
+    for (int i = 0; i < n_docs; ++i) {
+        items[i].index = i;
+        items[i].score = isfinite(scores[i]) ? scores[i] : 0.0f;
+    }
+    qsort(items, (size_t)n_docs, sizeof(TeiRankedItem), tei_cmp_ranked_desc);
+    int limit = (top_n > 0u && (int)top_n < n_docs) ? (int)top_n : n_docs;
+
+    TeiStrBuf sb = { NULL, 0u, 0u, 0 };
+    tei_sb_char(&sb, '[');
+    char hdr_buf[64];
+    for (int i = 0; i < limit; ++i) {
+        if (i > 0) tei_sb_char(&sb, ',');
+        int idx = items[i].index;
+        int hn = snprintf(hdr_buf, sizeof(hdr_buf), "{\"index\":%d,\"score\":", idx);
+        if (hn > 0) tei_sb_append(&sb, hdr_buf, (size_t)hn);
+        tei_sb_float(&sb, items[i].score);
+        if (return_text != 0) {
+            tei_sb_cstr(&sb, ",\"text\":\"");
+            tei_sb_json_escaped(&sb, docs[idx], dlens[idx]);
+            tei_sb_char(&sb, '"');
+        }
+        tei_sb_char(&sb, '}');
+    }
+    tei_sb_char(&sb, ']');
+    free(scores); free(items); free((void *)docs); free(dlens);
+    if (sb.oom || !sb.data) { free(sb.data); return linfer_err("qwen3 tei rerank json oom", ENOMEM); }
+    lean_object *out = lean_alloc_sarray(1, sb.len, sb.len);
+    memcpy(lean_sarray_cptr(out), sb.data, sb.len);
+    free(sb.data);
+    return lean_io_result_mk_ok(out);
+}
+
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_embed(
+    b_lean_obj_arg docs_packed, b_lean_obj_arg model_name,
+    uint32_t max_len, uint32_t normalize, uint32_t out_format
+) {
+    if (!g_qwen3_tei) return linfer_err("qwen3 tei not open", EINVAL);
+    if (!lean_is_sarray(docs_packed)) return linfer_err("qwen3 tei docs_packed is not ByteArray", EINVAL);
+    const char *mname = lean_string_cstr(model_name);
+    size_t mlen = lean_string_size(model_name) > 0 ? lean_string_size(model_name) - 1u : 0u;
+
+    const char **docs = NULL;
+    size_t *dlens = NULL;
+    int n_docs = 0;
+    int rc = tei_unpack_docs(lean_sarray_cptr(docs_packed), lean_sarray_size(docs_packed), &docs, &dlens, &n_docs);
+    if (rc != 0) return linfer_err("qwen3 tei unpack embed docs", rc);
+    if (n_docs <= 0) {
+        free((void *)docs); free(dlens);
+        return linfer_err("qwen3 tei embed requires at least 1 input", EINVAL);
+    }
+
+    float *embs = (float *)malloc((size_t)n_docs * LTEI_H * sizeof(float));
+    if (!embs) {
+        free((void *)docs); free(dlens);
+        return linfer_err("qwen3 tei embed alloc", ENOMEM);
+    }
+    int tot_toks = 0;
+    rc = linfer_qwen3_tei_embed(
+        g_qwen3_tei, docs, dlens, n_docs,
+        (int)max_len, normalize != 0 ? 1 : 0, embs, &tot_toks
+    );
+    free((void *)docs);
+    free(dlens);
+    if (rc != 0) {
+        free(embs);
+        return linfer_err("qwen3 tei embed", rc);
+    }
+
+    TeiStrBuf sb = { NULL, 0u, 0u, 0 };
+    if (out_format == 2u) {
+        // TEI `/embed` wire format: `[[f0, f1, ...], ...]`
+        tei_sb_reserve(&sb, (size_t)n_docs * LTEI_H * 12u + 32u);
+        tei_sb_char(&sb, '[');
+        for (int i = 0; i < n_docs; ++i) {
+            if (i > 0) tei_sb_char(&sb, ',');
+            tei_sb_char(&sb, '[');
+            const float *row = embs + (size_t)i * LTEI_H;
+            for (int d = 0; d < LTEI_H; ++d) {
+                if (d > 0) tei_sb_char(&sb, ',');
+                tei_sb_float(&sb, row[d]);
+            }
+            tei_sb_char(&sb, ']');
+        }
+        tei_sb_char(&sb, ']');
+    } else {
+        // OpenAI `/v1/embeddings` wire format (out_format == 0 -> float array, out_format == 1 -> base64)
+        tei_sb_reserve(&sb, (size_t)n_docs * (out_format == 1u ? 5600u : LTEI_H * 12u) + 256u);
+        tei_sb_cstr(&sb, "{\"object\":\"list\",\"data\":[");
+        char idx_buf[80];
+        for (int i = 0; i < n_docs; ++i) {
+            if (i > 0) tei_sb_char(&sb, ',');
+            const float *row = embs + (size_t)i * LTEI_H;
+            if (out_format == 1u) {
+                int hn = snprintf(idx_buf, sizeof(idx_buf), "{\"object\":\"embedding\",\"index\":%d,\"embedding\":\"", i);
+                if (hn > 0) tei_sb_append(&sb, idx_buf, (size_t)hn);
+                tei_sb_base64(&sb, (const uint8_t *)row, (size_t)LTEI_H * sizeof(float));
+                tei_sb_cstr(&sb, "\"}");
+            } else {
+                int hn = snprintf(idx_buf, sizeof(idx_buf), "{\"object\":\"embedding\",\"index\":%d,\"embedding\":[", i);
+                if (hn > 0) tei_sb_append(&sb, idx_buf, (size_t)hn);
+                for (int d = 0; d < LTEI_H; ++d) {
+                    if (d > 0) tei_sb_char(&sb, ',');
+                    tei_sb_float(&sb, row[d]);
+                }
+                tei_sb_cstr(&sb, "]}");
+            }
+        }
+        tei_sb_cstr(&sb, "],\"model\":\"");
+        if (mlen > 0) tei_sb_json_escaped(&sb, mname, mlen);
+        else tei_sb_cstr(&sb, "Qwen/Qwen3-Embedding-0.6B");
+        char usage_buf[128];
+        int un = snprintf(usage_buf, sizeof(usage_buf), "\",\"usage\":{\"prompt_tokens\":%d,\"total_tokens\":%d}}", tot_toks, tot_toks);
+        if (un > 0) tei_sb_append(&sb, usage_buf, (size_t)un);
+    }
+    free(embs);
+    if (sb.oom || !sb.data) { free(sb.data); return linfer_err("qwen3 tei embed json oom", ENOMEM); }
+    lean_object *out = lean_alloc_sarray(1, sb.len, sb.len);
+    memcpy(lean_sarray_cptr(out), sb.data, sb.len);
+    free(sb.data);
+    return lean_io_result_mk_ok(out);
+}
+#else
+LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_open(b_lean_obj_arg path) { (void)path; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_close(uint32_t tag) { (void)tag; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_transcribe(b_lean_obj_arg audio, b_lean_obj_arg lang, uint32_t clean_mode, uint32_t want_words, uint32_t stream_fd) { (void)audio; (void)lang; (void)clean_mode; (void)want_words; (void)stream_fd; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_open(b_lean_obj_arg locr_path, b_lean_obj_arg vit_path, b_lean_obj_arg lora_path) { (void)locr_path; (void)vit_path; (void)lora_path; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_close(uint32_t tag) { (void)tag; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_reload_lora(b_lean_obj_arg lora_path, uint32_t force) { (void)lora_path; (void)force; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_run(b_lean_obj_arg img, uint32_t max_tokens, uint32_t max_edge, b_lean_obj_arg lora_override, uint32_t stream_fd) { (void)img; (void)max_tokens; (void)max_edge; (void)lora_override; (void)stream_fd; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_open(b_lean_obj_arg ltei_path) { (void)ltei_path; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_close(uint32_t tag) { (void)tag; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_rerank(b_lean_obj_arg query, b_lean_obj_arg instruction, b_lean_obj_arg docs_packed, uint32_t max_len, uint32_t raw_scores, uint32_t return_text, uint32_t top_n) { (void)query; (void)instruction; (void)docs_packed; (void)max_len; (void)raw_scores; (void)return_text; (void)top_n; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_embed(b_lean_obj_arg docs_packed, b_lean_obj_arg model_name, uint32_t max_len, uint32_t normalize, uint32_t out_format) { (void)docs_packed; (void)model_name; (void)max_len; (void)normalize; (void)out_format; return linfer_err("built without CUDA (-KlinferCuda=1)", ENOTSUP); }
+#endif
 #else
 static lean_obj_res resident_absent(void) { return linfer_err("built without a resident engine (-KlinferCuda=1, -KlinferVulkan=1)", ENOTSUP); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_open(b_lean_obj_arg model, b_lean_obj_arg engram, b_lean_obj_arg rope) { (void)model; (void)engram; (void)rope; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_close(uint32_t tag) { (void)tag; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_prefill(b_lean_obj_arg tokens, uint32_t mtp) { (void)tokens; (void)mtp; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_resident_session_prefill_mm(b_lean_obj_arg tokens, b_lean_obj_arg images, uint32_t mtp) { (void)tokens; (void)images; (void)mtp; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_draft(uint32_t token) { (void)token; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_verify(b_lean_obj_arg tokens, uint32_t logits) { (void)tokens; (void)logits; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_accept(uint32_t n) { (void)n; return resident_absent(); }
@@ -3300,4 +4051,15 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_move(uint32_t n) { (void)n; ret
 LEAN_EXPORT lean_obj_res linfer_resident_session_drop(uint32_t n) { (void)n; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_step(uint32_t slot, uint32_t tok, uint32_t width) { (void)slot; (void)tok; (void)width; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_keep(uint32_t slot, uint32_t n) { (void)slot; (void)n; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_open(b_lean_obj_arg path) { (void)path; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_close(uint32_t tag) { (void)tag; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_cohere_asr_session_transcribe(b_lean_obj_arg audio, b_lean_obj_arg lang, uint32_t clean_mode, uint32_t want_words, uint32_t stream_fd) { (void)audio; (void)lang; (void)clean_mode; (void)want_words; (void)stream_fd; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_open(b_lean_obj_arg locr_path, b_lean_obj_arg vit_path, b_lean_obj_arg lora_path) { (void)locr_path; (void)vit_path; (void)lora_path; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_close(uint32_t tag) { (void)tag; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_reload_lora(b_lean_obj_arg lora_path, uint32_t force) { (void)lora_path; (void)force; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_qwen35_ocr_session_run(b_lean_obj_arg img, uint32_t max_tokens, uint32_t max_edge, b_lean_obj_arg lora_override, uint32_t stream_fd) { (void)img; (void)max_tokens; (void)max_edge; (void)lora_override; (void)stream_fd; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_open(b_lean_obj_arg ltei_path) { (void)ltei_path; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_close(uint32_t tag) { (void)tag; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_rerank(b_lean_obj_arg query, b_lean_obj_arg instruction, b_lean_obj_arg docs_packed, uint32_t max_len, uint32_t raw_scores, uint32_t return_text, uint32_t top_n) { (void)query; (void)instruction; (void)docs_packed; (void)max_len; (void)raw_scores; (void)return_text; (void)top_n; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_qwen3_tei_session_embed(b_lean_obj_arg docs_packed, b_lean_obj_arg model_name, uint32_t max_len, uint32_t normalize, uint32_t out_format) { (void)docs_packed; (void)model_name; (void)max_len; (void)normalize; (void)out_format; return resident_absent(); }
 #endif

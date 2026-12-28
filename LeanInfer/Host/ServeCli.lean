@@ -59,6 +59,7 @@ def defaultCdspUri : String :=
 def usage : String :=
   "Usage: linfer-serve [--host H] [--port N] [--mtp-width W] [--parallel N] [--prefix-entries N] [--max-requests N] " ++
   "[--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH] [--engram PATH] " ++
+  "[--asr-model PATH] [--ocr-model PATH [--vit-model PATH] [--lora-adapter PATH]] [--tei-model PATH] " ++
   "[--paged-moe | --page-expert-banks] [--preload-limit-mib N [--expert-cache-mib N]] " ++
   "[--op-profile NEW_FILE] [--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N] [--ppl-trace NEW_DIR]] " ++
   "[--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]\n" ++
@@ -121,6 +122,21 @@ def main (args : List String) : IO UInt32 := do
     | .ok v => pure v
     | .error msg => IO.eprintln msg; return 1
   let engramPath? ← match optStringArg args "--engram" with
+    | .ok v => pure v
+    | .error msg => IO.eprintln msg; return 1
+  let asrModelPath? ← match optStringArg args "--asr-model" with
+    | .ok v => pure v
+    | .error msg => IO.eprintln msg; return 1
+  let ocrModelPath? ← match optStringArg args "--ocr-model" with
+    | .ok v => pure v
+    | .error msg => IO.eprintln msg; return 1
+  let vitModelPath? ← match optStringArg args "--vit-model" with
+    | .ok v => pure v
+    | .error msg => IO.eprintln msg; return 1
+  let loraAdapterPath? ← match optStringArg args "--lora-adapter" with
+    | .ok v => pure v
+    | .error msg => IO.eprintln msg; return 1
+  let teiModelPath? ← match optStringArg args "--tei-model" with
     | .ok v => pure v
     | .error msg => IO.eprintln msg; return 1
   let pplPath? ← match optStringArg args "--ppl-eval" with
@@ -201,8 +217,8 @@ def main (args : List String) : IO UInt32 := do
     IO.eprintln "[linfer-serve] mtp-width must be between 1 and 8"; return 1
   if parallel < 1 || parallel > 64 then
     IO.eprintln "[linfer-serve] parallel must be between 1 and 64"; return 1
-  if parallel > 1 && (modelPath?.isNone || maxReq > 0 || pplPath?.isSome || tuneOut?.isSome) then
-    IO.eprintln "[linfer-serve] --parallel requires --model and excludes --max-requests, --ppl-eval and --tune-out"; return 1
+  if parallel > 1 && ((modelPath?.isNone && asrModelPath?.isNone && ocrModelPath?.isNone && teiModelPath?.isNone) || maxReq > 0 || pplPath?.isSome || tuneOut?.isSome) then
+    IO.eprintln "[linfer-serve] --parallel requires --model, --asr-model, --ocr-model, or --tei-model and excludes --max-requests, --ppl-eval and --tune-out"; return 1
   if (pplPath?.isSome || tuneOut?.isSome) && modelPath?.isNone then
     IO.eprintln "[linfer-serve] --ppl-eval / --tune-out requires --model"; return 1
 
@@ -248,6 +264,32 @@ def main (args : List String) : IO UInt32 := do
         IO.println s!"[linfer-serve] loaded layers={rt.dims.numLayers} hidden={rt.dims.hiddenDim} vocab={rt.dims.vocabSize} mtp={rt.hasMtp}"
         pure (some { rt with profile? })
 
+    let asrReady ← match asrModelPath? with
+      | none => pure false
+      | some ap =>
+        IO.println s!"[linfer-serve] loading asr_model={ap}"
+        asrOpen ap
+        IO.println s!"[linfer-serve] loaded Cohere Transcribe 2.0 ASR engine ({ap})"
+        pure true
+
+    let ocrReady ← match ocrModelPath? with
+      | none => pure false
+      | some op =>
+        let vp := vitModelPath?.getD ""
+        let lp := loraAdapterPath?.getD ""
+        IO.println s!"[linfer-serve] loading ocr_model={op} vit={if vp.isEmpty then "auto" else vp} lora={if lp.isEmpty then "none" else lp}"
+        ocrOpen op vp lp
+        IO.println s!"[linfer-serve] loaded LightOnOCR-3-4B persistent OCR engine ({op})"
+        pure true
+
+    let teiReady ← match teiModelPath? with
+      | none => pure false
+      | some tp =>
+        IO.println s!"[linfer-serve] loading tei_model={tp}"
+        teiOpen tp
+        IO.println s!"[linfer-serve] loaded Qwen3-0.6B shared TEI Embeddings + Reranker engine ({tp})"
+        pure true
+
     try
       if let some pplPath := pplPath? then
         let some rt := rt? | return 1
@@ -285,17 +327,23 @@ def main (args : List String) : IO UInt32 := do
           IO.eprintln s!"[linfer-serve] tune-out wrote {outJsonPath} but no run passed safety gate"
           return 1
 
-      if parallel > 1 then
+      if parallel > 1 && rt?.isSome then
         if !(rt?.any (·.resident)) then
           IO.eprintln "[linfer-serve] --parallel requires LINFER_RESIDENT=cuda"; return 1
         residentChats parallel.toUInt32
-      IO.println s!"[linfer-serve] {host}:{port} model={serveModelId} mtp_width={width} model_ready={rt?.isSome}"
+      IO.println s!"[linfer-serve] {host}:{port} model={serveModelId} mtp_width={width} model_ready={rt?.isSome || asrReady || ocrReady || teiReady} asr_ready={asrReady} ocr_ready={ocrReady} tei_ready={teiReady}"
       let bound ← serveBound host port.toUInt16
-        { prefixEntries := entries, mtpWidth := width, cdspProbe := probe?, tokenizer := tok?, runtime := rt?, parallel := parallel } maxReq
+        { prefixEntries := entries, mtpWidth := width, cdspProbe := probe?, tokenizer := tok?, runtime := rt?, asrReady := asrReady, ocrReady := ocrReady, teiReady := teiReady, parallel := parallel } maxReq
       IO.println s!"[linfer-serve] served on {bound}"
       saveProfile
       return 0
     finally
+      if teiReady then
+        try teiClose 0 catch _ => pure ()
+      if ocrReady then
+        try ocrClose 0 catch _ => pure ()
+      if asrReady then
+        try asrClose 0 catch _ => pure ()
       if let some rt := rt? then
         rt.close
   catch e =>

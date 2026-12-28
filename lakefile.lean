@@ -103,7 +103,7 @@ target linfer_host_shim_o pkg : FilePath := do
   if (get_config? linferCuda) == some "1" then
     let gen := pkg.buildDir / "cuda"
     for file in #[pkg.dir / "cuda" / "driver.h", pkg.dir / "cuda" / "dispatch.h", pkg.dir / "cuda" / "moe.h", pkg.dir / "cuda" / "resident.h", pkg.dir / "cuda" / "share.h",
-        gen / "linfer_resident_ptx.h", gen / "linfer_cuda_ptx.h"] do
+        gen / "linfer_resident_ptx.h", gen / "linfer_sm121a_ptx.h", gen / "linfer_cuda_ptx.h"] do
       src := src.zipWith (fun src _ => src) (← inputTextFile file)
     flags := flags ++ #["-DLINFER_ENABLE_CUDA", "-I", gen.toString]
   if (get_config? linferVulkan) == some "1" then

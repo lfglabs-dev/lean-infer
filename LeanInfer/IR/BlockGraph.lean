@@ -15,20 +15,22 @@ inductive QuantFormat where
   | hqPage4K
   | bf16
   | f32
+  | nvfp4Tile
   deriving Repr, DecidableEq, Inhabited, BEq
 
 namespace QuantFormat
 
-/-- Exact byte size of one 4-tile HMX super-tile (`4096` weights = `4` tiles of `32x32`)
+/-- Exact byte size of one 4-tile HMX / Tensor-Core super-tile (`4096` weights = `64 x 64`)
     for tiled formats, or per-element bytes for unquantized formats. -/
 def superTileBytes : QuantFormat → Nat
-  | .hq2Had   => 1152  -- 1024 B bit-planes + 128 B FP16 group-64 scales (1152 % 128 = 0)
-  | .hq3Had   => 1664  -- 1536 B bit-planes + 128 B FP16 group-64 scales (1664 % 128 = 0)
-  | .hq4Tile  => 2176  -- 2048 B nibbles    + 128 B FP16 group-64 scales (2176 % 128 = 0)
-  | .hq8Tile  => 4224  -- 4096 B int8 tiles + 128 B FP16 group-64 scales (4224 % 128 = 0)
-  | .hqPage4K => 4096  -- 1 UFS 4.0 flash page container
-  | .bf16     => 2
-  | .f32      => 4
+  | .hq2Had    => 1152  -- 1024 B bit-planes + 128 B FP16 group-64 scales (1152 % 128 = 0)
+  | .hq3Had    => 1664  -- 1536 B bit-planes + 128 B FP16 group-64 scales (1664 % 128 = 0)
+  | .hq4Tile   => 2176  -- 2048 B nibbles    + 128 B FP16 group-64 scales (2176 % 128 = 0)
+  | .hq8Tile   => 4224  -- 4096 B int8 tiles + 128 B FP16 group-64 scales (4224 % 128 = 0)
+  | .hqPage4K  => 4096  -- 1 UFS 4.0 flash page container
+  | .bf16      => 2
+  | .f32       => 4
+  | .nvfp4Tile => 2432  -- 2048 B E2M1 nibbles + 256 B E4M3 block-16 scales + 128 B F32 scale2/inScale (19 * 128)
 
 /-- Round `n` up to the next multiple of the `64 x 64` super-tile edge. -/
 def padTo64 (n : Nat) : Nat := ((n + 63) / 64) * 64
@@ -42,7 +44,7 @@ def tiledBytes (fmt : QuantFormat) (rows cols : Nat) : Nat :=
     0
   else
     match fmt with
-    | .hq2Had | .hq3Had | .hq4Tile | .hq8Tile =>
+    | .hq2Had | .hq3Had | .hq4Tile | .hq8Tile | .nvfp4Tile =>
       (padTo64 rows / 64) * (padTo64 cols / 64) * fmt.superTileBytes
     | .hqPage4K =>
       let rowSlots := (cols + 127) / 128
@@ -116,6 +118,14 @@ inductive SequenceMixOp where
   /-- `window = 0` denotes global attention; `useRope = false` models Scout NoPE. -/
   | windowedCausalAttn
       (numQHeads numKvHeads headDim window : Nat) (useRope : Bool)
+      (projQuant : QuantFormat)
+  /-- Bidirectional Conformer self-attention + GLU-depthwise-conv module (Cohere Transcribe 2.0 encoder). -/
+  | conformerBiAttnConv
+      (numHeads headDim convKernel : Nat)
+      (attnQuant convQuant : QuantFormat)
+  /-- Causal GQA self-attention + cross-attention over encoder hidden states (Cohere Transcribe 2.0 decoder). -/
+  | causalCrossAttn
+      (numQHeads numKvHeads numCrossKvHeads headDim : Nat)
       (projQuant : QuantFormat)
   deriving Repr, DecidableEq, Inhabited, BEq
 

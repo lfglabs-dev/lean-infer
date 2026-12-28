@@ -147,9 +147,10 @@ static inline int linfer_cuda_apply(LinferCuda *c, uint64_t bank, uint64_t off,
         !groups || groups > 1024 || !tokens || tokens > 4096 ||
         !hits || hits > 4096 || !experts || experts > 1024 ||
         (routes ? rows > 65536 : (hits != tokens || experts != 1)) ||
-        (bits != 2 && bits != 3 && bits != 4 && bits != 8) ||
+        (bits != 2 && bits != 3 && bits != 4 && bits != 7 && bits != 8) ||
         off > UINT64_MAX - bytes) return EINVAL;
-    uint64_t pitch = (uint64_t)((rows + 63) / 64) * groups * (512 * bits + 128);
+    uint64_t tile_bytes = (bits == 7) ? 2432ULL : (512ULL * bits + 128ULL);
+    uint64_t pitch = (uint64_t)((rows + 63) / 64) * groups * tile_bytes;
     if (bytes != pitch * experts) return EINVAL;
     if (routes) {
         for (unsigned i = 0; i < hits; ++i)

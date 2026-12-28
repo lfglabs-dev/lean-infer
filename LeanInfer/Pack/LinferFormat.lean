@@ -59,15 +59,16 @@ def linferBankRecordBytes : Nat := 32
 def linferTensorRecordBytes : Nat := 128
 def linferMaxNameBytes : Nat := 64
 
-/-- Map `QuantFormat` to its canonical 16-bit `.linfer` tag (`0..6`). -/
+/-- Map `QuantFormat` to its canonical 16-bit `.linfer` tag (`0..7`). -/
 def quantFormatToTag : QuantFormat → Nat
-  | .hq2Had   => 0
-  | .hq3Had   => 1
-  | .hq4Tile  => 2
-  | .hq8Tile  => 3
-  | .hqPage4K => 4
-  | .bf16     => 5
-  | .f32      => 6
+  | .hq2Had    => 0
+  | .hq3Had    => 1
+  | .hq4Tile   => 2
+  | .hq8Tile   => 3
+  | .hqPage4K  => 4
+  | .bf16      => 5
+  | .f32       => 6
+  | .nvfp4Tile => 7
 
 /-- Fail-closed inverse of `quantFormatToTag`. -/
 def quantFormatOfTag? : Nat → Option QuantFormat
@@ -78,6 +79,7 @@ def quantFormatOfTag? : Nat → Option QuantFormat
   | 4 => some .hqPage4K
   | 5 => some .bf16
   | 6 => some .f32
+  | 7 => some .nvfp4Tile
   | _ => none
 
 /-- Map `BankResidency` to its canonical `.linfer` wire tag (`0..1`). -/
@@ -95,11 +97,11 @@ def isHadamardRotatedQuant : QuantFormat → Bool
   | .hq2Had | .hq3Had => true
   | _ => false
 
-/-- 4-bit `HQ4` super-tiles allow either unrotated (`hadBlock = 0`) or explicit power-of-two
-    Walsh-Hadamard rotation (`hadBlock ≥ 64`, `hadBlock ∣ cols`) to spread RMSNorm channel outliers
-    across dense projections without changing byte size. -/
+/-- 4-bit `HQ4` and `NVFP4` super-tiles allow either unrotated (`hadBlock = 0`) or explicit
+    power-of-two Walsh-Hadamard rotation (`hadBlock ≥ 64`, `hadBlock ∣ cols`) to spread RMSNorm
+    channel outliers across projections without changing byte size. -/
 def allowsOptionalHadamardQuant : QuantFormat → Bool
-  | .hq4Tile => true
+  | .hq4Tile | .nvfp4Tile => true
   | _ => false
 
 /-- Bitwise reflected IEEE 802.3 CRC-32 (polynomial `0xEDB88320`) over `bytes[lo, hi)`. -/

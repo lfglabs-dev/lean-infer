@@ -125,6 +125,11 @@ opaque residentClose (tag : UInt32) : IO Unit
 @[extern "linfer_resident_session_prefill"]
 opaque residentPrefill (tokensU32 : @& ByteArray) (mtp : UInt32) : IO UInt32
 
+/-- Multimodal prefill: decodes `imagesBlob` (`u32 n_img` + `[u32 len, bytes]...`), expands `<|image_pad|>`
+    placeholders via the CUDA ViT + 3D interleaved M-RoPE, and returns `(expandedLen <<< 32) ||| nextTok`. -/
+@[extern "linfer_resident_session_prefill_mm"]
+opaque residentPrefillMm (tokensU32 imagesBlob : @& ByteArray) (mtp : UInt32) : IO UInt64
+
 /-- Draft the token after `token`. Low 32 bits: the draft. High 32 bits: its probability as Binary32. -/
 @[extern "linfer_resident_session_draft"]
 opaque residentDraft (token : UInt32) : IO UInt64
@@ -170,5 +175,48 @@ opaque residentKeep (slot n : UInt32) : IO Unit
 
 @[extern "linfer_resident_session_drop"]
 opaque residentDrop (slot : UInt32) : IO Unit
+
+/-! GPU-resident Cohere Transcribe 2.0 (`cuda/cohere_asr.h`) Speech-to-Text session. -/
+
+@[extern "linfer_cohere_asr_session_open"]
+opaque asrOpen (path : @& String) : IO Unit
+
+@[extern "linfer_cohere_asr_session_close"]
+opaque asrClose (tag : UInt32 := 0) : IO Unit
+
+@[extern "linfer_cohere_asr_session_transcribe"]
+opaque asrTranscribe (audio : @& ByteArray) (lang : @& String)
+    (cleanMode wantWords streamFd : UInt32) : IO ByteArray
+
+/-! GPU-resident LightOnOCR-3-4B (`cuda/qwen35_ocr.h`) persistent OCR + hot-swappable LoRA session. -/
+
+@[extern "linfer_qwen35_ocr_session_open"]
+opaque ocrOpen (locrPath vitPath loraPath : @& String) : IO Unit
+
+@[extern "linfer_qwen35_ocr_session_close"]
+opaque ocrClose (tag : UInt32 := 0) : IO Unit
+
+@[extern "linfer_qwen35_ocr_session_reload_lora"]
+opaque ocrReloadLora (loraPath : @& String) (force : UInt32 := 1) : IO String
+
+@[extern "linfer_qwen35_ocr_session_run"]
+opaque ocrRun (img : @& ByteArray) (maxTokens maxEdge : UInt32)
+    (loraOverride : @& String) (streamFd : UInt32) : IO ByteArray
+
+/-! GPU-resident shared Qwen3-0.6B (`cuda/qwen3_tei.h`) TEI Embeddings & Reranker session. -/
+
+@[extern "linfer_qwen3_tei_session_open"]
+opaque teiOpen (lteiPath : @& String) : IO Unit
+
+@[extern "linfer_qwen3_tei_session_close"]
+opaque teiClose (tag : UInt32 := 0) : IO Unit
+
+@[extern "linfer_qwen3_tei_session_rerank"]
+opaque teiRerank (query instruction : @& String) (docsPacked : @& ByteArray)
+    (maxLen rawScores returnText topN : UInt32) : IO ByteArray
+
+@[extern "linfer_qwen3_tei_session_embed"]
+opaque teiEmbed (docsPacked : @& ByteArray) (modelName : @& String)
+    (maxLen normalize outFormat : UInt32) : IO ByteArray
 
 end LeanInfer.Host

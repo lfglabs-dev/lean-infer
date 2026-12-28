@@ -46,6 +46,47 @@ static void quantize_act_row(const float *x, float offset, int8_t xq[64], float 
     *bias_out = offset * sum_x;
 }
 
+static float e2m1_lut(uint8_t c) {
+    static const float lut[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    return lut[c & 0x0fu];
+}
+
+static float ue4m3_to_f32(uint8_t b) {
+    uint32_t e = (b >> 3) & 0x0fu;
+    uint32_t m = b & 0x07u;
+    if (e == 0u) return ldexpf((float)m, -9);
+    if (e == 15u && m == 7u) return NAN;
+    return ldexpf((float)(8u + m), (int)e - 10);
+}
+
+static void cpu_nvfp4_ref(uint32_t m_tokens, const uint8_t *tile,
+                          const int8_t *xq, const float *xs, float *y) {
+    const uint8_t *ms_ptr = tile + 2048u;
+    const uint8_t *sc_ptr = tile + 2304u;
+    for (uint32_t r = 0u; r < 64u; ++r) {
+        float ws;
+        memcpy(&ws, sc_ptr + (size_t)(r >> 2) * 4u, 4u);
+        float wrow[64];
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            float ms = ws * ue4m3_to_f32(ms_ptr[r * 4u + b]);
+            const uint8_t *gp = tile + r * 32u + b * 8u;
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                wrow[b * 16u + 2u * i]      = e2m1_lut(gp[i] & 0x0fu) * ms;
+                wrow[b * 16u + 2u * i + 1u] = e2m1_lut(gp[i] >> 4) * ms;
+            }
+        }
+        for (uint32_t m = 0u; m < m_tokens; ++m) {
+            float acc = 0.f;
+            for (uint32_t k = 0u; k < 64u; ++k)
+                acc += wrow[k] * ((float)xq[(size_t)m * 64u + k] * xs[m]);
+            y[(size_t)m * 64u + r] = acc;
+        }
+    }
+}
+
 static void cpu_scalar_ref(uint32_t bits, float offset, uint32_t m_tokens,
                            const uint8_t *tile, const int8_t *xq, const float *xs, float *y) {
     uint32_t gb = 8u * bits, pb = 64u * gb;
@@ -170,8 +211,43 @@ int main(void) {
         }
         free(tile);
     }
+    /* NVFP4 (bits == 7, 2432-byte super-tile: 2048B E2M1 + 256B UE4M3 + 64B FP32 scale2 + 64B FP32 input_scale) */
+    {
+        size_t tbytes = 2432u;
+        uint8_t *tile = calloc(1u, tbytes);
+        assert(tile);
+        for (size_t i = 0; i < 2048u; ++i) tile[i] = (uint8_t)((i * 31u + 19u) & 0xffu);
+        for (uint32_t i = 0; i < 256u; ++i) tile[2048u + i] = (uint8_t)(0x28u + (i % 17u)); /* finite UE4M3 < 0x7f */
+        for (uint32_t g4 = 0u; g4 < 16u; ++g4) {
+            float sc = 0.5f;
+            memcpy(tile + 2304u + g4 * 4u, &sc, 4u);
+        }
+        for (int mi = 0; mi < 3; ++mi) {
+            uint32_t M = ms[mi];
+            float x[8 * 64];
+            int8_t xq[8 * 64];
+            float xs[8], bias[8];
+            for (uint32_t m = 0u; m < M; ++m) {
+                for (uint32_t k = 0u; k < 64u; ++k)
+                    x[m * 64u + k] = ((float)((int)((m * 17u + k * 13u) % 29u) - 14)) * 0.125f;
+                quantize_act_row(x + m * 64u, 0.f, xq + m * 64u, &xs[m], &bias[m]);
+            }
+            float y_cpu[8 * 64] = {0};
+            cpu_nvfp4_ref(M, tile, xq, xs, y_cpu);
 #ifdef LINFER_ENABLE_CUDA
-    assert(cuda.stats.completed == (uint64_t)checked && cuda.stats.uploads == 4u);
+            float y_cuda[8 * 64];
+            for (uint32_t i = 0u; i < 8u * 64u; ++i) y_cuda[i] = NAN;
+            assert(linfer_cuda_project(&cuda, 5u, 0u, tile, tbytes, xq, xs, bias,
+                                       y_cuda, 7u, 64u, 1u, M) == 0);
+            for (uint32_t i = 0u; i < M * 64u; ++i)
+                assert(fabsf(y_cuda[i] - y_cpu[i]) <= 1e-4f * (1.f + fabsf(y_cpu[i])));
+#endif
+            checked++;
+        }
+        free(tile);
+    }
+#ifdef LINFER_ENABLE_CUDA
+    assert(cuda.stats.completed == (uint64_t)checked && cuda.stats.uploads == 5u);
     assert(linfer_cuda_close(&cuda) == 0);
 #endif
     printf("cross-backend diff_oracle PASS cases=%d (CPU == CDSP_Method4 == AMX/I8MM == ANE_prescale" ORACLE_CUDA ")\n", checked);
