@@ -1,5 +1,6 @@
 import LeanInfer.Pack.SwizzleMath
 import LeanInfer.Pack.Nvfp4Math
+import LeanInfer.Pack.MxfpMath
 import LeanInfer.Cpu.TileRef
 
 /-!
@@ -27,7 +28,9 @@ open LeanInfer.Pack (multiSuperTileGemvHmx multiSuperTileGemvRef superTileRowDot
   hmxFourSubtileRowDot hmxSubtile32x32CroutonRow packHq4Group64 unpackHq4Group64
   packHq3Group64 unpackHq3Group64 packHq2Group64 unpackHq2Group64
   packNvfp4Group64 unpackNvfp4Group64 decodeE2m1Twice decodeUe4m3Dyadic
-  nvfp4SuperTileRowDot sm121aWarpStorageRowDot layoutDecode storageRow storageCol)
+  nvfp4SuperTileRowDot sm121aWarpStorageRowDot
+  decodeUe8m0Dyadic decodeE4m3SignedDyadic mxfp4SuperTileRowDot sm121aMxfp4WarpStorageRowDot
+  layoutDecode storageRow storageCol)
 
 /-- Deterministic splitmix-style 64-bit mix, so every check below is bit-reproducible. -/
 private def mix64 (seed i : UInt64) : UInt64 :=
@@ -205,6 +208,34 @@ def testCodecDifferential : IO Bool := do
     let (nvMis, nvMax) := rowStats nvPairs
     ok := (← checkP "NVFP4 sm_121a m16n8k64 warp-quad schedule == row-major block-16 dot on packed bytes"
       (nvMis == 0) s!"{nvMis}/64 rows differ, max|Δ|={nvMax}") && ok
+  -- MXFP4/MXFP8 differential check tying `MxfpMath` pure dyadic definitions & sm_121a `kind::mxf4` warp-quad dot to `TileRef.Mxfp`
+  let ue8m0Exact := (List.range 160).all fun b =>
+    let expVal := Float.scaleB (Float.ofNat (decodeUe8m0Dyadic (b + 64))) (-127)
+    Mxfp.ue8m0ToFloat? (UInt8.ofNat (b + 64)) == some expVal
+  let e4m3SignedExact := (List.range 256).all fun b =>
+    if b % 128 == 127 then (Nvfp4.e4m3ToFloat? (UInt8.ofNat b)).isNone
+    else Nvfp4.e4m3ToFloat? (UInt8.ofNat b) == some (Float.ofInt (decodeE4m3SignedDyadic b) / 512.0)
+  ok := (← checkP "MXFP UE8M0 & signed E4M3 pure dyadic == Float reference (incl. 0xFF/0x7F NaN fail-closed)"
+    (ue8m0Exact && e4m3SignedExact && (Mxfp.ue8m0ToFloat? 0xFF).isNone)) && ok
+  let wMx := gaussians 8989 (64 * 64)
+  match Mxfp.quantizeMxfp4Weighted? wMx (Array.replicate 4096 1.0) 64 64 with
+  | none => ok := (← checkP "MXFP4 sm_121a kind::mxf4 schedule parity quantize" false) && ok
+  | some mxBytes =>
+    let codesMx : Fin 64 → Fin 64 → Fin 16 := fun r c =>
+      let rowC := Nvfp4.unpackGroup64 mxBytes (r.val * 32)
+      ⟨rowC[c.val]! % 16, Nat.mod_lt _ (by decide)⟩
+    let bsMx : Fin 64 → Fin 2 → Int := fun r blk =>
+      let rawB := (mxBytes.get! (2048 + r.val * 2 + blk.val)).toNat
+      Int.ofNat (1 + (rawB % 31))
+    let xMx : Fin 64 → Int := fun c => intNoise 997 c.val (-15) 15
+    let physMx : Fin 4096 → Fin 16 := fun p =>
+      let logI := layoutDecode .sm121aMmaFp4 p
+      codesMx (storageRow logI) (storageCol logI)
+    let mxPairs := Array.ofFn (n := 64) fun (r : Fin 64) =>
+      (sm121aMxfp4WarpStorageRowDot physMx bsMx xMx r, mxfp4SuperTileRowDot codesMx bsMx xMx r)
+    let (mxMis, mxMax) := rowStats mxPairs
+    ok := (← checkP "MXFP4 sm_121a kind::mxf4 (scale_vec::2X ue8m0) schedule == row-major block-32 dot on packed bytes"
+      (mxMis == 0) s!"{mxMis}/64 rows differ, max|Δ|={mxMax}") && ok
   return ok
 
 /-- Int8 quantization of one activation, matching `quant_x64` in `c/linfer_cdsp_skel.c`. -/

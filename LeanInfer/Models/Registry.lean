@@ -1,4 +1,5 @@
 import LeanInfer.Models.Qwen4
+import LeanInfer.Models.Mistral5Nano
 import LeanInfer.Models.Llama
 import LeanInfer.Models.DeepSeekV3
 import LeanInfer.Models.Gemma
@@ -39,11 +40,19 @@ def validSequenceMix : SequenceMixOp → Bool
     decide (0 < nh ∧ 0 < hd ∧ 0 < ck ∧ ck % 2 = 1)
   | .causalCrossAttn nq nk nck hd _ =>
     decide (0 < nq ∧ 0 < nk ∧ 0 < nck ∧ nq % nk = 0 ∧ nq % nck = 0 ∧ 0 < hd)
+  | .gatedDeltaProduct nv nk qkd vd ck nhh _ =>
+    decide (0 < nv ∧ 0 < nk ∧ 0 < qkd ∧ 0 < vd ∧ 0 < ck ∧ 0 < nhh)
+  | .dsaSparseMqa nq nk hd tk ih id _ _ _ =>
+    decide (0 < nq ∧ 0 < nk ∧ nq % nk = 0 ∧ 0 < hd ∧ 0 < tk ∧ 0 < ih ∧ 0 < id)
 
 def validChannelMix (hidden : Nat) : ChannelMixOp → Bool
   | .denseSwiGlu h i _ | .denseGeGlu h i _ => decide (h = hidden ∧ 0 < i)
   | .fusedMoeSwiGlu h ei _ ne k _ _ _ _ _ =>
     decide (h = hidden ∧ 0 < ei ∧ 0 < k ∧ k ≤ ne)
+  | .noChannelMix => true
+  | .denseClampedRelu2 h i cs _ => decide (h = hidden ∧ 0 < i ∧ 0 < cs)
+  | .latentShortcutMoeRelu2 h lat ei si ne k cs _ _ _ _ =>
+    decide (h = hidden ∧ 0 < lat ∧ lat ≤ h ∧ 0 < ei ∧ 0 < si ∧ 0 < k ∧ k ≤ ne ∧ 0 < cs)
 
 def ModelPlugin.isValid (p : ModelPlugin) : Bool :=
   !p.id.isEmpty && !p.family.isEmpty && !p.upstream.isEmpty &&
@@ -56,6 +65,7 @@ def ModelPlugin.isValid (p : ModelPlugin) : Bool :=
 def modelRegistry : List ModelPlugin := [
   ⟨"qwen3-8b", "Qwen3", "Qwen/Qwen3-8B", qwen3_8b⟩,
   ⟨"qwen4-35b-a3b-engram20b-mtp", "Qwen4", "Qwen/Qwen4-35B-A3B", qwen4_35b_a3b⟩,
+  ⟨"mistral-5-nano-95b-a7b-mtp", "Mistral5", "mistralai/NemoChonk-Nano-95B-A7B-Preview", mistral5Nano_95b_a7b⟩,
   ⟨"cohere-transcribe-2.0", "CohereAsrV2", "CohereLabs/cohere-transcribe-2.0", cohereTranscribe2_0⟩,
   ⟨"cohere-transcribe-2.0-encoder", "CohereAsrV2Encoder", "CohereLabs/cohere-transcribe-2.0", cohereTranscribe2_0Encoder⟩,
   ⟨"lighton-ocr-3-4b", "Qwen3_5VL", "lightonai/LightOnOCR-3-4B", lightOnOcr3_4b⟩,

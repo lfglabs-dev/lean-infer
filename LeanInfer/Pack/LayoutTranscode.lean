@@ -7,15 +7,15 @@ inductive SuperTileLayout where
   deriving Repr, DecidableEq, BEq, Inhabited
 
 inductive TilePrecision where
-  | int4 | int8 | fp16 | nvfp4
+  | int4 | int8 | fp16 | nvfp4 | mxfp4 | mxfp8
   deriving Repr, DecidableEq, BEq, Inhabited
 
 def TilePrecision.bits : TilePrecision → Nat
-  | .int4 | .nvfp4 => 4 | .int8 => 8 | .fp16 => 16
+  | .int4 | .nvfp4 | .mxfp4 => 4 | .int8 | .mxfp8 => 8 | .fp16 => 16
 
-/-- Quantized tiles carry 64 FP16 group scales (`128 B`) or NVFP4 block-16 `E4M3` + `F32` `scale_2`/`input_scale` (`384 B`); FP16 tiles need no scales. -/
+/-- Quantized tiles carry 64 FP16 group scales (`128 B`), OCP MXFP4/MXFP8 block-32 `UE8M0` scales (`128 B`), or NVFP4 block-16 `E4M3` + `F32` `scale_2`/`input_scale` (`384 B`); FP16 tiles need no scales. -/
 def TilePrecision.scaleBytes : TilePrecision → Nat
-  | .int4 | .int8 => 128 | .nvfp4 => 384 | .fp16 => 0
+  | .int4 | .int8 | .mxfp4 | .mxfp8 => 128 | .nvfp4 => 384 | .fp16 => 0
 
 def TilePrecision.tileBytes (p : TilePrecision) : Nat :=
   4096 * p.bits / 8 + p.scaleBytes
@@ -36,6 +36,8 @@ def SuperTileLayout.supports (l : SuperTileLayout) (p : TilePrecision) : Bool :=
   match l, p with
   | .ane, .int8 => false
   | .ane, .nvfp4 => false
+  | .ane, .mxfp4 => false
+  | .ane, .mxfp8 => false
   | _, _ => true
 
 /-- Physical element offset of a logical row-major coordinate in one tile. -/

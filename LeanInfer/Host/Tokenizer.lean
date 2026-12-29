@@ -103,6 +103,43 @@ def qwen4ToolCallCId  : UInt32 := 248059
 def qwen4ThinkOId     : UInt32 := 248068
 def qwen4ThinkCId     : UInt32 := 248069
 
+/-- Canonical Mistral Tekken `v15` control-token IDs (`0..37`, `num_special_tokens = 1000`). -/
+def tekkenUnkId        : UInt32 := 0
+def tekkenBosId        : UInt32 := 1
+def tekkenEosId        : UInt32 := 2
+def tekkenInstOId      : UInt32 := 3
+def tekkenInstCId      : UInt32 := 4
+def tekkenAvailToolsOId : UInt32 := 5
+def tekkenAvailToolsCId : UInt32 := 6
+def tekkenToolResOId   : UInt32 := 7
+def tekkenToolResCId   : UInt32 := 8
+def tekkenToolCallsId  : UInt32 := 9
+def tekkenImgId        : UInt32 := 10
+def tekkenPadId        : UInt32 := 11
+def tekkenImgBreakId   : UInt32 := 12
+def tekkenImgEndId     : UInt32 := 13
+def tekkenSysOId       : UInt32 := 17
+def tekkenSysCId       : UInt32 := 18
+def tekkenToolContentId : UInt32 := 19
+def tekkenArgsId       : UInt32 := 32
+def tekkenCallId       : UInt32 := 33
+def tekkenThinkOId     : UInt32 := 34
+def tekkenThinkCId     : UInt32 := 35
+def tekkenSettingsOId  : UInt32 := 36
+def tekkenSettingsCId  : UInt32 := 37
+
+/-- Built-in Mistral Tekken `v15` named special tokens (`tekken.json`). -/
+def tekkenDefaultSpecials : List (String × UInt32) :=
+  [ ("<unk>", 0), ("<s>", 1), ("</s>", 2), ("[INST]", 3), ("[/INST]", 4)
+  , ("[AVAILABLE_TOOLS]", 5), ("[/AVAILABLE_TOOLS]", 6)
+  , ("[TOOL_RESULTS]", 7), ("[/TOOL_RESULTS]", 8), ("[TOOL_CALLS]", 9)
+  , ("[IMG]", 10), ("<pad>", 11), ("[IMG_BREAK]", 12), ("[IMG_END]", 13)
+  , ("[PREFIX]", 14), ("[MIDDLE]", 15), ("[SUFFIX]", 16)
+  , ("[SYSTEM_PROMPT]", 17), ("[/SYSTEM_PROMPT]", 18), ("[TOOL_CONTENT]", 19)
+  , ("[AUDIO]", 24), ("[BEGIN_AUDIO]", 25)
+  , ("[ARGS]", 32), ("[CALL_ID]", 33), ("[THINK]", 34), ("[/THINK]", 35)
+  , ("[MODEL_SETTINGS]", 36), ("[/MODEL_SETTINGS]", 37) ]
+
 /-- Built-in Qwen4 special tokens (`tokenizer_config.json` `added_tokens_decoder`). -/
 def qwen4SpecialTokens : List (String × UInt32) :=
   [ ("<|endoftext|>", 248044), ("<|im_start|>", 248045), ("<|im_end|>", 248046)
@@ -122,20 +159,31 @@ def qwen4SpecialTokens : List (String × UInt32) :=
   , ("<tts_text_eod>", 248074), ("<tts_text_bos_single>", 248075)
   , ("<|audio_pad|>", 248076) ]
 
-/-- Loaded BPE merge table, reverse byte vocabulary, and special-token table. -/
+/-- Loaded BPE merge table, reverse byte vocabulary, and special-token table
+    (supports both Qwen4 `tiktoken.model` and Mistral 5 Nano Tekken `v15` `tekken.json`). -/
 structure Qwen4Tokenizer where
   ranks : BpeRankMap
   idToBytes : Array ByteArray
   firstSpecial : UInt32
   specials : List (String × UInt32)
+  isTekken : Bool := false
 
 instance : Inhabited Qwen4Tokenizer where
-  default := { ranks := default, idToBytes := #[], firstSpecial := 0, specials := [] }
+  default := { ranks := default, idToBytes := #[], firstSpecial := 0, specials := [], isTekken := false }
 
-/-- True when `id` is `<|im_end|>` or `<|endoftext|>` (either canonical Qwen4 IDs or configured in `tok.specials`). -/
+/-- True when `id` is a stop token (`</s>` for Tekken `v15`; `<|im_end|>` / `<|endoftext|>` for Qwen4). -/
 def isQwen4StopToken (tok : Qwen4Tokenizer) (id : UInt32) : Bool :=
-  id == qwen4ImEndId || id == qwen4EndOfTextId ||
-  tok.specials.any fun (s, sid) => sid == id && (s == "<|im_end|>" || s == "<|endoftext|>")
+  if tok.isTekken then
+    id == tekkenEosId || tok.specials.any fun (s, sid) => sid == id && s == "</s>"
+  else
+    id == qwen4ImEndId || id == qwen4EndOfTextId ||
+    tok.specials.any fun (s, sid) => sid == id && (s == "<|im_end|>" || s == "<|endoftext|>")
+
+/-- True when `id` is a control/special token to omit during `skipSpecial = true` text decoding.
+    Note: in Tekken `v15`, special tokens occupy `[0, firstSpecial)` (`0..999`), whereas in Qwen4
+    they occupy `[firstSpecial, vocabSize)`. -/
+@[inline] def isSpecialTokenId (tok : Qwen4Tokenizer) (id : UInt32) : Bool :=
+  if tok.isTekken then id < tok.firstSpecial else id ≥ tok.firstSpecial
 
 private def b64Val (b : UInt8) : Option UInt32 :=
   if 65 ≤ b && b ≤ 90 then some (b.toUInt32 - 65)
@@ -291,13 +339,376 @@ def parseTiktokenBytes (raw : ByteArray)
   for (s, sid) in specials do
     if sid.toNat < idToBytes.size then
       idToBytes := idToBytes.set! sid.toNat s.toUTF8
-  return .ok { ranks, idToBytes, firstSpecial := baseCount.toUInt32, specials }
+  return .ok { ranks, idToBytes, firstSpecial := baseCount.toUInt32, specials, isTekken := false }
 
-/-- Load `tiktoken.model` from a file path (or `<dir>/tiktoken.model` if given a directory). -/
+private def skipJsonWsBytes (raw : ByteArray) (pos0 : Nat) : Nat := Id.run do
+  let mut p := pos0
+  let n := raw.size
+  while p < n do
+    let b := raw.get! p
+    if b == 32 || b == 10 || b == 13 || b == 9 then
+      p := p + 1
+    else
+      return p
+  return p
+
+private def hexValByte? (b : UInt8) : Option Nat :=
+  if 48 ≤ b && b ≤ 57 then some (b.toNat - 48)
+  else if 97 ≤ b && b ≤ 102 then some (b.toNat - 87)
+  else if 65 ≤ b && b ≤ 70 then some (b.toNat - 55)
+  else none
+
+private def parseHex4Bytes? (raw : ByteArray) (p : Nat) : Option Nat :=
+  if p + 4 > raw.size then none
+  else
+    match hexValByte? (raw.get! p), hexValByte? (raw.get! (p + 1)),
+          hexValByte? (raw.get! (p + 2)), hexValByte? (raw.get! (p + 3)) with
+    | some a, some b, some c, some d => some (a * 4096 + b * 256 + c * 16 + d)
+    | _, _, _, _ => none
+
+private def pushUtf8Codepoint (out : ByteArray) (cp : Nat) : ByteArray :=
+  if cp ≤ 0x7F then
+    out.push cp.toUInt8
+  else if cp ≤ 0x7FF then
+    (out.push (0xC0 ||| (cp >>> 6)).toUInt8).push (0x80 ||| (cp &&& 0x3F)).toUInt8
+  else if cp ≤ 0xFFFF then
+    ((out.push (0xE0 ||| (cp >>> 12)).toUInt8).push (0x80 ||| ((cp >>> 6) &&& 0x3F)).toUInt8).push
+      (0x80 ||| (cp &&& 0x3F)).toUInt8
+  else
+    (((out.push (0xF0 ||| (cp >>> 18)).toUInt8).push (0x80 ||| ((cp >>> 12) &&& 0x3F)).toUInt8).push
+      (0x80 ||| ((cp >>> 6) &&& 0x3F)).toUInt8).push (0x80 ||| (cp &&& 0x3F)).toUInt8
+
+/-- Parse a JSON string starting at `openQuote` (`raw[openQuote] == '\"'`), returning `(utf8Bytes, posAfterCloseQuote)`. -/
+private def parseJsonStringBytes? (raw : ByteArray) (openQuote : Nat) : Option (ByteArray × Nat) := Id.run do
+  let n := raw.size
+  if openQuote ≥ n || raw.get! openQuote != 34 then return none
+  let mut p := openQuote + 1
+  -- Fast scan for unescaped ASCII/UTF-8 strings without `\`
+  let mut hasEsc := false
+  let mut scan := p
+  while scan < n && raw.get! scan != 34 do
+    if raw.get! scan == 92 then
+      hasEsc := true
+      scan := n
+    else
+      scan := scan + 1
+  if !hasEsc then
+    if scan ≥ n then return none
+    return some (raw.extract p scan, scan + 1)
+  let mut out := ByteArray.emptyWithCapacity 32
+  while p < n do
+    let b := raw.get! p
+    if b == 34 then
+      return some (out, p + 1)
+    else if b == 92 then
+      if p + 1 ≥ n then return none
+      let e := raw.get! (p + 1)
+      if e == 34 then out := out.push 34; p := p + 2
+      else if e == 92 then out := out.push 92; p := p + 2
+      else if e == 47 then out := out.push 47; p := p + 2
+      else if e == 98 then out := out.push 8; p := p + 2
+      else if e == 102 then out := out.push 12; p := p + 2
+      else if e == 110 then out := out.push 10; p := p + 2
+      else if e == 114 then out := out.push 13; p := p + 2
+      else if e == 116 then out := out.push 9; p := p + 2
+      else if e == 117 then
+        let some hi := parseHex4Bytes? raw (p + 2) | return none
+        if 0xD800 ≤ hi && hi ≤ 0xDBFF && p + 12 ≤ n && raw.get! (p + 6) == 92 && raw.get! (p + 7) == 117 then
+          match parseHex4Bytes? raw (p + 8) with
+          | some lo =>
+            if 0xDC00 ≤ lo && lo ≤ 0xDFFF then
+              let cp := 0x10000 + (hi - 0xD800) * 1024 + (lo - 0xDC00)
+              out := pushUtf8Codepoint out cp
+              p := p + 12
+            else
+              out := pushUtf8Codepoint out 0xFFFD
+              p := p + 6
+          | none => return none
+        else
+          let cp := if 0xD800 ≤ hi && hi ≤ 0xDFFF then 0xFFFD else hi
+          out := pushUtf8Codepoint out cp
+          p := p + 6
+      else return none
+    else
+      out := out.push b
+      p := p + 1
+  return none
+
+private def parseJsonNatBytes? (raw : ByteArray) (pos0 : Nat) : Option (Nat × Nat) := Id.run do
+  let p0 := skipJsonWsBytes raw pos0
+  let n := raw.size
+  if p0 ≥ n then return none
+  let b0 := raw.get! p0
+  if b0 < 48 || b0 > 57 then return none
+  let mut p := p0
+  let mut acc : Nat := 0
+  while p < n do
+    let b := raw.get! p
+    if 48 ≤ b && b ≤ 57 then
+      acc := acc * 10 + (b.toNat - 48)
+      if acc > maxTiktokenRank then return none
+      p := p + 1
+    else
+      return some (acc, p)
+  return some (acc, p)
+
+private def skipJsonValBytes? (raw : ByteArray) (pos0 : Nat) : Option Nat := Id.run do
+  let p0 := skipJsonWsBytes raw pos0
+  let n := raw.size
+  if p0 ≥ n then return none
+  let c0 := raw.get! p0
+  if c0 == 34 then
+    let mut p := p0 + 1
+    while p < n do
+      let b := raw.get! p
+      if b == 34 then return some (p + 1)
+      else if b == 92 then p := p + 2
+      else p := p + 1
+    return none
+  else if c0 == 123 || c0 == 91 then
+    let mut p := p0 + 1
+    let mut depth : Nat := 1
+    let mut inStr := false
+    while p < n && depth > 0 do
+      let b := raw.get! p
+      if inStr then
+        if b == 92 then p := p + 2
+        else
+          if b == 34 then inStr := false
+          p := p + 1
+      else
+        if b == 34 then inStr := true; p := p + 1
+        else if b == 123 || b == 91 then depth := depth + 1; p := p + 1
+        else if b == 125 || b == 93 then depth := depth - 1; p := p + 1
+        else p := p + 1
+    return if depth == 0 then some p else none
+  else
+    let mut p := p0
+    while p < n do
+      let b := raw.get! p
+      if b == 44 || b == 125 || b == 93 || b == 32 || b == 10 || b == 13 || b == 9 then
+        return if p > p0 then some p else none
+      p := p + 1
+    return if p > p0 then some p else none
+
+private def eqAsciiBytes (ba : ByteArray) (lit : String) : Bool :=
+  ba == lit.toUTF8
+
+/-- Parse Mistral Tekken `v15` `tekken.json` raw bytes (`special_tokens` `[0..numSpecial)` + `vocab` `[numSpecial..vocabSize)`). -/
+def parseTekkenJsonBytes (raw : ByteArray) : Except String Qwen4Tokenizer := Id.run do
+  let n := raw.size
+  let p0 := skipJsonWsBytes raw 0
+  if p0 ≥ n || raw.get! p0 != 123 then
+    return .error "tekken.json: expected top-level JSON object"
+  let mut numSpecial : Nat := 1000
+  let mut vocabSize : Nat := 262144
+  let mut rawSpecials : Array (Nat × ByteArray) := Array.mkEmpty 1000
+  let mut rawVocab : Array (Nat × ByteArray) := Array.mkEmpty 262144
+  let mut p := skipJsonWsBytes raw (p0 + 1)
+  if p < n && raw.get! p == 125 then
+    return .error "tekken.json: empty JSON object"
+  while p < n do
+    p := skipJsonWsBytes raw p
+    let some (topKey, afterKey) := parseJsonStringBytes? raw p
+      | return .error s!"tekken.json: expected top-level key near byte {p}"
+    let colonPos := skipJsonWsBytes raw afterKey
+    if colonPos ≥ n || raw.get! colonPos != 58 then
+      return .error s!"tekken.json: expected ':' after top-level key near byte {afterKey}"
+    let valPos := skipJsonWsBytes raw (colonPos + 1)
+    if eqAsciiBytes topKey "config" then
+      if valPos ≥ n || raw.get! valPos != 123 then
+        return .error "tekken.json: config must be an object"
+      let mut cp := skipJsonWsBytes raw (valPos + 1)
+      let mut cfgDone := cp < n && raw.get! cp == 125
+      if cfgDone then cp := cp + 1
+      while !cfgDone && cp < n do
+        cp := skipJsonWsBytes raw cp
+        let some (ck, afterCk) := parseJsonStringBytes? raw cp
+          | return .error "tekken.json: malformed config key"
+        let cColon := skipJsonWsBytes raw afterCk
+        if cColon ≥ n || raw.get! cColon != 58 then
+          return .error "tekken.json: expected ':' in config"
+        let cvPos := skipJsonWsBytes raw (cColon + 1)
+        if eqAsciiBytes ck "default_num_special_tokens" then
+          let some (ns, afterCv) := parseJsonNatBytes? raw cvPos
+            | return .error "tekken.json: invalid default_num_special_tokens"
+          numSpecial := ns
+          cp := afterCv
+        else if eqAsciiBytes ck "default_vocab_size" then
+          let some (vs, afterCv) := parseJsonNatBytes? raw cvPos
+            | return .error "tekken.json: invalid default_vocab_size"
+          vocabSize := vs
+          cp := afterCv
+        else
+          let some afterCv := skipJsonValBytes? raw cvPos
+            | return .error "tekken.json: malformed config value"
+          cp := afterCv
+        cp := skipJsonWsBytes raw cp
+        if cp < n && raw.get! cp == 44 then cp := cp + 1
+        else if cp < n && raw.get! cp == 125 then cp := cp + 1; cfgDone := true
+        else return .error "tekken.json: expected ',' or '}' in config"
+      p := cp
+    else if eqAsciiBytes topKey "special_tokens" then
+      if valPos ≥ n || raw.get! valPos != 91 then
+        return .error "tekken.json: special_tokens must be an array"
+      let mut sp := skipJsonWsBytes raw (valPos + 1)
+      let mut arrDone := sp < n && raw.get! sp == 93
+      if arrDone then sp := sp + 1
+      while !arrDone && sp < n do
+        sp := skipJsonWsBytes raw sp
+        if sp ≥ n || raw.get! sp != 123 then
+          return .error s!"tekken.json: expected special_token object near byte {sp}"
+        let mut op := skipJsonWsBytes raw (sp + 1)
+        let mut rk? : Option Nat := none
+        let mut tstr? : Option ByteArray := none
+        let mut objDone := op < n && raw.get! op == 125
+        if objDone then op := op + 1
+        while !objDone && op < n do
+          op := skipJsonWsBytes raw op
+          let some (fk, afterFk) := parseJsonStringBytes? raw op
+            | return .error "tekken.json: malformed special_token key"
+          let fColon := skipJsonWsBytes raw afterFk
+          if fColon ≥ n || raw.get! fColon != 58 then
+            return .error "tekken.json: expected ':' in special_token"
+          let fvPos := skipJsonWsBytes raw (fColon + 1)
+          if eqAsciiBytes fk "rank" then
+            let some (rVal, afterFv) := parseJsonNatBytes? raw fvPos
+              | return .error "tekken.json: invalid special_token rank"
+            rk? := some rVal
+            op := afterFv
+          else if eqAsciiBytes fk "token_str" then
+            let some (sVal, afterFv) := parseJsonStringBytes? raw fvPos
+              | return .error "tekken.json: invalid special_token token_str"
+            tstr? := some sVal
+            op := afterFv
+          else
+            let some afterFv := skipJsonValBytes? raw fvPos
+              | return .error "tekken.json: malformed special_token field"
+            op := afterFv
+          op := skipJsonWsBytes raw op
+          if op < n && raw.get! op == 44 then op := op + 1
+          else if op < n && raw.get! op == 125 then op := op + 1; objDone := true
+          else return .error "tekken.json: expected ',' or '}' in special_token"
+        match rk?, tstr? with
+        | some rk, some ts => rawSpecials := rawSpecials.push (rk, ts)
+        | _, _ => return .error "tekken.json: special_token missing rank or token_str"
+        sp := skipJsonWsBytes raw op
+        if sp < n && raw.get! sp == 44 then sp := sp + 1
+        else if sp < n && raw.get! sp == 93 then sp := sp + 1; arrDone := true
+        else return .error "tekken.json: expected ',' or ']' in special_tokens"
+      p := sp
+    else if eqAsciiBytes topKey "vocab" then
+      if valPos ≥ n || raw.get! valPos != 91 then
+        return .error "tekken.json: vocab must be an array"
+      let mut vp := skipJsonWsBytes raw (valPos + 1)
+      let mut arrDone := vp < n && raw.get! vp == 93
+      if arrDone then vp := vp + 1
+      while !arrDone && vp < n do
+        vp := skipJsonWsBytes raw vp
+        if vp ≥ n || raw.get! vp != 123 then
+          return .error s!"tekken.json: expected vocab object near byte {vp}"
+        let mut op := skipJsonWsBytes raw (vp + 1)
+        let mut rk? : Option Nat := none
+        let mut tb? : Option ByteArray := none
+        let mut objDone := op < n && raw.get! op == 125
+        if objDone then op := op + 1
+        while !objDone && op < n do
+          op := skipJsonWsBytes raw op
+          let some (fk, afterFk) := parseJsonStringBytes? raw op
+            | return .error "tekken.json: malformed vocab key"
+          let fColon := skipJsonWsBytes raw afterFk
+          if fColon ≥ n || raw.get! fColon != 58 then
+            return .error "tekken.json: expected ':' in vocab entry"
+          let fvPos := skipJsonWsBytes raw (fColon + 1)
+          if eqAsciiBytes fk "rank" then
+            let some (rVal, afterFv) := parseJsonNatBytes? raw fvPos
+              | return .error "tekken.json: invalid vocab rank"
+            rk? := some rVal
+            op := afterFv
+          else if eqAsciiBytes fk "token_bytes" then
+            if fvPos ≥ n || raw.get! fvPos != 34 then
+              return .error "tekken.json: token_bytes must be a string"
+            let mut closeQ := fvPos + 1
+            while closeQ < n && raw.get! closeQ != 34 do
+              closeQ := closeQ + 1
+            if closeQ ≥ n then return .error "tekken.json: unterminated token_bytes"
+            let some decoded := decodeBase64Slice? raw (fvPos + 1) closeQ
+              | return .error s!"tekken.json: invalid base64 token_bytes near byte {fvPos}"
+            tb? := some decoded
+            op := closeQ + 1
+          else
+            let some afterFv := skipJsonValBytes? raw fvPos
+              | return .error "tekken.json: malformed vocab field"
+            op := afterFv
+          op := skipJsonWsBytes raw op
+          if op < n && raw.get! op == 44 then op := op + 1
+          else if op < n && raw.get! op == 125 then op := op + 1; objDone := true
+          else return .error "tekken.json: expected ',' or '}' in vocab entry"
+        match rk?, tb? with
+        | some rk, some tb =>
+          if rawVocab.size ≥ maxTiktokenRank then
+            return .error "tekken.json: vocab exceeds maxTiktokenRank"
+          rawVocab := rawVocab.push (rk, tb)
+        | _, _ => return .error "tekken.json: vocab entry missing rank or token_bytes"
+        vp := skipJsonWsBytes raw op
+        if vp < n && raw.get! vp == 44 then vp := vp + 1
+        else if vp < n && raw.get! vp == 93 then vp := vp + 1; arrDone := true
+        else return .error "tekken.json: expected ',' or ']' in vocab"
+      p := vp
+    else
+      let some afterVal := skipJsonValBytes? raw valPos
+        | return .error s!"tekken.json: malformed top-level value near byte {valPos}"
+      p := afterVal
+    p := skipJsonWsBytes raw p
+    if p < n && raw.get! p == 44 then p := p + 1
+    else if p < n && raw.get! p == 125 then p := n
+    else return .error s!"tekken.json: expected ',' or '}' at top level near byte {p}"
+  if rawVocab.isEmpty then
+    return .error "tekken.json: empty vocab"
+  if vocabSize ≤ numSpecial || vocabSize > maxTiktokenRank then
+    return .error s!"tekken.json: invalid vocabSize={vocabSize} numSpecial={numSpecial}"
+  let baseLimit := vocabSize - numSpecial
+  let mut idToBytes := Array.replicate vocabSize ByteArray.empty
+  for i in [:numSpecial] do
+    idToBytes := idToBytes.set! i s!"<SPECIAL_{i}>".toUTF8
+  let mut specialsList : Array (String × UInt32) := #[]
+  for (rk, ts) in rawSpecials do
+    if rk < numSpecial then
+      idToBytes := idToBytes.set! rk ts
+      let s := String.fromUTF8Lossy ts
+      if !s.startsWith "<SPECIAL_" then
+        specialsList := specialsList.push (s, rk.toUInt32)
+  if specialsList.isEmpty then
+    for (s, sid) in tekkenDefaultSpecials do
+      if sid.toNat < numSpecial then
+        idToBytes := idToBytes.set! sid.toNat s.toUTF8
+        specialsList := specialsList.push (s, sid)
+  let mut ranks := BpeRankMap.emptyWithCapacity baseLimit
+  for (rk, tb) in rawVocab do
+    if rk < baseLimit then
+      let tid := numSpecial + rk
+      ranks := ranks.insert tb tid.toUInt32
+      idToBytes := idToBytes.set! tid tb
+  return .ok {
+    ranks
+    idToBytes
+    firstSpecial := numSpecial.toUInt32
+    specials := specialsList.toList
+    isTekken := true }
+
+/-- Load `tiktoken.model` or Mistral Tekken `v15` `tekken.json` from a file or directory path. -/
 def loadQwen4Tokenizer (path : System.FilePath) : IO Qwen4Tokenizer := do
-  let file ← if ← path.isDir then pure (path / "tiktoken.model") else pure path
+  let file ←
+    if ← path.isDir then
+      let tek := path / "tekken.json"
+      let tik := path / "tiktoken.model"
+      if (← tek.pathExists) && !(← tik.pathExists) then pure tek else pure tik
+    else pure path
   let raw ← IO.FS.readBinFile file
-  match parseTiktokenBytes raw qwen4SpecialTokens with
+  let firstNonWs := skipJsonWsBytes raw 0
+  let isJson := file.toString.endsWith ".json" || (firstNonWs < raw.size && raw.get! firstNonWs == 123)
+  let parsed := if isJson then parseTekkenJsonBytes raw else parseTiktokenBytes raw qwen4SpecialTokens
+  match parsed with
   | .ok tok => return tok
   | .error msg => throw (IO.userError msg)
 
@@ -318,6 +729,25 @@ private def isLetterOrMark (c : Char) : Bool :=
   (0x0300 ≤ u && u ≤ 0x1FFF) ||
   (0x3040 ≤ u && u ≤ 0x9FFF) ||
   (0xAC00 ≤ u && u ≤ 0xD7AF)
+
+private def isUpperLetter (c : Char) : Bool :=
+  ('A' ≤ c && c ≤ 'Z') ||
+  let u := c.toNat
+  (0x00C0 ≤ u && u ≤ 0x00DE && u != 0x00D7) ||
+  (0x0100 ≤ u && u ≤ 0x017E && u % 2 == 0) ||
+  (0x0391 ≤ u && u ≤ 0x03A9) ||
+  (0x0410 ≤ u && u ≤ 0x042F) || (0x0400 ≤ u && u ≤ 0x040F)
+
+private def isLowerLetter (c : Char) : Bool :=
+  ('a' ≤ c && c ≤ 'z') ||
+  let u := c.toNat
+  (0x00DF ≤ u && u ≤ 0x00FF && u != 0x00F7) ||
+  (0x0100 ≤ u && u ≤ 0x017F && u % 2 == 1) ||
+  (0x03B1 ≤ u && u ≤ 0x03C9) ||
+  (0x0430 ≤ u && u ≤ 0x044F) || (0x0450 ≤ u && u ≤ 0x045F)
+
+private def isOtherLetterOrMark (c : Char) : Bool :=
+  isLetterOrMark c && !isUpperLetter c && !isLowerLetter c
 
 private def toLowerAscii (c : Char) : Char :=
   if 'A' ≤ c && c ≤ 'Z' then Char.ofNat (c.toNat + 32) else c
@@ -447,9 +877,96 @@ def bpeEncodePiece (tok : Qwen4Tokenizer) (piece : ByteArray) : Array UInt32 := 
           ids := ids.push bid
   return ids
 
+/-- Mistral Tekken `v15` pre-tokenizer (`CamelCase` + right-aligned 3-digit `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))` + ` ?[^\s\p{L}\p{N}]+[\r\n/]*`). -/
+def preTokenizeTekken (text : String) : Array ByteArray := Id.run do
+  let cs := text.toList.toArray
+  let n := cs.size
+  let mut out : Array ByteArray := #[]
+  let mut i : Nat := 0
+  while i < n do
+    let c := cs.getD i ' '
+    if isLetterOrMark c ||
+        (!isCrLf c && !isDigitChar c && i + 1 < n && isLetterOrMark (cs.getD (i + 1) ' ')) then
+      let startL := if isLetterOrMark c then i else i + 1
+      let mut uEnd := startL
+      let mut sawOther := false
+      while uEnd < n do
+        let cu := cs.getD uEnd ' '
+        if isUpperLetter cu then
+          uEnd := uEnd + 1
+        else if isOtherLetterOrMark cu then
+          sawOther := true
+          uEnd := uEnd + 1
+        else
+          break
+      if uEnd < n && (isLowerLetter (cs.getD uEnd ' ') || isOtherLetterOrMark (cs.getD uEnd ' ')) then
+        let mut j := uEnd + 1
+        while j < n do
+          let cl := cs.getD j ' '
+          if isLowerLetter cl || isOtherLetterOrMark cl then
+            j := j + 1
+          else
+            break
+        out := pushChunkedUtf8 out cs i j
+        i := j
+      else if sawOther || uEnd > startL then
+        out := pushChunkedUtf8 out cs i uEnd
+        i := uEnd
+      else
+        let mut j := startL + 1
+        while j < n && (isLowerLetter (cs.getD j ' ') || isOtherLetterOrMark (cs.getD j ' ')) do
+          j := j + 1
+        out := pushChunkedUtf8 out cs i j
+        i := j
+    else if isDigitChar c then
+      let mut dEnd := i + 1
+      while dEnd < n && isDigitChar (cs.getD dEnd ' ') do
+        dEnd := dEnd + 1
+      let mut p := i
+      while p < dEnd do
+        let rem := dEnd - p
+        let k := if rem % 3 == 0 then 3 else rem % 3
+        out := pushChunkedUtf8 out cs p (p + k)
+        p := p + k
+      i := dEnd
+    else if isPunctSym c || (c == ' ' && i + 1 < n && isPunctSym (cs.getD (i + 1) ' ')) then
+      let mut j := if c == ' ' then i + 2 else i + 1
+      while j < n && isPunctSym (cs.getD j ' ') do
+        j := j + 1
+      while j < n && (isCrLf (cs.getD j ' ') || cs.getD j ' ' == '/') do
+        j := j + 1
+      out := pushChunkedUtf8 out cs i j
+      i := j
+    else if isWs c then
+      let mut wsEnd := i + 1
+      let mut lastNl : Option Nat := if isCrLf c then some (i + 1) else none
+      while wsEnd < n && isWs (cs.getD wsEnd ' ') do
+        if isCrLf (cs.getD wsEnd ' ') then
+          lastNl := some (wsEnd + 1)
+        wsEnd := wsEnd + 1
+      match lastNl with
+      | some nlStop =>
+        out := pushChunkedUtf8 out cs i nlStop
+        i := nlStop
+      | none =>
+        if wsEnd == n then
+          out := pushChunkedUtf8 out cs i wsEnd
+          i := wsEnd
+        else if wsEnd - i > 1 then
+          out := pushChunkedUtf8 out cs i (wsEnd - 1)
+          i := wsEnd - 1
+        else
+          out := pushChunkedUtf8 out cs i wsEnd
+          i := wsEnd
+    else
+      out := pushChunkedUtf8 out cs i (i + 1)
+      i := i + 1
+  return out
+
 private def encodeOrdinary (tok : Qwen4Tokenizer) (text : String) : Array UInt32 := Id.run do
   let mut out : Array UInt32 := #[]
-  for piece in preTokenize text do
+  let pieces := if tok.isTekken then preTokenizeTekken text else preTokenize text
+  for piece in pieces do
     out := out ++ bpeEncodePiece tok piece
   return out
 
@@ -501,6 +1018,8 @@ structure ChatMessage where
   segments : List (Bool × String) := []
   /-- Optional historical assistant tool calls `(functionName, argumentsBodyXml)`. -/
   toolCallsXml : List String := []
+  /-- Optional historical assistant tool calls `(functionName, rawArgumentsJson)` for Tekken `v15`. -/
+  toolCallsRaw : List (String × String) := []
   deriving Repr, Inhabited, BEq
 
 private def encodeMessageBody (tok : Qwen4Tokenizer) (m : ChatMessage) (trimOuter : Bool := false) : Array UInt32 := Id.run do
@@ -510,10 +1029,86 @@ private def encodeMessageBody (tok : Qwen4Tokenizer) (m : ChatMessage) (trimOute
   else
     let mut out : Array UInt32 := #[]
     for (allowSp, txt) in m.segments do
-      let piece := if trimOuter && !allowSp then txt.trimAscii.toString else txt
-      if !piece.isEmpty then
-        out := out ++ encodeSegment tok piece allowSp
+      if tok.isTekken && allowSp && txt == "<|vision_start|><|image_pad|><|vision_end|>" then
+        out := out.push tekkenImgId
+      else
+        let piece := if trimOuter && !allowSp then txt.trimAscii.toString else txt
+        if !piece.isEmpty then
+          out := out ++ encodeSegment tok piece allowSp
     return out
+
+private def encodeTekkenUserBody (tok : Qwen4Tokenizer) (m : ChatMessage) : Array UInt32 := Id.run do
+  if m.segments.isEmpty then
+    return if m.content.isEmpty then #[] else encodeSegment tok m.content false
+  else
+    -- `InstructTokenizerV15` sets `force_img_first = True` on user messages with `[img, text]` pairs
+    let mut imgIds : Array UInt32 := #[]
+    let mut txtIds : Array UInt32 := #[]
+    for (allowSp, txt) in m.segments do
+      if allowSp && (txt == "<|vision_start|><|image_pad|><|vision_end|>" || txt == "[IMG]") then
+        imgIds := imgIds.push tekkenImgId
+      else if !txt.isEmpty then
+        txtIds := txtIds ++ encodeSegment tok txt allowSp
+    return imgIds ++ txtIds
+
+private def normalizeTekkenEffort? (effort : String) : Option String :=
+  if effort == "off" || effort == "none" then none
+  else if effort == "low" || effort == "minimal" then some "low"
+  else if effort == "max" || effort == "xhigh" then some "max"
+  else some "high"
+
+/-- Mistral Tekken `v15` `InstructTokenizerV15` chat encoder (`<s>`, `[SYSTEM_PROMPT]`, first-user
+    `[AVAILABLE_TOOLS]` + `[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]` + `[INST]`,
+    assistant `[THINK]...[/THINK]` + `[TOOL_CALLS]name[ARGS]{...}` + `</s>`, tool `[TOOL_RESULTS]...[/TOOL_RESULTS]`). -/
+def encodeTekkenChatMessagesFull (tok : Qwen4Tokenizer) (messages : List ChatMessage)
+    (addGenerationPrompt : Bool := true) (reasoningEffort : String := "high")
+    (toolsJson : List String := []) : Array UInt32 := Id.run do
+  let _ := addGenerationPrompt
+  let normRole (r : String) : String := if r == "developer" then "system" else r
+  let msgs := messages.map fun m => { m with role := normRole m.role }
+  let mut out : Array UInt32 := #[tekkenBosId]
+  let mut seenFirstUser := false
+  for m in msgs do
+    if m.role == "system" then
+      out := out.push tekkenSysOId
+      out := out ++ encodeMessageBody tok m false
+      out := out.push tekkenSysCId
+    else if m.role == "user" then
+      if !seenFirstUser then
+        seenFirstUser := true
+        if !toolsJson.isEmpty then
+          out := out.push tekkenAvailToolsOId
+          let toolsArrJson := "[" ++ String.intercalate ", " toolsJson ++ "]"
+          out := out ++ encodeSegment tok toolsArrJson false
+          out := out.push tekkenAvailToolsCId
+        if let some eff := normalizeTekkenEffort? reasoningEffort then
+          out := out.push tekkenSettingsOId
+          let settingsJson := "{\"reasoning_effort\": \"" ++ eff ++ "\"}"
+          out := out ++ encodeSegment tok settingsJson false
+          out := out.push tekkenSettingsCId
+      out := out.push tekkenInstOId
+      out := out ++ encodeTekkenUserBody tok m
+      out := out.push tekkenInstCId
+    else if m.role == "tool" || m.role == "tool_results" then
+      out := out.push tekkenToolResOId
+      out := out ++ encodeMessageBody tok m false
+      out := out.push tekkenToolResCId
+    else if m.role == "assistant" then
+      if !m.reasoningContent.isEmpty then
+        out := out.push tekkenThinkOId
+        out := out ++ encodeSegment tok m.reasoningContent false
+        out := out.push tekkenThinkCId
+      let bodyIds := encodeMessageBody tok m false
+      out := out ++ bodyIds
+      for (fnName, argsJson) in m.toolCallsRaw do
+        if !fnName.isEmpty then
+          out := out.push tekkenToolCallsId
+          out := out ++ encodeSegment tok fnName false
+          out := out.push tekkenArgsId
+          let cleanArgs := if argsJson.trimAscii.toString.isEmpty then "{}" else argsJson.trimAscii.toString
+          out := out ++ encodeSegment tok cleanArgs false
+      out := out.push tekkenEosId
+  return out
 
 private def renderToolsSystemSegments (tok : Qwen4Tokenizer) (toolsJson : List String) : Array UInt32 := Id.run do
   if toolsJson.isEmpty then return #[]
@@ -531,10 +1126,12 @@ private def renderToolsSystemSegments (tok : Qwen4Tokenizer) (toolsJson : List S
   out := out ++ encodeSegment tok "</tool_call>" true
   return out
 
-/-- Qwen4 segment-isolated chat protocol encoder (`encoding_qwen4.py`), supporting multimodal `<|image_pad|>` and `tools`. -/
+/-- Qwen4 (`encoding_qwen4.py`) or Mistral Tekken `v15` (`InstructTokenizerV15`) segment-isolated chat protocol encoder. -/
 def encodeChatMessagesFull (tok : Qwen4Tokenizer) (messages : List ChatMessage)
     (addGenerationPrompt : Bool := true) (reasoningEffort : String := "high")
     (toolsJson : List String := []) : Array UInt32 := Id.run do
+  if tok.isTekken then
+    return encodeTekkenChatMessagesFull tok messages addGenerationPrompt reasoningEffort toolsJson
   let normRole (r : String) : String := if r == "developer" then "system" else r
   let mut msgs := messages.map fun m => { m with role := normRole m.role }
   if reasoningEffort == "xhigh" || reasoningEffort == "high" ||
@@ -600,7 +1197,7 @@ def truncateAtStopToken (tok : Qwen4Tokenizer) (ids : List Nat) : List Nat :=
     if isQwen4StopToken tok t.toUInt32 then []
     else t :: truncateAtStopToken tok rest
 
-/-- Decode token IDs back to UTF-8 text (`skipSpecial = true` omits `>= firstSpecial` and stops at `<|im_end|>`/`<|endoftext|>`). -/
+/-- Decode token IDs back to UTF-8 text (`skipSpecial = true` omits control/special IDs and stops at stop token). -/
 def decodeIds (tok : Qwen4Tokenizer) (ids : Array UInt32) (skipSpecial : Bool := false) : String := Id.run do
   let mut raw := ByteArray.empty
   let mut stopped := false
@@ -608,7 +1205,7 @@ def decodeIds (tok : Qwen4Tokenizer) (ids : Array UInt32) (skipSpecial : Bool :=
     if !stopped then
       if skipSpecial && isQwen4StopToken tok id then
         stopped := true
-      else if !(skipSpecial && id ≥ tok.firstSpecial) then
+      else if !(skipSpecial && isSpecialTokenId tok id) then
         if h : id.toNat < tok.idToBytes.size then
           raw := raw ++ tok.idToBytes[id.toNat]
   return String.fromUTF8Lossy raw
@@ -924,14 +1521,14 @@ private def jsonArgsObjToXmlParams (argsJson : String) : String := Id.run do
     return out
   | _ => ""
 
-private def parseOneToolCallHistory (input : List Char) : Option (String × List Char) := Id.run do
+private def parseOneToolCallHistory (input : List Char) : Option (String × (String × String) × List Char) := Id.run do
   match skipWsChars input with
   | '{' :: rest0 =>
     let mut cs := skipWsChars rest0
     let mut fnName : String := ""
     let mut fnArgs : String := ""
     match cs with
-    | '}' :: afterEmpty => return some ("", afterEmpty)
+    | '}' :: afterEmpty => return some ("", ("", ""), afterEmpty)
     | _ => pure ()
     let mut fuel := cs.length + 1
     while fuel > 0 do
@@ -984,6 +1581,25 @@ private def parseOneToolCallHistory (input : List Char) : Option (String × List
         | _ =>
           let some afterVal := skipJsonValue valStart | return none
           cs := afterVal
+      else if key == "name" && fnName.isEmpty then
+        match valStart with
+        | '\"' :: nBody =>
+          let some (nStr, afterN) := parseJsonStringBody nBody [] | return none
+          fnName := nStr
+          cs := afterN
+        | _ =>
+          let some afterVal := skipJsonValue valStart | return none
+          cs := afterVal
+      else if key == "arguments" && fnArgs.isEmpty then
+        match valStart with
+        | '\"' :: aBody =>
+          let some (aStr, afterA) := parseJsonStringBody aBody [] | return none
+          fnArgs := aStr
+          cs := afterA
+        | _ =>
+          let some (rawA, afterA) := takeJsonValueRaw valStart | return none
+          fnArgs := rawA
+          cs := afterA
       else
         let some afterVal := skipJsonValue valStart | return none
         cs := afterVal
@@ -993,32 +1609,35 @@ private def parseOneToolCallHistory (input : List Char) : Option (String × List
         let xml :=
           if fnName.isEmpty then ""
           else "<function=" ++ fnName ++ ">\n" ++ jsonArgsObjToXmlParams fnArgs ++ "</function>\n"
-        return some (xml, afterObj)
+        return some (xml, (fnName, fnArgs), afterObj)
       | _ => return none
     return none
   | _ => return none
 
-private def parseToolCallsHistoryArray (arrStart : List Char) : Option (List String × List Char) := Id.run do
+private def parseToolCallsHistoryArray (arrStart : List Char) :
+    Option (List String × List (String × String) × List Char) := Id.run do
   let mut cs := skipWsChars arrStart
   match cs with
-  | ']' :: afterEmpty => return some ([], afterEmpty)
+  | ']' :: afterEmpty => return some ([], [], afterEmpty)
   | _ => pure ()
-  let mut out : Array String := #[]
+  let mut outXml : Array String := #[]
+  let mut outRaw : Array (String × String) := #[]
   let mut fuel := cs.length + 1
   while fuel > 0 do
     fuel := fuel - 1
     match parseOneToolCallHistory cs with
-    | some (xml, afterElem) =>
-      if !xml.isEmpty then out := out.push xml
+    | some (xml, rawPair, afterElem) =>
+      if !xml.isEmpty then outXml := outXml.push xml
+      if !rawPair.1.isEmpty then outRaw := outRaw.push rawPair
       match skipWsChars afterElem with
       | ',' :: nextElem => cs := nextElem
-      | ']' :: afterArr => return some (out.toList, afterArr)
+      | ']' :: afterArr => return some (outXml.toList, outRaw.toList, afterArr)
       | _ => return none
     | none =>
       let some afterElem := skipJsonValue cs | return none
       match skipWsChars afterElem with
       | ',' :: nextElem => cs := nextElem
-      | ']' :: afterArr => return some (out.toList, afterArr)
+      | ']' :: afterArr => return some (outXml.toList, outRaw.toList, afterArr)
       | _ => return none
   return none
 
@@ -1033,6 +1652,7 @@ private def parseOneChatMessageObj (input : List Char) : Option (ChatMessage × 
     let mut segs : List (Bool × String) := []
     let mut imgs : List String := []
     let mut tcXml : List String := []
+    let mut tcRaw : List (String × String) := []
     match cs with
     | '}' :: _ => return none
     | _ => pure ()
@@ -1077,8 +1697,9 @@ private def parseOneChatMessageObj (input : List Char) : Option (ChatMessage × 
       else if key == "tool_calls" then
         match valStart with
         | '[' :: tcStart =>
-          let some (xmls, afterTc) := parseToolCallsHistoryArray tcStart | return none
+          let some (xmls, raws, afterTc) := parseToolCallsHistoryArray tcStart | return none
           tcXml := xmls
+          tcRaw := raws
           cs := afterTc
         | _ =>
           let some afterVal := skipJsonValue valStart | return none
@@ -1090,7 +1711,8 @@ private def parseOneChatMessageObj (input : List Char) : Option (ChatMessage × 
       | ',' :: nextField => cs := nextField
       | '}' :: afterObj =>
         return role?.map fun r =>
-          ({ role := r, content := content, reasoningContent := reasoning, segments := segs, toolCallsXml := tcXml },
+          ({ role := r, content := content, reasoningContent := reasoning, segments := segs,
+             toolCallsXml := tcXml, toolCallsRaw := tcRaw },
            imgs, afterObj)
       | _ => return none
     return none
@@ -1268,12 +1890,98 @@ def parseQwen4ToolXmlBlock (raw : String) : Option (String × String) := Id.run 
     | [] => pure ()
   return some (fnName, "{" ++ String.intercalate "," kvPairs.toList ++ "}")
 
+/-- Parse one Mistral `v11..v15` `[TOOL_CALLS]` token slice (`name [CALL_ID id] [ARGS] {...}`
+    or legacy JSON array `[{"name": "...", "arguments": {...}}]`) into `(fnName, argsJson)` pairs. -/
+def parseMistralToolCallTokens (tok : Qwen4Tokenizer) (slice : Array UInt32) : List (String × String) := Id.run do
+  if slice.isEmpty then return []
+  let mut argsPos? : Option Nat := none
+  let mut callIdPos? : Option Nat := none
+  for i in [:slice.size] do
+    if callIdPos?.isNone && slice[i]! == tekkenCallId then
+      callIdPos? := some i
+    if argsPos?.isNone && slice[i]! == tekkenArgsId then
+      argsPos? := some i
+  match argsPos? with
+  | some aIdx =>
+    let nameEnd := match callIdPos? with
+      | some cIdx => min cIdx aIdx
+      | none => aIdx
+    let fnName := (decodeIds tok (slice.extract 0 nameEnd) true).trimAscii.toString
+    if fnName.isEmpty then return []
+    let rawArgs := (decodeIds tok (slice.extract (aIdx + 1) slice.size) true).trimAscii.toString
+    let cleanArgs :=
+      match takeJsonValueRaw rawArgs.toList with
+      | some (jsonVal, _) => jsonVal
+      | none => if rawArgs.isEmpty then "{}" else rawArgs
+    return [(fnName, cleanArgs)]
+  | none =>
+    -- Fallback: `[TOOL_CALLS][{"name": "...", "arguments": {...}}]` or `name[ARGS]{...}` in literal text
+    let txt := (decodeIds tok slice true).trimAscii.toString
+    if txt.startsWith "[" then
+      match parseToolCallsHistoryArray (txt.drop 1).toString.toList with
+      | some (_, raws, _) => return raws.map fun (nm, ar) => (nm, if ar.trimAscii.toString.isEmpty then "{}" else ar)
+      | none => return []
+    else
+      let parts := txt.splitOn "[ARGS]"
+      match parts with
+      | nmRaw :: argRest :: tail =>
+        let nm := (nmRaw.splitOn "[CALL_ID]" |>.headD nmRaw).trimAscii.toString
+        let ar := (String.intercalate "[ARGS]" (argRest :: tail)).trimAscii.toString
+        if nm.isEmpty then return []
+        else return [(nm, if ar.isEmpty then "{}" else ar)]
+      | _ => return []
+
 /-- Split generated assistant tokens (`thinkPrefilled = true` when prompt ended with `<think>`)
-    into `reasoning_content`, visible `content`, and structured `tool_calls`. -/
+    into `reasoning_content`, visible `content`, and structured `tool_calls`
+    (supporting both Qwen4 `<think>/<tool_call>` and Mistral Tekken `v15` `[THINK]/[TOOL_CALLS]...[ARGS]`). -/
 def parseAssistantResponseTokens (tok : Qwen4Tokenizer) (tokens : List Nat)
     (thinkPrefilled : Bool := false) : ParsedAssistantResponse := Id.run do
   let valid := (truncateAtStopToken tok tokens).toArray.map (·.toUInt32)
   let n := valid.size
+  if tok.isTekken then
+    let mut idx := 0
+    let mut reasoning? : Option String := none
+    -- Skip leading whitespace-only tokens before `[THINK]` if any
+    let mut leadThink? : Option Nat := none
+    for i in [:min n 4] do
+      if leadThink?.isNone then
+        if valid[i]! == tekkenThinkOId then
+          leadThink? := some i
+        else if !(decodeIds tok #[valid[i]!] true).trimAscii.isEmpty then
+          break
+    if thinkPrefilled || leadThink?.isSome then
+      let startR := match leadThink? with | some ti => ti + 1 | none => 0
+      let mut closeIdx? : Option Nat := none
+      for i in [startR:n] do
+        if closeIdx?.isNone && valid[i]! == tekkenThinkCId then
+          closeIdx? := some i
+      match closeIdx? with
+      | some ci =>
+        reasoning? := some (decodeIds tok (valid.extract startR ci) true)
+        idx := ci + 1
+      | none =>
+        reasoning? := some (decodeIds tok (valid.extract startR n) true)
+        idx := n
+    let mut firstTc := n
+    for i in [idx:n] do
+      if firstTc == n && valid[i]! == tekkenToolCallsId then
+        firstTc := i
+    let contentRaw := decodeIds tok (valid.extract idx firstTc) true
+    let content := if reasoning?.isSome && contentRaw.startsWith "\n" then (contentRaw.drop 1).toString else contentRaw
+    let mut toolCalls : Array (String × String) := #[]
+    let mut p := firstTc
+    while p < n do
+      if valid[p]! == tekkenToolCallsId then
+        let mut nextTc := n
+        for j in [p + 1 : n] do
+          if nextTc == n && valid[j]! == tekkenToolCallsId then
+            nextTc := j
+        for tc in parseMistralToolCallTokens tok (valid.extract (p + 1) nextTc) do
+          toolCalls := toolCalls.push tc
+        p := nextTc
+      else
+        p := p + 1
+    return { reasoning?, content, toolCalls := toolCalls.toList }
   let mut idx := 0
   let mut reasoning? : Option String := none
   if thinkPrefilled || (n > 0 && valid[0]! == qwen4ThinkOId) then

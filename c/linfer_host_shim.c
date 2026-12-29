@@ -3235,6 +3235,7 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
 /* GPU-resident sessions (SPEC_CARDS/CUDA_RESIDENT.md, SPEC_CARDS/VULKAN_RESIDENT.md): at most one per process. */
 #ifdef LINFER_ENABLE_CUDA
 #include "../cuda/share.h"
+#include "../cuda/mistral5_cuda.h"
 #include "../cuda/cohere_asr.h"
 #include "../cuda/qwen35_ocr.h"
 #include "../cuda/qwen3_tei.h"
@@ -3242,10 +3243,12 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
 #ifdef LINFER_ENABLE_VULKAN
 #include "../vulkan/resident.h"
 #endif
+static volatile uint32_t g_resident_refusal_alpha_bits = 0u;
 #if defined(LINFER_ENABLE_CUDA) || defined(LINFER_ENABLE_VULKAN)
 enum { RESIDENT_STEP = 8, RESIDENT_VOCAB = 248320, RESIDENT_ROPE = (2048 + 64) * 32 * 8 };
 typedef struct {
     const char *name;
+    size_t vocab;
     int (*close)(void *);
     int (*prefill)(void *, const int32_t *, int, int, int32_t *);
     int (*draft)(void *, int32_t, int32_t *, float *);
@@ -3254,7 +3257,7 @@ typedef struct {
     void (*why)(void *, char *, size_t); /* copies the reason of the last failure */
     void (*clear)(void *);
 } ResidentOps;
-#define RESIDENT_OPS(tag, T, fn) \
+#define RESIDENT_OPS(tag, T, fn, voc) \
     static int tag##_close(void *s) { return fn##_close((T *)s); } \
     static int tag##_prefill(void *s, const int32_t *t, int n, int mtp, int32_t *o) { return fn##_prefill((T *)s, t, n, mtp, o); } \
     static int tag##_draft(void *s, int32_t t, int32_t *o, float *p) { return fn##_draft((T *)s, t, o, p); } \
@@ -3262,15 +3265,34 @@ typedef struct {
     static int tag##_accept(void *s, int n) { return fn##_accept((T *)s, n); } \
     static void tag##_why(void *s, char *out, size_t n) { fn##_why((T *)s, out, n); } \
     static void tag##_clear(void *s) { ((T *)s)->bad = NULL; } \
-    static const ResidentOps tag##_ops = { #tag " resident", tag##_close, tag##_prefill, tag##_draft, tag##_verify, tag##_accept, tag##_why, tag##_clear };
+    static const ResidentOps tag##_ops = { #tag " resident", (size_t)(voc), tag##_close, tag##_prefill, tag##_draft, tag##_verify, tag##_accept, tag##_why, tag##_clear };
 #ifdef LINFER_ENABLE_CUDA
 _Static_assert((int)RSTEP == (int)RESIDENT_STEP && (int)RVOCAB == (int)RESIDENT_VOCAB && (RMAXPOS + 64) * 32 * 8 == (int)RESIDENT_ROPE, "session limits");
 static void linfer_resident_why(LinferResident *r, char *out, size_t n) { snprintf(out, n, "%s", r->err[0] ? r->err : r->bad ? r->bad : "invalid argument"); }
-RESIDENT_OPS(cuda, LinferResident, linfer_resident)
+RESIDENT_OPS(cuda, LinferResident, linfer_resident, RESIDENT_VOCAB)
+
+static void linfer_m5_why_fn(LinferMistral5 *r, char *out, size_t n) { snprintf(out, n, "%s", r->err[0] ? r->err : r->bad ? r->bad : "invalid argument"); }
+static int m5_cuda_close(void *s) { return linfer_m5_close((LinferMistral5 *)s); }
+static int m5_cuda_prefill(void *s, const int32_t *t, int n, int mtp, int32_t *o) {
+    uint32_t ab = __atomic_load_n(&g_resident_refusal_alpha_bits, __ATOMIC_ACQUIRE);
+    return linfer_m5_prefill((LinferMistral5 *)s, t, n, mtp, ab, o);
+}
+static int m5_cuda_draft(void *s, int32_t t, int32_t *o, float *p) { return linfer_m5_draft((LinferMistral5 *)s, t, o, p); }
+static int m5_cuda_verify(void *s, const int32_t *t, int n, int32_t *o, float *l) {
+    uint32_t ab = __atomic_load_n(&g_resident_refusal_alpha_bits, __ATOMIC_ACQUIRE);
+    return linfer_m5_verify((LinferMistral5 *)s, t, n, ab, o, l);
+}
+static int m5_cuda_accept(void *s, int n) { return linfer_m5_accept((LinferMistral5 *)s, n); }
+static void m5_cuda_why(void *s, char *out, size_t n) { linfer_m5_why_fn((LinferMistral5 *)s, out, n); }
+static void m5_cuda_clear(void *s) { ((LinferMistral5 *)s)->bad = NULL; }
+static const ResidentOps m5_cuda_ops = {
+    "mistral5 cuda resident", LMN5_VOCAB,
+    m5_cuda_close, m5_cuda_prefill, m5_cuda_draft, m5_cuda_verify, m5_cuda_accept, m5_cuda_why, m5_cuda_clear
+};
 #endif
 #ifdef LINFER_ENABLE_VULKAN
 _Static_assert((int)VSTEP == (int)RESIDENT_STEP && (int)VVOCAB == (int)RESIDENT_VOCAB && (VMAXPOS + 64) * 32 * 8 == (int)RESIDENT_ROPE, "session limits");
-RESIDENT_OPS(vulkan, LinferVulkan, linfer_vulkan)
+RESIDENT_OPS(vulkan, LinferVulkan, linfer_vulkan, RESIDENT_VOCAB)
 #endif
 #ifdef LINFER_ENABLE_CUDA
 static RShare g_share = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER }; /* its lock guards sessions of every backend */
@@ -3284,7 +3306,74 @@ static void resident_unlock(void) { pthread_mutex_unlock(&g_resident_mu); }
 static const ResidentOps *g_resident_ops; /* set while a session is open */
 static void *g_resident;
 #ifdef LINFER_ENABLE_CUDA
-static RShare *resident_share(void) { return g_resident && g_resident_ops == &cuda_ops ? &g_share : NULL; } /* only CUDA sessions decode several chats */
+static RShare *resident_share(void) { return g_resident && g_resident_ops == &cuda_ops ? &g_share : NULL; } /* Qwen4 CUDA multi-slot */
+static LinferMistral5 *resident_m5(void) { return g_resident && g_resident_ops == &m5_cuda_ops ? (LinferMistral5 *)g_resident : NULL; }
+static int m5_s_chats(const LinferMistral5 *r) { int n = 0; for (int i = 0; i < r->chats; ++i) n += r->chat[i].used; return n; }
+static int m5_s_crowded(const LinferMistral5 *r) { return r->chats && (g_share.waiting || m5_s_chats(r)); }
+static int m5_s_move(LinferMistral5 *r, int32_t *slot) {
+    int k = 0;
+    while (k < r->chats && r->chat[k].used) ++k;
+    r->bad = (k == r->chats) ? "no free slot" : NULL;
+    if (!g_share.held || r->bad) return EINVAL;
+    int rc = linfer_m5_move(r, k);
+    if (rc) return rc;
+    g_share.c[k].asked = 0;
+    *slot = k;
+    s_release(&g_share);
+    return 0;
+}
+static int m5_s_drop(LinferMistral5 *r, int slot) {
+    int rc = linfer_m5_drop(r, slot);
+    if (!rc) s_tell(&g_share);
+    return rc;
+}
+static void m5_s_run(LinferMistral5 *r) {
+    RAsk q[M5_CHATS];
+    int n = 0;
+    for (int i = 0; i < r->chats; ++i) {
+        if (r->chat[i].used) {
+            if (!g_share.c[i].asked) return;
+            q[n++] = g_share.c[i].q;
+        }
+    }
+    if (!n) return;
+    uint32_t ab = __atomic_load_n(&g_resident_refusal_alpha_bits, __ATOMIC_ACQUIRE);
+    int rc = linfer_m5_shared(r, n, q, ab);
+    for (int i = 0; i < n; ++i) {
+        int k = q[i].slot;
+        g_share.c[k].asked = 0;
+        g_share.c[k].rc = rc;
+        g_share.c[k].q = q[i];
+    }
+    ++g_share.steps;
+    s_tell(&g_share);
+}
+static int m5_s_step(LinferMistral5 *r, int slot, int32_t tok, int width, RAsk *out) {
+    r->bad = NULL;
+    if (r->err[0]) return EIO;
+    if (slot < 0 || slot >= r->chats || !r->chat[slot].used || g_share.c[slot].asked || width < 1 || width > M5_STEP)
+        return EINVAL;
+    r->bad = r->chat[slot].open ? "a step is still open"
+           : (tok < 0 || tok >= LMN5_VOCAB) ? "token out of range"
+           : (r->chat[slot].pos > r->maxpos - 1) ? "context limit reached" : NULL;
+    if (r->bad) return EINVAL;
+    g_share.c[slot].q = (RAsk){ .slot = slot, .width = width, .tok = { tok } };
+    g_share.c[slot].asked = 1;
+    m5_s_run(r);
+    while (g_share.c[slot].asked) {
+        s_wait(&g_share);
+        if (!g_share.c[slot].asked) break;
+        if (r->err[0]) { g_share.c[slot].asked = 0; return EIO; }
+        m5_s_run(r);
+    }
+    *out = g_share.c[slot].q;
+    return g_share.c[slot].rc;
+}
+static void m5_s_between(void *p) {
+    LinferMistral5 *r = (LinferMistral5 *)p;
+    uint64_t k = g_share.steps;
+    while (m5_s_chats(r) && g_share.steps == k && !r->err[0]) s_wait(&g_share);
+}
 #endif
 
 static lean_obj_res resident_done(int rc, lean_object *value) { /* called with the lock held; consumes value */
@@ -3303,6 +3392,18 @@ static int resident_start(const ResidentOps **ops, void **s, const char **why, c
     *why = "built without this backend (-KlinferCuda=1, -KlinferVulkan=1)";
     if (!b || !strcmp(b, "cuda")) {
 #ifdef LINFER_ENABLE_CUDA
+        uint32_t magic = 0;
+        int mfd = open(model, O_RDONLY | O_CLOEXEC);
+        if (mfd >= 0) {
+            if (pread(mfd, &magic, 4, 0) != 4) magic = 0;
+            close(mfd);
+        }
+        if (magic == LMN5_MAGIC) {
+            LinferMistral5 *m5 = NULL;
+            int rc = linfer_m5_open(&m5, model);
+            *ops = &m5_cuda_ops; *s = m5;
+            return rc;
+        }
         LinferResident *r = NULL;
         int rc = linfer_resident_open(&r, model, engram, rope);
         *ops = &cuda_ops; *s = r;
@@ -3341,6 +3442,7 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_open(b_lean_obj_arg model, b_le
         g_resident_ops = ops; g_resident = s;
 #ifdef LINFER_ENABLE_CUDA
         if (resident_share()) { g_share.r = s; g_share.r->between = s_between; g_share.r->between_arg = &g_share; }
+        else if (resident_m5()) { LinferMistral5 *m5 = resident_m5(); m5->between = m5_s_between; m5->between_arg = m5; }
 #endif
         return resident_done(0, lean_box(0));
     }
@@ -3356,6 +3458,7 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_close(uint32_t tag) {
     resident_lock();
 #ifdef LINFER_ENABLE_CUDA
     if (resident_share() && (g_share.held || g_share.waiting || s_chats(&g_share))) { resident_unlock(); return linfer_err("resident close: in use", EBUSY); }
+    if (resident_m5() && (g_share.held || g_share.waiting || m5_s_chats(resident_m5()))) { resident_unlock(); return linfer_err("resident close: in use", EBUSY); }
     g_share.r = NULL;
 #endif
     int rc = g_resident ? g_resident_ops->close(g_resident) : 0;
@@ -3384,6 +3487,10 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_prefill_mm(b_lean_obj_arg token
         if (g_resident_ops == &cuda_ops) {
             rc = linfer_resident_prefill_mm((LinferResident *)g_resident, (const int32_t *)lean_sarray_cptr(tokens),
                                             (int)n, ilen ? lean_sarray_cptr(images) : NULL, ilen, mtp != 0, &next, &exp_len);
+        } else if (g_resident_ops == &m5_cuda_ops) {
+            uint32_t ab = __atomic_load_n(&g_resident_refusal_alpha_bits, __ATOMIC_ACQUIRE);
+            rc = linfer_m5_prefill_mm((LinferMistral5 *)g_resident, (const int32_t *)lean_sarray_cptr(tokens),
+                                      (int)n, ilen ? lean_sarray_cptr(images) : NULL, ilen, mtp != 0, ab, &next, &exp_len);
         } else
 #endif
         if (ilen == 0) {
@@ -3411,7 +3518,7 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_verify(b_lean_obj_arg tokens, u
     resident_lock();
     if (g_resident) g_resident_ops->clear(g_resident);
     if (!g_resident || !n || n > RESIDENT_STEP || lean_sarray_size(tokens) % 4) return resident_done(EINVAL, lean_box(0));
-    size_t bytes = 4 * n + (logits ? 4ull * n * RESIDENT_VOCAB : 0);
+    size_t bytes = 4 * n + (logits ? 4ull * n * g_resident_ops->vocab : 0);
     lean_object *out = lean_alloc_sarray(1, bytes, bytes);
     uint8_t *p = lean_sarray_cptr(out);
     int rc = g_resident_ops->verify(g_resident, (const int32_t *)lean_sarray_cptr(tokens), (int)n, (int32_t *)p, logits ? (float *)(p + 4 * n) : NULL);
@@ -3423,11 +3530,15 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_accept(uint32_t n) {
     int rc = g_resident && n <= RESIDENT_STEP ? g_resident_ops->accept(g_resident, (int)n) : EINVAL;
     return resident_done(rc, lean_box(0));
 }
+LEAN_EXPORT lean_obj_res linfer_resident_session_set_alpha(uint32_t alpha_bits) {
+    __atomic_store_n(&g_resident_refusal_alpha_bits, alpha_bits, __ATOMIC_RELEASE);
+    return lean_io_result_mk_ok(lean_box(0));
+}
 /* Parallel chats: see cuda/share.h. Other backends run one request at a time, so taking and releasing their session does nothing. */
 #ifdef LINFER_ENABLE_CUDA
-#define SHARED(call, alone) (resident_share() ? (call) : (alone))
+#define SHARED(call, m5call, alone) (resident_share() ? (call) : resident_m5() ? (m5call) : (alone))
 #else
-#define SHARED(call, alone) (alone)
+#define SHARED(call, m5call, alone) (alone)
 #endif
 #define RESIDENT_CHAT(name, params, type, call, box) \
     LEAN_EXPORT lean_obj_res name params { \
@@ -3437,21 +3548,25 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_accept(uint32_t n) {
         const int rc = g_resident ? (call) : EINVAL; \
         return resident_done(rc, box); \
     }
-RESIDENT_CHAT(linfer_resident_session_chats, (uint32_t n), int, ((void)n, SHARED(n <= RCHATS ? linfer_resident_chats(g_share.r, (int)n) : EINVAL, ENOTSUP)), ((void)out, lean_box(0)))
-RESIDENT_CHAT(linfer_resident_session_take, (uint32_t tag), int, ((void)tag, SHARED((s_take(&g_share), 0), 0)), ((void)out, lean_box(0)))
-RESIDENT_CHAT(linfer_resident_session_release, (uint32_t tag), int, ((void)tag, SHARED((s_release(&g_share), 0), 0)), ((void)out, lean_box(0)))
-RESIDENT_CHAT(linfer_resident_session_crowded, (uint32_t tag), int, ((void)tag, SHARED((out = s_crowded(&g_share), 0), 0)), lean_box_uint32((uint32_t)out))
-RESIDENT_CHAT(linfer_resident_session_move, (uint32_t tag), int32_t, ((void)tag, SHARED(s_move(&g_share, &out), ENOTSUP)), lean_box_uint32((uint32_t)out))
+RESIDENT_CHAT(linfer_resident_session_chats, (uint32_t n), int, ((void)n, SHARED(n <= RCHATS ? linfer_resident_chats(g_share.r, (int)n) : EINVAL, n <= M5_CHATS ? linfer_m5_chats(resident_m5(), (int)n) : EINVAL, ENOTSUP)), ((void)out, lean_box(0)))
+RESIDENT_CHAT(linfer_resident_session_take, (uint32_t tag), int, ((void)tag, SHARED((s_take(&g_share), 0), (s_take(&g_share), 0), 0)), ((void)out, lean_box(0)))
+RESIDENT_CHAT(linfer_resident_session_release, (uint32_t tag), int, ((void)tag, SHARED((s_release(&g_share), 0), (s_release(&g_share), 0), 0)), ((void)out, lean_box(0)))
+RESIDENT_CHAT(linfer_resident_session_crowded, (uint32_t tag), int, ((void)tag, SHARED((out = s_crowded(&g_share), 0), (out = m5_s_crowded(resident_m5()), 0), 0)), lean_box_uint32((uint32_t)out))
+RESIDENT_CHAT(linfer_resident_session_move, (uint32_t tag), int32_t, ((void)tag, SHARED(s_move(&g_share, &out), m5_s_move(resident_m5(), &out), ENOTSUP)), lean_box_uint32((uint32_t)out))
 #ifdef LINFER_ENABLE_CUDA
 static int resident_step(uint32_t slot, uint32_t tok, uint32_t width, lean_object **out) { /* n tokens, the n greedy tokens after them, the number of drafts made */
-    RAsk q; const int rc = slot < RCHATS && width <= RSTEP ? s_step(&g_share, (int)slot, (int32_t)tok, (int)width, &q) : EINVAL; if (rc) return rc;
+    RAsk q;
+    int rc = EINVAL;
+    if (resident_share()) rc = (slot < RCHATS && width <= RSTEP) ? s_step(&g_share, (int)slot, (int32_t)tok, (int)width, &q) : EINVAL;
+    else if (resident_m5()) rc = (slot < M5_CHATS && width <= M5_STEP) ? m5_s_step(resident_m5(), (int)slot, (int32_t)tok, (int)width, &q) : EINVAL;
+    if (rc) return rc;
     *out = lean_alloc_sarray(1, 8 * q.n + 4, 8 * q.n + 4); uint8_t *p = lean_sarray_cptr(*out); const uint32_t d = (uint32_t)q.drafted;
     memcpy(p, q.tok, 4 * q.n); memcpy(p + 4 * q.n, q.next, 4 * q.n); memcpy(p + 8 * q.n, &d, 4); return 0;
 }
 #endif
-RESIDENT_CHAT(linfer_resident_session_step, (uint32_t slot, uint32_t tok, uint32_t width), lean_object *, ((void)slot, (void)tok, (void)width, SHARED(resident_step(slot, tok, width, &out), ENOTSUP)), out ? out : lean_box(0))
-RESIDENT_CHAT(linfer_resident_session_keep, (uint32_t slot, uint32_t n), int, ((void)slot, (void)n, SHARED(slot < RCHATS && n <= RSTEP ? linfer_resident_keep(g_share.r, (int)slot, (int)n) : EINVAL, ENOTSUP)), ((void)out, lean_box(0)))
-RESIDENT_CHAT(linfer_resident_session_drop, (uint32_t slot), int, ((void)slot, SHARED(slot < RCHATS ? s_drop(&g_share, (int)slot) : EINVAL, ENOTSUP)), ((void)out, lean_box(0)))
+RESIDENT_CHAT(linfer_resident_session_step, (uint32_t slot, uint32_t tok, uint32_t width), lean_object *, ((void)slot, (void)tok, (void)width, SHARED(resident_step(slot, tok, width, &out), resident_step(slot, tok, width, &out), ENOTSUP)), out ? out : lean_box(0))
+RESIDENT_CHAT(linfer_resident_session_keep, (uint32_t slot, uint32_t n), int, ((void)slot, (void)n, SHARED(slot < RCHATS && n <= RSTEP ? linfer_resident_keep(g_share.r, (int)slot, (int)n) : EINVAL, slot < M5_CHATS && n <= M5_STEP ? linfer_m5_keep(resident_m5(), (int)slot, (int)n) : EINVAL, ENOTSUP)), ((void)out, lean_box(0)))
+RESIDENT_CHAT(linfer_resident_session_drop, (uint32_t slot), int, ((void)slot, SHARED(slot < RCHATS ? s_drop(&g_share, (int)slot) : EINVAL, slot < M5_CHATS ? m5_s_drop(resident_m5(), (int)slot) : EINVAL, ENOTSUP)), ((void)out, lean_box(0)))
 
 #ifdef LINFER_ENABLE_CUDA
 static LinferCohereAsr g_cohere_asr;
@@ -4043,6 +4158,7 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_prefill_mm(b_lean_obj_arg token
 LEAN_EXPORT lean_obj_res linfer_resident_session_draft(uint32_t token) { (void)token; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_verify(b_lean_obj_arg tokens, uint32_t logits) { (void)tokens; (void)logits; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_accept(uint32_t n) { (void)n; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_resident_session_set_alpha(uint32_t alpha_bits) { (void)alpha_bits; return lean_io_result_mk_ok(lean_box(0)); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_chats(uint32_t n) { (void)n; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_take(uint32_t n) { (void)n; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_release(uint32_t n) { (void)n; return resident_absent(); }

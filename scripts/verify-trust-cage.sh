@@ -12,7 +12,7 @@ python3 scripts/spec_closure.py --repo-root . --pins spec-pins.sha256
 sha256sum -c spec-pins.sha256 >/dev/null
 
 if command -v leanchecker >/dev/null 2>&1; then
-    LEAN_PATH="$(lake env printenv LEAN_PATH)" leanchecker LeanInfer LeanInfer.Spec LeanInferProofs LeanInferAne
+    LEAN_NUM_THREADS="${LEAN_NUM_THREADS:-2}" LEAN_PATH="$(lake env printenv LEAN_PATH)" leanchecker LeanInfer LeanInfer.Spec LeanInferProofs LeanInferAne
     echo "[trust-cage] leanchecker independent kernel replay PASS"
 else
     echo "[trust-cage] ERROR: leanchecker not found in PATH" >&2

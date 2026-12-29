@@ -812,6 +812,12 @@ private def runPack (planPath modelPath imatrixPath outPath : String) : IO UInt3
         match importNvfp4RawPlanes? wBytes wsBytes ws2Words insWords e.rows e.cols with
         | some b => return b
         | none => throw (IO.userError s!"linfer-pack: lossless ModelOpt NVFP4 import rejected `{pe.src}` (NaN/non-finite scale or geometry)")
+    if e.fmt == .mxfp4Tile && e.hadBlock == 0 then
+      if let some (wBytes, wsBytes) :=
+          findOcpMxfp4InSafetensors? modelBuf dataStart index pe.src e.rows e.cols then
+        match importOcpMxfp4RawPlanes? wBytes wsBytes e.rows e.cols with
+        | some b => return b
+        | none => throw (IO.userError s!"linfer-pack: lossless OCP MXFP4 import rejected `{pe.src}` (0xFF NaN scale or geometry)")
     let info ←
       match index.find? (fun t => t.name == pe.src) with
       | some t => pure t
@@ -869,6 +875,14 @@ plan selects expert {k}")
       match packNvfp4CalibratedPadded? w hw e.rows e.cols e.hadBlock with
       | some b => pure b
       | none => throw (IO.userError s!"linfer-pack: nvfp4Tile FourOverSix quantization failed for `{e.name}`")
+    | .mxfp4Tile =>
+      match packMxfp4Padded? w hw e.rows e.cols with
+      | some b => pure b
+      | none => throw (IO.userError s!"linfer-pack: mxfp4Tile quantization failed for `{e.name}`")
+    | .mxfp8Tile =>
+      match packMxfp8Padded? w hw e.rows e.cols with
+      | some b => pure b
+      | none => throw (IO.userError s!"linfer-pack: mxfp8Tile quantization failed for `{e.name}`")
     | _ =>
       let tf ←
         match tileFmtOfQuantFormat? e.fmt with
@@ -1148,6 +1162,68 @@ private def testNvfp4PackAndImport : IO Bool := do
      !isOutlierSensitiveProjection "layers.0.mlp.gate_proj" (Array.replicate 64 1.0))) && ok
   return ok
 
+/-- Self-test for `mxfp4Tile` & `mxfp8Tile` (Mistral 5 Nano): lossless OCP `MXFP4` `safetensors`
+    import (`maxAbsDiff == 0.0`), fail-closed `0xFF` NaN `UE8M0` rejection, and `mxfp8Tile` packing. -/
+private def testMxfpPackAndImport : IO Bool := do
+  let mut ok := true
+  let rows := 64
+  let cols := 128
+  let nibs := ByteArray.mk <| Array.ofFn (n := rows * (cols / 2)) fun i =>
+    UInt8.ofNat (((i.val * 5 + 1) % 16) + 16 * ((i.val * 13 + 7) % 16))
+  let ue8 := ByteArray.mk <| Array.ofFn (n := rows * (cols / 32)) fun i =>
+    UInt8.ofNat (120 + (i.val % 12)) -- 120..131 valid UE8M0 power-of-two scales
+  let buildOcpSt (sc : ByteArray) : ByteArray := Id.run do
+    let o0 := 0
+    let o1 := nibs.size
+    let o2 := o1 + sc.size
+    let json :=
+      "{" ++
+      s!"\"layers.5.feed_forward.experts.0.w1.weight\":\{\"dtype\":\"U8\",\"shape\":[{rows},{cols/2}],\"data_offsets\":[{o0},{o1}]}," ++
+      s!"\"layers.5.feed_forward.experts.0.w1.weight_scale\":\{\"dtype\":\"U8\",\"shape\":[{rows},{cols/32}],\"data_offsets\":[{o1},{o2}]}" ++
+      "}"
+    let hdr := json.toUTF8
+    let mut out := ByteArray.empty
+    for i in [0:8] do
+      out := out.push (UInt8.ofNat ((hdr.size >>> (8 * i)) % 256))
+    return out ++ hdr ++ nibs ++ sc
+  let stGood := buildOcpSt ue8
+  match parseSafetensorsIndex? stGood with
+  | .error e => ok := (← check "OCP MXFP4 safetensors parses" false e) && ok
+  | .ok (idx, ds) =>
+    match findOcpMxfp4InSafetensors? stGood ds idx "layers.5.feed_forward.experts.0.w1.weight" rows cols with
+    | none => ok := (← check "OCP MXFP4 pair detected" false) && ok
+    | some (wb, wsb) =>
+      match importOcpMxfp4RawPlanes? wb wsb rows cols, dequantizeOcpMxfp4RawPlanes? wb wsb rows cols with
+      | some tileBytes, some refDeq =>
+        match Mxfp.dequantizeMxfp4? tileBytes rows cols with
+        | some tileDeq =>
+          let diff := maxAbsDiff tileDeq refDeq
+          ok := (← check "Mistral 5 Nano OCP MXFP4 -> mxfp4Tile lossless import has 0.0 re-quantization error"
+            (diff == 0.0 && tileBytes.size == 2 * 2176)
+            s!"maxAbsDiff={diff}, bytes={tileBytes.size}") && ok
+        | none => ok := (← check "OCP MXFP4 tile dequantizes" false) && ok
+      | _, _ => ok := (← check "OCP MXFP4 raw import" false) && ok
+  let stPoison := buildOcpSt (ue8.set! 3 0xFF)
+  match parseSafetensorsIndex? stPoison with
+  | .error _ => ok := (← check "poisoned OCP MXFP4 safetensors parses" false) && ok
+  | .ok (idxP, dsP) =>
+    let rejected :=
+      match findOcpMxfp4InSafetensors? stPoison dsP idxP "layers.5.feed_forward.experts.0.w1.weight" rows cols with
+      | none => true
+      | some (wb, wsb) => (importOcpMxfp4RawPlanes? wb wsb rows cols).isNone
+    ok := (← check "Mistral 5 Nano OCP MXFP4 rejects 0xFF NaN UE8M0 scale fail-closed" rejected) && ok
+  let w8 := gaussians 818 (64 * 128)
+  let hw8 := Array.replicate (64 * 128) 1.0
+  match packMxfp8Padded? w8 hw8 64 128 with
+  | some b8 =>
+    match Mxfp.dequantizeMxfp8? b8 64 128 with
+    | some d8 =>
+      ok := (← check "Native MXFP8 4224B super-tile packer cosine ≥ 0.999"
+        (b8.size == 2 * 4224 && cosineSim d8 w8 ≥ 0.999) s!"cos={cosineSim d8 w8}") && ok
+    | none => ok := (← check "Native MXFP8 dequantizes" false) && ok
+  | none => ok := (← check "Native MXFP8 packs" false) && ok
+  return ok
+
 private def runSelfTest : IO UInt32 := do
   let mut ok := true
   ok := (← testSafetensors) && ok
@@ -1158,6 +1234,7 @@ private def runSelfTest : IO UInt32 := do
   ok := (← testMixedPlan) && ok
   ok := (← testMixCommand) && ok
   ok := (← testNvfp4PackAndImport) && ok
+  ok := (← testMxfpPackAndImport) && ok
   if ok then
     IO.println "[linfer-pack] PASS"
     return 0
@@ -1260,6 +1337,24 @@ private def runVerify (planPath modelPath linferPath : String) (minCos : Float) 
           throw (IO.userError s!"linfer-pack: `{pe.name}` lossless NVFP4 import drifted (maxAbsDiff={diff})")
         IO.println s!"[linfer-pack] {pe.name}: lossless ModelOpt nvfp4Tile import, {payload.size} B (maxAbsDiff=0.0)"
       | _, _ => throw (IO.userError s!"linfer-pack: `{pe.name}` lossless NVFP4 dequantization failed")
+    else if pe.fmt == .mxfp4Tile && pe.hadBlock == 0 &&
+        (findOcpMxfp4InSafetensors? modelBuf dataStart index pe.src pe.rows pe.cols).isSome then
+      let (wb, wsb) :=
+        (findOcpMxfp4InSafetensors? modelBuf dataStart index pe.src pe.rows pe.cols).get!
+      let want := pe.fmt.tiledBytes pe.rows pe.cols
+      if payload.size != want then
+        throw (IO.userError s!"linfer-pack: `{pe.name}` payload is {payload.size} B, expected {want} B")
+      let pr := QuantFormat.padTo64 pe.rows
+      let pc := QuantFormat.padTo64 pe.cols
+      match dequantizeOcpMxfp4RawPlanes? wb wsb pe.rows pe.cols,
+            Mxfp.dequantizeMxfp4? payload pr pc with
+      | some srcRef, some deqPad =>
+        let deq := cropMatrix deqPad pc pe.rows pe.cols
+        let diff := maxAbsDiff deq srcRef
+        if diff != 0.0 then
+          throw (IO.userError s!"linfer-pack: `{pe.name}` lossless OCP MXFP4 import drifted (maxAbsDiff={diff})")
+        IO.println s!"[linfer-pack] {pe.name}: lossless OCP mxfp4Tile import, {payload.size} B (maxAbsDiff=0.0)"
+      | _, _ => throw (IO.userError s!"linfer-pack: `{pe.name}` lossless OCP MXFP4 dequantization failed")
     else do
       let info ←
         match index.find? (fun t => t.name == pe.src) with
@@ -1312,6 +1407,34 @@ private def runVerify (planPath modelPath linferPath : String) (minCos : Float) 
         if cos < worst then worst := cos
         if cos < minCos then allOk := false
         IO.println s!"[linfer-pack] {pe.name}: NVFP4 rows={pe.rows} cols={pe.cols} hadBlock={pe.hadBlock} cos={cos}"
+      | .mxfp4Tile =>
+        let want := pe.fmt.tiledBytes pe.rows pe.cols
+        if payload.size != want then
+          throw (IO.userError s!"linfer-pack: `{pe.name}` payload is {payload.size} B, expected {want} B")
+        let pr := QuantFormat.padTo64 pe.rows
+        let pc := QuantFormat.padTo64 pe.cols
+        let deq ←
+          match Mxfp.dequantizeMxfp4? payload pr pc with
+          | some v => pure (cropMatrix v pc pe.rows pe.cols)
+          | none => throw (IO.userError s!"linfer-pack: `{pe.name}` mxfp4Tile dequantization failed")
+        let cos := cosineSim deq src
+        if cos < worst then worst := cos
+        if cos < minCos then allOk := false
+        IO.println s!"[linfer-pack] {pe.name}: MXFP4 rows={pe.rows} cols={pe.cols} cos={cos}"
+      | .mxfp8Tile =>
+        let want := pe.fmt.tiledBytes pe.rows pe.cols
+        if payload.size != want then
+          throw (IO.userError s!"linfer-pack: `{pe.name}` payload is {payload.size} B, expected {want} B")
+        let pr := QuantFormat.padTo64 pe.rows
+        let pc := QuantFormat.padTo64 pe.cols
+        let deq ←
+          match Mxfp.dequantizeMxfp8? payload pr pc with
+          | some v => pure (cropMatrix v pc pe.rows pe.cols)
+          | none => throw (IO.userError s!"linfer-pack: `{pe.name}` mxfp8Tile dequantization failed")
+        let cos := cosineSim deq src
+        if cos < worst then worst := cos
+        if cos < minCos then allOk := false
+        IO.println s!"[linfer-pack] {pe.name}: MXFP8 rows={pe.rows} cols={pe.cols} cos={cos}"
       | _ =>
         let tf ←
           match tileFmtOfQuantFormat? pe.fmt with

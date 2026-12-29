@@ -415,6 +415,71 @@ def tokenizerChecks : IO (Array Bool) := do
       IO.eprintln s!"[tokenizerChecks] golden mismatch:\n  got={got}\n  exp={expected}"
     results := results.push (← check "real Qwen4 248k tiktoken.model 36-token golden sequence" (
       qtok.idToBytes.size == 248320 && got == expected))
+
+  -- Synthetic Tekken v15 JSON + min_p + [THINK]/[MODEL_SETTINGS]/[TOOL_CALLS]...[ARGS] wire checks
+  let synthTekkenJson :=
+    "{\"config\":{\"default_num_special_tokens\":40,\"default_vocab_size\":45,\"version\":\"v15\"}," ++
+    "\"special_tokens\":[" ++
+    "{\"rank\":0,\"token_str\":\"<unk>\",\"is_control\":true}," ++
+    "{\"rank\":1,\"token_str\":\"<s>\",\"is_control\":true}," ++
+    "{\"rank\":2,\"token_str\":\"</s>\",\"is_control\":true}," ++
+    "{\"rank\":3,\"token_str\":\"[INST]\",\"is_control\":true}," ++
+    "{\"rank\":4,\"token_str\":\"[/INST]\",\"is_control\":true}," ++
+    "{\"rank\":5,\"token_str\":\"[AVAILABLE_TOOLS]\",\"is_control\":true}," ++
+    "{\"rank\":6,\"token_str\":\"[/AVAILABLE_TOOLS]\",\"is_control\":true}," ++
+    "{\"rank\":7,\"token_str\":\"[TOOL_RESULTS]\",\"is_control\":true}," ++
+    "{\"rank\":8,\"token_str\":\"[/TOOL_RESULTS]\",\"is_control\":true}," ++
+    "{\"rank\":9,\"token_str\":\"[TOOL_CALLS]\",\"is_control\":true}," ++
+    "{\"rank\":10,\"token_str\":\"[IMG]\",\"is_control\":true}," ++
+    "{\"rank\":17,\"token_str\":\"[SYSTEM_PROMPT]\",\"is_control\":true}," ++
+    "{\"rank\":18,\"token_str\":\"[/SYSTEM_PROMPT]\",\"is_control\":true}," ++
+    "{\"rank\":32,\"token_str\":\"[ARGS]\",\"is_control\":true}," ++
+    "{\"rank\":33,\"token_str\":\"[CALL_ID]\",\"is_control\":true}," ++
+    "{\"rank\":34,\"token_str\":\"[THINK]\",\"is_control\":false}," ++
+    "{\"rank\":35,\"token_str\":\"[/THINK]\",\"is_control\":false}," ++
+    "{\"rank\":36,\"token_str\":\"[MODEL_SETTINGS]\",\"is_control\":true}," ++
+    "{\"rank\":37,\"token_str\":\"[/MODEL_SETTINGS]\",\"is_control\":true}]," ++
+    "\"vocab\":[" ++
+    "{\"rank\":0,\"token_bytes\":\"YQ==\"}," ++
+    "{\"rank\":1,\"token_bytes\":\"Yg==\"}," ++
+    "{\"rank\":2,\"token_bytes\":\"e30=\"}," ++
+    "{\"rank\":3,\"token_bytes\":\"YWI=\"}," ++
+    "{\"rank\":4,\"token_bytes\":\"IA==\"}]}"
+  match parseTekkenJsonBytes synthTekkenJson.toUTF8 with
+  | .error e =>
+    IO.eprintln s!"[tokenizerChecks] Tekken parse error: {e}"
+    results := results.push (← check "synthetic Tekken v15 parse & InstructTokenizerV15 wire protocol" false)
+  | .ok mtok =>
+    let abIds := encodeSegment mtok "ab" false
+    let chatHigh := encodeChatMessagesFull mtok
+      [{ role := "system", content := "a" }, { role := "user", content := "ab" }] true "high" []
+    let chatOff := encodeChatMessagesFull mtok
+      [{ role := "user", content := "ab" }] true "off" []
+    let parsedAssist := parseAssistantResponseTokens mtok [34, 40, 35, 43, 9, 43, 32, 42, 2] false
+    let spParsed := parseSamplingParamsJson "{\"temperature\":0.7,\"min_p\":0.15,\"model\":\"mistral-5-nano-derisked\"}"
+    let logitsMinP := floatsToByteArray #[10.0, 5.0, 1.0]
+    let (pickedMinP, _) := Qwen4Runtime.sampleFromLogitsBa logitsMinP 0 3
+      { temperature := 1.0, minP := 0.2, topP := 1.0, seed := 42 } #[] 42
+    let mHealth := healthJson { prefixEntries := 0, tokenizer := some mtok }
+    results := results.push (← check "synthetic Tekken v15 parse, InstructTokenizerV15, [THINK]/[TOOL_CALLS] & min_p" (
+      mtok.isTekken && mtok.idToBytes.size == 45 && abIds == #[43] &&
+      chatHigh[0]! == 1 && chatHigh.contains 17 && chatHigh.contains 36 && chatHigh.contains 37 &&
+      !chatOff.contains 36 &&
+      parsedAssist.reasoning? == some "a" && parsedAssist.content == "ab" &&
+      parsedAssist.toolCalls == [("ab", "{}")] &&
+      (spParsed.minP - 0.15).abs < 1.0e-6 && (spParsed.refusalAlpha - 1.0).abs < 1.0e-6 &&
+      pickedMinP == 0 &&
+      (mHealth.splitOn "\"model\":\"mistral-5-nano\"").length > 1))
+
+  let realTekkenPath : System.FilePath := "/var/lib/spark-admin/models/NemoChonk-Nano-95B-A7B-Preview/tekken.json"
+  if ← realTekkenPath.pathExists then
+    let rtok ← loadQwen4Tokenizer realTekkenPath
+    let txt := "Mistral 5 Nano 1234567 camelCase HTTPRequest"
+    let rIds := encodeSegment rtok txt false
+    let roundtrip := decodeIds rtok rIds false
+    results := results.push (← check "real NemoChonk 262,144-vocab tekken.json BPE round-trip & V15 chat encoding" (
+      rtok.isTekken && rtok.idToBytes.size == 262144 && rtok.firstSpecial == 1000 &&
+      roundtrip == txt))
   return results
 
 /-- Build one deterministic synthetic `.linfer` tensor payload (`HQ4`/`HQ2_HAD` super-tiles or `F32`). -/

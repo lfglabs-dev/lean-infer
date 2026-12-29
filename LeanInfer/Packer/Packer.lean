@@ -1,4 +1,5 @@
 import LeanInfer.Pack.Nvfp4Math
+import LeanInfer.Pack.MxfpMath
 import LeanInfer.Packer.Safetensors
 import LeanInfer.Packer.HessianMixedPrecision
 
@@ -764,7 +765,7 @@ def findModelOptNvfp4InSafetensors?
   let ws2Raw ← readSafetensorRawBytes? buf dataStart ws2Info
   if ws2Raw.size == 0 || ws2Raw.size % 4 != 0 then none
   let ws2Words := Array.ofFn (n := ws2Raw.size / 4) fun i => readU32LE ws2Raw (i.val * 4)
-  let insWords : Array UInt32 ←
+      let insWords : Array UInt32 ←
     match index.find? (fun t => t.name == insName) with
     | none => some #[]
     | some insInfo =>
@@ -774,6 +775,100 @@ def findModelOptNvfp4InSafetensors?
         if insRaw.size == 0 || insRaw.size % 4 != 0 then none
         some (Array.ofFn (n := insRaw.size / 4) fun i => readU32LE insRaw (i.val * 4))
   some (wBytes, wsBytes, ws2Words, insWords)
+
+/-- Padded `mxfp4Tile` (`2176 B/tile`) packer from `Float` weights + importance weights (`hadBlock == 0`). -/
+def packMxfp4Padded? (w hw : Array Float) (rows cols : Nat) : Option ByteArray :=
+  if rows == 0 || cols == 0 || w.size != rows * cols || hw.size != rows * cols then none
+  else
+    let pr := QuantFormat.padTo64 rows
+    let pc := QuantFormat.padTo64 cols
+    Mxfp.quantizeMxfp4Weighted? (padMatrix w rows cols pr pc) (padMatrix hw rows cols pr pc) pr pc
+
+/-- Padded `mxfp8Tile` (`4224 B/tile`) packer from `Float` weights + importance weights (`hadBlock == 0`). -/
+def packMxfp8Padded? (w hw : Array Float) (rows cols : Nat) : Option ByteArray :=
+  if rows == 0 || cols == 0 || w.size != rows * cols || hw.size != rows * cols then none
+  else
+    let pr := QuantFormat.padTo64 rows
+    let pc := QuantFormat.padTo64 cols
+    Mxfp.quantizeMxfp8Weighted? (padMatrix w rows cols pr pc) (padMatrix hw rows cols pr pc) pr pc
+
+/-- **Lossless OCP `MXFP4` importer** (`0.0` re-quantization error) from official Mistral 5 Nano
+    `(weight U8 [rows, cols / 2], weight_scale U8 [rows, cols / 32])` planes:
+    - Rejects `0xFF` NaN `UE8M0` scale bytes fail-closed (`validUe8m0ScaleByte`).
+    - Zero-pads trailing rows/columns when `rows` or `cols` is not a multiple of `64` (`cols % 32 == 0`),
+      copying every `E2M1` nibble byte and `UE8M0` exponent byte bit-for-bit into `2176 B` super-tiles. -/
+def importOcpMxfp4RawPlanes?
+    (packedNibbles ue8m0Scales : ByteArray)
+    (rows cols : Nat) : Option ByteArray := Id.run do
+  if rows == 0 || cols == 0 || cols % 32 != 0 then return none
+  let rowNibBytes := cols / 2
+  let rowScaleBytes := cols / 32
+  if packedNibbles.size != rows * rowNibBytes || ue8m0Scales.size != rows * rowScaleBytes then
+    return none
+  for i in [0:ue8m0Scales.size] do
+    if !validUe8m0ScaleByte (ue8m0Scales.get! i).toNat then return none
+  let pr := QuantFormat.padTo64 rows
+  let pc := QuantFormat.padTo64 cols
+  let colTiles := pc / 64
+  let totalBytes := (pr / 64) * colTiles * Mxfp.mxfp4StBytes
+  let mut buf := ByteArray.mk (Array.replicate totalBytes (0 : UInt8))
+  for rb in [0 : pr / 64] do
+    for cg in [0:colTiles] do
+      let st := (rb * colTiles + cg) * Mxfp.mxfp4StBytes
+      for lr in [0:64] do
+        let r := rb * 64 + lr
+        if r < rows then
+          for blk in [0:2] do
+            let cBlk := cg * 2 + blk
+            if cBlk < rowScaleBytes then
+              let sb := ue8m0Scales.get! (r * rowScaleBytes + cBlk)
+              buf := buf.set! (st + Mxfp.mxfp4ScaleOff + lr * 2 + blk) sb
+              for k in [0:16] do
+                let nb := packedNibbles.get! (r * rowNibBytes + cBlk * 16 + k)
+                buf := buf.set! (st + Mxfp.mxfp4NibOff + lr * 32 + blk * 16 + k) nb
+  return some buf
+
+/-- Reference dequantizer straight from raw OCP `MXFP4` `(weight U8, weight_scale U8)` planes
+    so `linfer-pack verify` can assert `maxAbsDiff == 0.0` (`0.0` re-quantization error). -/
+def dequantizeOcpMxfp4RawPlanes?
+    (packedNibbles ue8m0Scales : ByteArray)
+    (rows cols : Nat) : Option (Array Float) := Id.run do
+  if rows == 0 || cols == 0 || cols % 32 != 0 then return none
+  let rowNibBytes := cols / 2
+  let rowScaleBytes := cols / 32
+  if packedNibbles.size != rows * rowNibBytes || ue8m0Scales.size != rows * rowScaleBytes then
+    return none
+  let mut out : Array Float := Array.mkEmpty (rows * cols)
+  for r in [0:rows] do
+    for blk in [0:rowScaleBytes] do
+      let sc ← match Mxfp.ue8m0ToFloat? (ue8m0Scales.get! (r * rowScaleBytes + blk)) with
+        | some v => pure v
+        | none => return none
+      for k in [0:16] do
+        let byte := (packedNibbles.get! (r * rowNibBytes + blk * 16 + k)).toNat
+        out := out.push (sc * Nvfp4.e2m1ToFloat (byte % 16))
+        out := out.push (sc * Nvfp4.e2m1ToFloat ((byte / 16) % 16))
+  return some out
+
+/-- Detect and losslessly extract official Mistral 5 Nano OCP `MXFP4`
+    `(weight U8 [rows, cols / 2], weight_scale U8 [rows, cols / 32])` from `safetensors`. -/
+def findOcpMxfp4InSafetensors?
+    (buf : ByteArray) (dataStart : Nat) (index : Array SafetensorInfo)
+    (srcName : String) (rows cols : Nat) : Option (ByteArray × ByteArray) := do
+  if rows == 0 || cols == 0 || cols % 32 != 0 then none
+  let baseName :=
+    if srcName.endsWith ".weight" then
+      String.ofList (srcName.toList.take (srcName.length - 7))
+    else srcName
+  let wName := baseName ++ ".weight"
+  let wsName := baseName ++ ".weight_scale"
+  let wInfo ← (index.find? (fun t => t.name == wName)).orElse (fun _ => index.find? (fun t => t.name == srcName))
+  if wInfo.dtype != "U8" || wInfo.shape != #[rows, cols / 2] then none
+  let wsInfo ← index.find? (fun t => t.name == wsName)
+  if wsInfo.dtype != "U8" || wsInfo.shape != #[rows, cols / 32] then none
+  let wBytes ← readSafetensorRawBytes? buf dataStart wInfo
+  let wsBytes ← readSafetensorRawBytes? buf dataStart wsInfo
+  some (wBytes, wsBytes)
 
 /-! ## Pack plan (JSON) -/
 
@@ -801,6 +896,8 @@ def quantFormatOfName? : String → Option QuantFormat
   | "bf16"      => some .bf16
   | "f32"       => some .f32
   | "nvfp4Tile" => some .nvfp4Tile
+  | "mxfp4Tile" => some .mxfp4Tile
+  | "mxfp8Tile" => some .mxfp8Tile
   | _           => none
 
 /-- Canonical pack-plan name of a `QuantFormat` (inverse of `quantFormatOfName?`). -/
@@ -813,6 +910,8 @@ def quantFormatName : QuantFormat → String
   | .bf16      => "bf16"
   | .f32       => "f32"
   | .nvfp4Tile => "nvfp4Tile"
+  | .mxfp4Tile => "mxfp4Tile"
+  | .mxfp8Tile => "mxfp8Tile"
 
 private def planField? (v : JVal) (k : String) : Except String JVal :=
   match JVal.field? v k with

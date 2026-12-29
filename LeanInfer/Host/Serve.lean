@@ -32,6 +32,17 @@ def serveAliases : List String :=
   , "qwen4-35b-a3b-uncensored-heretic-v3"
   , "qwen3.8-flash-next" ]
 
+def serveMistralModelId : String := "mistral-5-nano"
+
+def serveMistralAliases : List String :=
+  [ "nemochonk"
+  , "mistral-5-nano-95b-a7b"
+  , "mistral-5-nano-95b-a7b-mtp"
+  , "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+  , "mistralai/nemochonk-nano-95b-a7b-preview"
+  , "mistral-5-nano-derisked"
+  , "mistral-5-nano-uncensored" ]
+
 /-- Loopback next token. Same recurrence the CPU MTP oracle uses. -/
 def loopbackNext (history : List Nat) : Nat :=
   match history.reverse.head? with
@@ -135,8 +146,18 @@ def cdspReady (r : CdspProbeReceipt) : Bool :=
 private def formatTenthsJson (tenths : Nat) : String :=
   toString (tenths / 10) ++ "." ++ toString (tenths % 10)
 
+def isMistralServeConfig (cfg : ServerConfig) : Bool :=
+  cfg.tokenizer.any (·.isTekken) || cfg.runtime.any (·.dims.vocabSize == 262144)
+
+def activeModelIdFor (cfg : ServerConfig) : String :=
+  if isMistralServeConfig cfg then serveMistralModelId else serveModelId
+
+def activeAliasesFor (cfg : ServerConfig) : List String :=
+  if isMistralServeConfig cfg then serveMistralAliases else serveAliases
+
 def healthJsonWithTelemetry (cfg : ServerConfig) (tl : LiveTelemetry) : String :=
-  let aliases := joinComma (serveAliases.map fun a => "\"" ++ jsonEscape a ++ "\"")
+  let mid := activeModelIdFor cfg
+  let aliases := joinComma ((activeAliasesFor cfg).map fun a => "\"" ++ jsonEscape a ++ "\"")
   let ready := match cfg.cdspProbe with
     | some r => cdspReady r
     | none => false
@@ -146,7 +167,7 @@ def healthJsonWithTelemetry (cfg : ServerConfig) (tl : LiveTelemetry) : String :
   let vtcm := match cfg.cdspProbe with
     | some r => if r.vtcmOk == 1 then 8 else 0
     | none => 0
-  "{\"status\":\"ok\",\"model\":\"" ++ serveModelId ++ "\",\"aliases\":[" ++ aliases ++
+  "{\"status\":\"ok\",\"model\":\"" ++ mid ++ "\",\"aliases\":[" ++ aliases ++
     "],\"backend\":\"lean-infer\",\"mtp_max_width\":" ++ toString mtpMaxTreeNodes ++
     ",\"prefix_cache_entries\":" ++ toString cfg.prefixEntries ++
     ",\"cdsp_ready\":" ++ (if ready then "true" else "false") ++
@@ -167,13 +188,15 @@ def healthJson (cfg : ServerConfig) : String :=
   healthJsonWithTelemetry cfg {}
 
 def modelsJsonFor (cfg : ServerConfig) : String :=
+  let mid := activeModelIdFor cfg
+  let baseAliases := activeAliasesFor cfg
   let asrExtra := if cfg.asrReady then ["cohere-transcribe", "cohere-transcribe-2.0"] else []
   let ocrExtra := if cfg.ocrReady then ["lighton-ocr-3-4b", "LightOnOCR-3-4B", "thomas-handwriting-specialist"] else []
   let teiExtra := if cfg.teiReady then
     ["Qwen3-Embedding-0.6B", "Qwen/Qwen3-Embedding-0.6B", "Qwen3-Reranker-0.6B-seq-cls", "tomaarsen/Qwen3-Reranker-0.6B-seq-cls"]
   else []
   "{\"object\":\"list\",\"data\":[" ++
-    joinComma ((serveModelId :: (serveAliases ++ asrExtra ++ ocrExtra ++ teiExtra)).map modelObject) ++ "]}"
+    joinComma ((mid :: (baseAliases ++ asrExtra ++ ocrExtra ++ teiExtra)).map modelObject) ++ "]}"
 
 def modelsJson : String :=
   modelsJsonFor { prefixEntries := 0 }
@@ -273,16 +296,24 @@ def parseSamplingParamsJson (body : String) : Qwen4Runtime.SamplingParams :=
   let compact := stripJsonWs body
   let temp := jsonFloatField compact "\"temperature\":" 0.0
   let topP := jsonFloatField compact "\"top_p\":" 1.0
+  let minP := jsonFloatField compact "\"min_p\":" 0.0
   let topK := jsonNatField compact "\"top_k\":" 0
   let pres := jsonFloatField compact "\"presence_penalty\":" 0.0
   let freq := jsonFloatField compact "\"frequency_penalty\":" 0.0
   let seedNat := jsonNatField compact "\"seed\":" 0
+  let aliasAlpha : Float :=
+    if (compact.splitOn "\"model\":\"mistral-5-nano-derisked\"").length > 1 ||
+       (compact.splitOn "\"model\":\"mistral-5-nano-uncensored\"").length > 1 then 1.0
+    else 0.0
+  let alpha := jsonFloatField compact "\"adaptation_alpha\":" aliasAlpha
   { temperature      := if temp < 0.0 then 0.0 else temp
     topP             := if topP ≤ 0.0 || topP > 1.0 then 1.0 else topP
+    minP             := if minP < 0.0 then 0.0 else if minP > 1.0 then 1.0 else minP
     topK             := topK
     presencePenalty  := pres
     frequencyPenalty := freq
-    seed             := seedNat.toUInt64 }
+    seed             := seedNat.toUInt64
+    refusalAlpha     := alpha }
 
 /-- Tokens requested for one loopback completion (capped at 32). -/
 def requestedTokens (body : String) : Nat :=
@@ -449,7 +480,7 @@ def sseDecodedBody (tok : Qwen4Tokenizer) (tokens : List Nat) : String := Id.run
   let mut chunks := ""
   for t in valid do
     let tid := t.toUInt32
-    if tid < tok.firstSpecial then
+    if !isSpecialTokenId tok tid then
       if h : tid.toNat < tok.idToBytes.size then
         pending := pending ++ tok.idToBytes[tid.toNat]
         let (ready, rem) := splitCompleteUtf8Prefix pending
@@ -1308,7 +1339,8 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
     match state.runtime with
     | some rt =>
       let effort := jsonReasoningEffort body
-      let thinkPrefilled := effort != "off"
+      let isTek := state.tokenizer.any (·.isTekken)
+      let thinkPrefilled := !isTek && effort != "off"
       let (promptIds, imgUrls) : Array UInt32 × List String := match state.tokenizer with
         | some tok =>
           let (msgs, urls, tools) := parseChatRequestFullJson body
@@ -1539,7 +1571,8 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
     discard <| writeAll clientFd resp.toWireBytes false
     return
   let effort := jsonReasoningEffort body
-  let thinkPrefilled := effort != "off"
+  let isTek := state.tokenizer.any (·.isTekken)
+  let thinkPrefilled := !isTek && effort != "off"
   let includeUsage := jsonIncludeUsageFlag body
   let (promptIds, imgUrls) : Array UInt32 × List String := match state.tokenizer with
     | some tok =>
@@ -1575,6 +1608,9 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
       if !wire.isEmpty then
         discard <| writeAll clientFd wire.toUTF8 false
     | some tok =>
+      let thinkO := if tok.isTekken then tekkenThinkOId else qwen4ThinkOId
+      let thinkC := if tok.isTekken then tekkenThinkCId else qwen4ThinkCId
+      let toolO  := if tok.isTekken then tekkenToolCallsId else qwen4ToolCallOId
       let mut cur ← curRef.get
       let mut wire := ""
       let flushPending (c : SseStreamCursor) : (SseStreamCursor × String) :=
@@ -1590,11 +1626,11 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
         let tid := tNat.toUInt32
         if !isQwen4StopToken tok tid then
           if cur.inThink then
-            if tid == qwen4ThinkCId then
+            if tid == thinkC then
               let (c1, extra) := flushPending cur
               wire := wire ++ extra
               cur := { c1 with inThink := false, stripLeadNl := true }
-            else if tid < tok.firstSpecial && tid.toNat < tok.idToBytes.size then
+            else if !isSpecialTokenId tok tid && tid.toNat < tok.idToBytes.size then
               cur := { cur with pendingUtf8 := cur.pendingUtf8 ++ tok.idToBytes[tid.toNat]! }
               let (ready, rem) := splitCompleteUtf8Prefix cur.pendingUtf8
               cur := { cur with pendingUtf8 := rem }
@@ -1602,7 +1638,16 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
                 let piece := String.fromUTF8Lossy ready
                 if !piece.isEmpty then wire := wire ++ sseReasoningChunk piece
           else if cur.inToolCall then
-            if tid == qwen4ToolCallCId then
+            if tok.isTekken then
+              if tid == tekkenToolCallsId then
+                let mut nextCount := cur.toolCount
+                for (fnName, argsJson) in parseMistralToolCallTokens tok cur.toolTokens do
+                  wire := wire ++ sseToolCallChunk nextCount fnName argsJson
+                  nextCount := nextCount + 1
+                cur := { cur with toolTokens := #[], toolCount := nextCount }
+              else
+                cur := { cur with toolTokens := cur.toolTokens.push tid }
+            else if tid == qwen4ToolCallCId then
               let inner := decodeIds tok cur.toolTokens true
               if let some (fnName, argsJson) := parseQwen4ToolXmlBlock inner then
                 wire := wire ++ sseToolCallChunk cur.toolCount fnName argsJson
@@ -1612,11 +1657,15 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
             else
               cur := { cur with toolTokens := cur.toolTokens.push tid }
           else
-            if tid == qwen4ToolCallOId then
+            if tid == thinkO then
+              let (c1, extra) := flushPending cur
+              wire := wire ++ extra
+              cur := { c1 with inThink := true }
+            else if tid == toolO then
               let (c1, extra) := flushPending cur
               wire := wire ++ extra
               cur := { c1 with inToolCall := true, toolTokens := #[] }
-            else if tid < tok.firstSpecial && tid.toNat < tok.idToBytes.size then
+            else if !isSpecialTokenId tok tid && tid.toNat < tok.idToBytes.size then
               cur := { cur with pendingUtf8 := cur.pendingUtf8 ++ tok.idToBytes[tid.toNat]! }
               let (ready, rem) := splitCompleteUtf8Prefix cur.pendingUtf8
               cur := { cur with pendingUtf8 := rem }
@@ -1631,12 +1680,21 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
         discard <| writeAll clientFd wire.toUTF8 false
   try
     let (_, stats) ← rt.generateTokensStream promptIds maxNew state.mtpWidth state.tokenizer 64 8 true imagesBlob sampling (some onStep)
-    let cur ← curRef.get
+    let mut cur ← curRef.get
     let mut tailWire := ""
     if !cur.pendingUtf8.isEmpty then
       let remTxt := String.fromUTF8Lossy cur.pendingUtf8
       if !remTxt.isEmpty then
         tailWire := tailWire ++ (if cur.inThink then sseReasoningChunk remTxt else sseTextChunk remTxt false)
+    if tok? : state.tokenizer.any (·.isTekken) then
+      let _ := tok?
+      if cur.inToolCall && !cur.toolTokens.isEmpty then
+        if let some tok := state.tokenizer then
+          let mut nextCount := cur.toolCount
+          for (fnName, argsJson) in parseMistralToolCallTokens tok cur.toolTokens do
+            tailWire := tailWire ++ sseToolCallChunk nextCount fnName argsJson
+            nextCount := nextCount + 1
+          cur := { cur with toolTokens := #[], toolCount := nextCount, inToolCall := false }
     let finishReason :=
       if cur.toolCount > 0 then "tool_calls"
       else if stats.emittedTokens ≥ maxNew then "length"

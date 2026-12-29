@@ -16,6 +16,8 @@ inductive QuantFormat where
   | bf16
   | f32
   | nvfp4Tile
+  | mxfp4Tile
+  | mxfp8Tile
   deriving Repr, DecidableEq, Inhabited, BEq
 
 namespace QuantFormat
@@ -31,6 +33,8 @@ def superTileBytes : QuantFormat → Nat
   | .bf16      => 2
   | .f32       => 4
   | .nvfp4Tile => 2432  -- 2048 B E2M1 nibbles + 256 B E4M3 block-16 scales + 128 B F32 scale2/inScale (19 * 128)
+  | .mxfp4Tile => 2176  -- 2048 B E2M1 nibbles + 128 B UE8M0 block-32 scales (17 * 128)
+  | .mxfp8Tile => 4224  -- 4096 B E4M3 bytes   + 128 B UE8M0 block-32 scales (33 * 128)
 
 /-- Round `n` up to the next multiple of the `64 x 64` super-tile edge. -/
 def padTo64 (n : Nat) : Nat := ((n + 63) / 64) * 64
@@ -44,7 +48,7 @@ def tiledBytes (fmt : QuantFormat) (rows cols : Nat) : Nat :=
     0
   else
     match fmt with
-    | .hq2Had | .hq3Had | .hq4Tile | .hq8Tile | .nvfp4Tile =>
+    | .hq2Had | .hq3Had | .hq4Tile | .hq8Tile | .nvfp4Tile | .mxfp4Tile | .mxfp8Tile =>
       (padTo64 rows / 64) * (padTo64 cols / 64) * fmt.superTileBytes
     | .hqPage4K =>
       let rowSlots := (cols + 127) / 128
@@ -127,6 +131,15 @@ inductive SequenceMixOp where
   | causalCrossAttn
       (numQHeads numKvHeads numCrossKvHeads headDim : Nat)
       (projQuant : QuantFormat)
+  /-- Mistral 5 Gated DeltaProduct (GDP) multi-Householder recurrent linear attention. -/
+  | gatedDeltaProduct
+      (numValHeads numQkHeads qkHeadDim valHeadDim convKernel numHouseholder : Nat)
+      (projQuant : QuantFormat)
+  /-- Mistral 5 DSA Sparse MQA (NoPE, lightning FP8 indexer + top-k sparse attention). -/
+  | dsaSparseMqa
+      (numQHeads numKvHeads headDim topK indexerHeads indexerHeadDim : Nat)
+      (useRope fp8KvCache : Bool)
+      (projQuant : QuantFormat)
   deriving Repr, DecidableEq, Inhabited, BEq
 
 /-- Feed-forward / Mixture-of-Experts operator kind inside a decoder block. -/
@@ -147,6 +160,17 @@ inductive ChannelMixOp where
       (intermDim : Nat)
       (quant     : QuantFormat)
   | denseGeGlu (hiddenDim intermDim : Nat) (quant : QuantFormat)
+  /-- Mixer-only block (`ffn_type = "none"`, e.g. Mistral 5 `M*` transition sublayers). -/
+  | noChannelMix
+  /-- Non-gated tanh-clamped squared-ReLU feed-forward (`relu(c * tanh(x / c))^2`, Mistral 5 `-` blocks). -/
+  | denseClampedRelu2
+      (hiddenDim intermDim clampScale : Nat)
+      (quant : QuantFormat)
+  /-- Mistral 5 shortcut latent MoE (`hiddenDim -> latentDim -> numRoutedExps x expertIntermDim` 2-matrix clamped-ReLU² + shared expert). -/
+  | latentShortcutMoeRelu2
+      (hiddenDim latentDim expertIntermDim sharedIntermDim numRoutedExps topK clampScale : Nat)
+      (hasShortcutPos1 : Bool)
+      (routedQuant latentQuant sharedQuant : QuantFormat)
   deriving Repr, DecidableEq, Inhabited, BEq
 
 /-- Auxiliary external-memory n-gram lookup (`per_layer_token_embd.weight`, 20.48B Engram):
