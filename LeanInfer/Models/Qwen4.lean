@@ -142,6 +142,18 @@ private def seqMixWeightBytes (h : Nat) : SequenceMixOp → Nat
   | .causalCrossAttn nq nkv nckv hd fmt =>
     fmt.tiledBytes h (nq * hd) + 2 * fmt.tiledBytes h (nkv * hd) + fmt.tiledBytes (nq * hd) h +
     fmt.tiledBytes h (nq * hd) + 2 * fmt.tiledBytes h (nckv * hd) + fmt.tiledBytes (nq * hd) h
+  | .gatedDeltaProduct nv nqk qkd vd ck nhh fmt =>
+    let qCols := nqk * qkd
+    let kCols := nqk * nhh * qkd
+    let vCols := nv * nhh * vd
+    let outCols := nv * vd
+    fmt.tiledBytes h (qCols + kCols + vCols + outCols) +
+    fmt.tiledBytes outCols h +
+    QuantFormat.bf16.tiledBytes h (nv * (1 + nhh)) +
+    QuantFormat.bf16.tiledBytes ck (qCols + kCols + vCols)
+  | .dsaSparseMqa nq nkv hd _ idxH idxD _ _ fmt =>
+    fmt.tiledBytes h (nq * hd) + 2 * fmt.tiledBytes h (nkv * hd) + fmt.tiledBytes (nq * hd) h +
+    fmt.tiledBytes h (idxH * idxD) + QuantFormat.bf16.tiledBytes h (idxD + idxH)
 
 private def hcBridgeBytes (h streams lowRank : Nat) : Nat :=
   if streams ≤ 1 || lowRank == 0 then 0
@@ -170,6 +182,16 @@ private def layerWeightDescriptors (l : LayerBlock) : List WeightTensorDesc :=
       (router + shared, nExp * oneExpert)
     | .denseSwiGlu h i fmt | .denseGeGlu h i fmt =>
       (3 * fmt.tiledBytes h i, 0)
+    | .noChannelMix =>
+      (0, 0)
+    | .denseClampedRelu2 h i _ fmt =>
+      (2 * fmt.tiledBytes h i, 0)
+    | .latentShortcutMoeRelu2 h lat ei si nExp _ _ _ rFmt lFmt sFmt =>
+      let router := QuantFormat.bf16.tiledBytes h nExp + QuantFormat.f32.tiledBytes 1 nExp
+      let latent := 2 * lFmt.tiledBytes h lat
+      let shared := 2 * sFmt.tiledBytes h si
+      let oneExpert := 2 * rFmt.tiledBytes lat ei
+      (router + latent + shared, nExp * oneExpert)
   let base : List WeightTensorDesc := [
     { name := s!"blk.{l.layerIdx}.seq_and_hc",        layerIdx := l.layerIdx, byteLen := seqBytes + pleProjBytes },
     { name := s!"blk.{l.layerIdx}.router_and_shared", layerIdx := l.layerIdx, byteLen := routerAndSharedBytes }

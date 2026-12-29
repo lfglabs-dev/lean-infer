@@ -59,7 +59,7 @@ def linferBankRecordBytes : Nat := 32
 def linferTensorRecordBytes : Nat := 128
 def linferMaxNameBytes : Nat := 64
 
-/-- Map `QuantFormat` to its canonical 16-bit `.linfer` tag (`0..7`). -/
+/-- Map `QuantFormat` to its canonical 16-bit `.linfer` tag (`0..9`). -/
 def quantFormatToTag : QuantFormat → Nat
   | .hq2Had    => 0
   | .hq3Had    => 1
@@ -69,6 +69,8 @@ def quantFormatToTag : QuantFormat → Nat
   | .bf16      => 5
   | .f32       => 6
   | .nvfp4Tile => 7
+  | .mxfp4Tile => 8
+  | .mxfp8Tile => 9
 
 /-- Fail-closed inverse of `quantFormatToTag`. -/
 def quantFormatOfTag? : Nat → Option QuantFormat
@@ -80,6 +82,8 @@ def quantFormatOfTag? : Nat → Option QuantFormat
   | 5 => some .bf16
   | 6 => some .f32
   | 7 => some .nvfp4Tile
+  | 8 => some .mxfp4Tile
+  | 9 => some .mxfp8Tile
   | _ => none
 
 /-- Map `BankResidency` to its canonical `.linfer` wire tag (`0..1`). -/

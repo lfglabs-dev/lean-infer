@@ -21,7 +21,19 @@ struct Idx3 { int x, y, z; };
 
 DEV float fabsf(float x) { return __builtin_fabsf(x); }
 DEV float fmaxf(float a, float b) { return __builtin_fmaxf(a, b); }
+DEV float fminf(float a, float b) { return __builtin_fminf(a, b); }
 DEV float fmaf(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
+DEV float expf_sm(float x) {
+    x = x < -104.f ? -104.f : x > 89.4f ? 89.4f : x;
+    float j = __builtin_rintf(x * 1.44269504f);
+    j = fminf(fmaxf(j, -150.f), 129.f);
+    float r = fmaf(j, -0.693147182f, x);
+    r = fmaf(j, 1.90465421e-9f, r);
+    float p = fmaf(fmaf(fmaf(fmaf(fmaf(1.38888889e-3f, r, 8.33333333e-3f), r, 4.16666667e-2f), r, 1.66666667e-1f), r, .5f), r, 1.f);
+    p = fmaf(p, r, 1.f);
+    int k = (int)j, a = k >> 1, b = k - a;
+    return p * __builtin_bit_cast(float, (a + 127) << 23) * __builtin_bit_cast(float, (b + 127) << 23);
+}
 DEV uint4 make_u4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { uint4 r; r.x = a; r.y = b; r.z = c; r.w = d; return r; }
 
 // 64-byte aligned FP4 block-16 quantized activation group (64 E2M1 nibbles + 4 UE4M3 scales + FP32 group scale).
@@ -134,6 +146,20 @@ extern "C" __global__ void k_quant_fp4(const float *x, int stride, int groups, Q
         rotate64(v, t, g, S.f);
         quant_fp4_group(v, t, g, S, rot + (size_t)m * groups + gg, on);
     }
+}
+
+// Fused SwiGLU + optional FWHT-64 + NVFP4 (E2M1 + UE4M3) dynamic activation quantization for MoE down_proj prefill on sm_121a.
+extern "C" __global__ void k_swiglu_fp4(const float *gate, const float *up, int stride, QA4 *out, int rot) {
+    __shared__ FP4Shared S;
+    int t = threadIdx.x & 7, g = threadIdx.x >> 3, m = blockIdx.x;
+    float v[8];
+    UNROLL for (int i = 0; i < 8; ++i) {
+        size_t o = (size_t)m * stride + g * 64 + 8 * t + i;
+        float gv = gate[o];
+        v[i] = (gv / (1.f + expf_sm(-gv))) * up[o];
+    }
+    if (rot) rotate64(v, t, g, S.f);
+    quant_fp4_group(v, t, g, S, out + (size_t)m * 8 + g, true);
 }
 
 // Native sm_121a OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X multi-job dense GEMM (BM = 32 tokens x 64 rows per CTA).

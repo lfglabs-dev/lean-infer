@@ -587,28 +587,70 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
     | _ => throw (IO.userError "LINFER_CDSP_EXPERTS must be 0 or 1")
   let resident ← residentRequested
   let fd ← odirectOpen modelPath
-  let (manifest, fileSize) ← try
+  let hdrOrManifest ← try
     let fsz := (← odirectSize fd).toNat
     if fsz < 4096 then
       throw (IO.userError s!"Qwen4Runtime: {modelPath} ({fsz} B) smaller than 4096 B page")
     let hdrPage ← odirectPread fd 0 (4096 : USize)
-    if (readU32LE hdrPage 0) != linferMagicLo || (readU32LE hdrPage 4) != linferMagicHi then
-      throw (IO.userError "Qwen4Runtime: bad .linfer magic")
-    let dataOff := (readU64LE hdrPage 24).toNat
-    if dataOff == 0 || dataOff % 4096 != 0 || dataOff > fsz || dataOff > (16 * 1024 * 1024) then
-      throw (IO.userError s!"Qwen4Runtime: invalid dataOffset {dataOff}")
-    let mut dirBuf := ByteArray.emptyWithCapacity dataOff
-    let mut pos := 0
-    while pos < dataOff do
-      let chunk := min (1024 * 1024) (dataOff - pos)
-      let part ← odirectPread fd pos.toUInt64 chunk.toUSize
-      dirBuf := dirBuf ++ part
-      pos := pos + chunk
-    match decodeAndValidateLinferDirectory? TargetProfile.arm64HostRef dirBuf with
-    | none => throw (IO.userError "Qwen4Runtime: .linfer directory failed LinferManifestSound validation")
-    | some m => pure (m, fsz)
+    if (readU32LE hdrPage 0) == 0x354E4D4C then -- "LMN5" (Mistral 5 Nano GPU-resident container)
+      if !resident then
+        throw (IO.userError "Mistral 5 Nano (.lmn5) requires LINFER_RESIDENT=cuda")
+      let ver := (readU32LE hdrPage 4).toNat
+      if ver != 1 then
+        throw (IO.userError s!"Mistral 5 Nano (.lmn5): unsupported version {ver}")
+      let vSz     := (readU32LE hdrPage 8).toNat
+      let hDim    := (readU32LE hdrPage 12).toNat
+      let nBlk    := (readU32LE hdrPage 16).toNat
+      let mtpFlag := (readU32LE hdrPage 48).toNat
+      let m5Dims : Qwen4RuntimeDims := {
+        vocabSize  := if vSz > 0 then vSz else 262144
+        hiddenDim  := if hDim > 0 then hDim else 3072
+        numLayers  := if nBlk > 0 then nBlk else 40
+        numExperts := 512
+        topK       := 10
+        eosTokenId := 2
+        rmsEps     := 1.0e-5
+      }
+      pure (Sum.inl (m5Dims, mtpFlag != 0))
+    else
+      if (readU32LE hdrPage 0) != linferMagicLo || (readU32LE hdrPage 4) != linferMagicHi then
+        throw (IO.userError "Qwen4Runtime: bad .linfer magic")
+      let dataOff := (readU64LE hdrPage 24).toNat
+      if dataOff == 0 || dataOff % 4096 != 0 || dataOff > fsz || dataOff > (16 * 1024 * 1024) then
+        throw (IO.userError s!"Qwen4Runtime: invalid dataOffset {dataOff}")
+      let mut dirBuf := ByteArray.emptyWithCapacity dataOff
+      let mut pos := 0
+      while pos < dataOff do
+        let chunk := min (1024 * 1024) (dataOff - pos)
+        let part ← odirectPread fd pos.toUInt64 chunk.toUSize
+        dirBuf := dirBuf ++ part
+        pos := pos + chunk
+      match decodeAndValidateLinferDirectory? TargetProfile.arm64HostRef dirBuf with
+      | none => throw (IO.userError "Qwen4Runtime: .linfer directory failed LinferManifestSound validation")
+      | some m => pure (Sum.inr (m, fsz))
   finally
     odirectClose fd
+
+  let (manifest, fileSize) ← match hdrOrManifest with
+    | .inl (m5Dims, hasMtpFlag) =>
+      residentOpen modelPath (engramPath?.getD "") (residentRope m5Dims)
+      let servedRef ← IO.mkRef 0
+      return {
+        cachedBanks := #[]
+        dims        := m5Dims
+        manifest    := { dataOffset := 4096, banks := [], tensors := [] }
+        tensorMap   := default
+        bankIds     := #[]
+        cdspH64     := 0
+        expertCdsp  := 0
+        engram?     := none
+        pleTables   := default
+        hasMtp      := hasMtpFlag
+        smallCache  := #[]
+        resident    := true
+        served?     := some servedRef
+      }
+    | .inr pair => pure pair
 
   -- The portable container format also admits larger rotations. The current kernels
   -- implement FWHT-64 only, so reject unsupported sizes before opening a bank.
@@ -1324,10 +1366,12 @@ private def getResidentPositions : IO Nat := do
 structure SamplingParams where
   temperature      : Float := 0.0
   topP             : Float := 1.0
+  minP             : Float := 0.0
   topK             : Nat   := 0
   presencePenalty  : Float := 0.0
   frequencyPenalty : Float := 0.0
   seed             : UInt64 := 0x9E3779B97F4A7C15
+  refusalAlpha     : Float := 0.0
   deriving Repr, Inhabited
 
 namespace SamplingParams
@@ -1335,7 +1379,7 @@ def isGreedy (sp : SamplingParams) : Bool :=
   sp.temperature ≤ 1.0e-5 || sp.topK == 1
 end SamplingParams
 
-/-- Fast top-K / top-P / temperature / presence+frequency-penalty sampler over unboxed F32 `logitsBa[byteOff .. byteOff + 4*vocabSize)`. -/
+/-- Fast top-K / top-P / min-P / temperature / presence+frequency-penalty sampler over unboxed F32 `logitsBa[byteOff .. byteOff + 4*vocabSize)`. -/
 def sampleFromLogitsBa (logitsBa : ByteArray) (byteOff vocabSize : Nat)
     (sp : SamplingParams) (seenCounts : Array UInt16) (rng : UInt64) : Nat × UInt64 := Id.run do
   let kCap :=
@@ -1390,14 +1434,19 @@ def sampleFromLogitsBa (logitsBa : ByteArray) (byteOff vocabSize : Nat)
     pSum := pSum + w
   if pSum ≤ 0.0 then
     return (topIds[0]!, rng)
-  -- Apply top-p nucleus cutoff over normalized descending probabilities.
+  -- Apply `min_p` (`p_i >= min_p * p_max`, where unnormalized `probs[0] == 1.0`) and `top_p` nucleus cutoffs.
+  let effMinP := if sp.minP ≤ 0.0 then 0.0 else if sp.minP > 1.0 then 1.0 else sp.minP
+  let minWeight := effMinP * probs[0]!
   let effTopP := if sp.topP ≤ 0.0 then 1.0 else if sp.topP > 1.0 then 1.0 else sp.topP
   let mut cum : Float := 0.0
   let mut keepN : Nat := 0
   for i in [:kCap] do
-    if keepN == 0 || cum < effTopP then
+    let okMinP := i == 0 || probs[i]! ≥ minWeight
+    if okMinP && (keepN == 0 || cum < effTopP) then
       cum := cum + (probs[i]! / pSum)
       keepN := i + 1
+    else if !okMinP then
+      break
   let mut keptSum : Float := 0.0
   for i in [:keepN] do
     keptSum := keptSum + probs[i]!
@@ -1411,12 +1460,13 @@ def sampleFromLogitsBa (logitsBa : ByteArray) (byteOff vocabSize : Nat)
       return (topIds[i]!, rng1)
   return (topIds[keepN - 1]!, rng1)
 
-/-- `generateTokens` on the resident session: greedy (`DFlash 2` / `MTP` speculative) or sampled (`temperature` / `top_p` / `top_k`),
+/-- `generateTokens` on the resident session: greedy (`DFlash 2` / `MTP` speculative) or sampled (`temperature` / `top_p` / `min_p` / `top_k`),
     with optional multimodal `imagesBlob` and incremental per-step `onStep?` streaming callback. -/
 private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (promptIds : Array Nat)
     (imagesBlob : ByteArray) (maxNewTokens mtpWidth : Nat) (sampling : SamplingParams)
     (onStep? : Option (List Nat → IO Unit)) (isStop : Nat → Bool)
     (publish : Nat → Nat → IO Unit) : IO (List Nat × RuntimeGenStats) := do
+  residentSetAlpha sampling.refusalAlpha.toFloat32.toBits
   let greedy := sampling.isGreedy
   let width := if greedy && rt.hasMtp then max 1 (min mtpWidth mtpMaxTreeNodes) else 1
   let residentPositions ← getResidentPositions
@@ -1430,7 +1480,12 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
         let cur := cs[tid]!
         cs.set! tid (if cur < 65535 then cur + 1 else cur)
       else cs
-    let canSplitLast := promptIds.size ≥ 2 && promptIds.back! != qwen4ImagePadId.toNat
+    let lastTok := if promptIds.isEmpty then 0 else promptIds.back!
+    let canSplitLast := promptIds.size ≥ 2 &&
+      lastTok != qwen4ImagePadId.toNat &&
+      lastTok != tekkenImgId.toNat &&
+      lastTok != tekkenImgBreakId.toNat &&
+      lastTok != tekkenImgEndId.toNat
     let mut expPromptLen := promptIds.size
     let mut firstTok := 0
     if canSplitLast then

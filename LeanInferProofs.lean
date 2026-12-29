@@ -23,6 +23,7 @@ import LeanInfer.Proofs.PrefixCacheProofs
 import LeanInfer.Proofs.ModelRegistryProofs
 import LeanInfer.Proofs.MixedPlanProofs
 import LeanInfer.Proofs.Nvfp4Proofs
+import LeanInfer.Proofs.Mistral5NanoProofs
 import LeanInfer.Proofs.AuditCore
 import LeanInfer.Proofs.AxiomAudit
 

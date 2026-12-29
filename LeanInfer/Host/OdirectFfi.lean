@@ -142,6 +142,10 @@ opaque residentVerify (tokensU32 : @& ByteArray) (logits : UInt32) : IO ByteArra
 @[extern "linfer_resident_session_accept"]
 opaque residentAccept (n : UInt32) : IO Unit
 
+/-- Set the reversible Phase-3 orthogonal refusal-projection strength `alpha` (IEEE Binary32 bits; `0` = bit-exact official base model). -/
+@[extern "linfer_resident_session_set_alpha"]
+opaque residentSetAlpha (alphaBits : UInt32) : IO Unit
+
 /-! Parallel chats (`cuda/share.h`). A request takes the session, runs its prompt, and either keeps the session
     or moves to a slot. Slots decode together: each step runs the next token of every slot, with drafts. -/
 

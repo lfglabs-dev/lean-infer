@@ -120,7 +120,7 @@ typedef struct LinferResident {
     int maxpos, kv_i8, zero_copy, cv_epoch, has_sm121a, omma_all;
     float router_tau;
     int32_t *dhist; char bad_buf[64];
-    void *mod_sm121a, *k_qfp4, *k_gomma, *k_eomma;
+    void *mod_sm121a, *k_qfp4, *k_gomma, *k_eomma, *k_swfp4;
     int (*cuDeviceGetAttribute)(int *, int, int);
     int (*cuMemHostGetDevicePointer_v2)(Dev *, void *, unsigned);
     int (*cuMemFreeHost)(void *);
@@ -328,7 +328,8 @@ static inline void r_kernels(LinferResident *r) {
             if (!r->err[0] && r->cuModuleLoadData(&r->mod_sm121a, linfer_sm121a_ptx) == 0 && r->mod_sm121a) {
                 if (r->cuModuleGetFunction(&r->k_qfp4, r->mod_sm121a, "k_quant_fp4") == 0 &&
                     r->cuModuleGetFunction(&r->k_gomma, r->mod_sm121a, "k_gemm_omma32") == 0 &&
-                    r->cuModuleGetFunction(&r->k_eomma, r->mod_sm121a, "k_expertw_omma") == 0) {
+                    r->cuModuleGetFunction(&r->k_eomma, r->mod_sm121a, "k_expertw_omma") == 0 &&
+                    r->cuModuleGetFunction(&r->k_swfp4, r->mod_sm121a, "k_swiglu_fp4") == 0) {
                     r->has_sm121a = 1;
                 }
             }
@@ -536,7 +537,7 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
     const char *kv_env = getenv("LINFER_KV_INT8");
     r->kv_i8 = (!kv_env || kv_env[0] != '0') ? 1 : 0;
     const char *omma_env = getenv("LINFER_OMMA");
-    r->omma_all = (omma_env && !strcmp(omma_env, "all")) ? 1 : 0;
+    r->omma_all = (!omma_env || strcmp(omma_env, "0") != 0) ? 1 : 0;
     const char *tau_env = getenv("LINFER_ROUTER_TAU");
     r->router_tau = 1.0f;
     if (tau_env && *tau_env) {
@@ -719,24 +720,27 @@ static inline void r_kv(LinferResident *r, const RLayer *y, int M) {
     if (r->par) GO(kvp, M, 2, 256, A(r->b32a), A(r->b32b), A(y->kn), A(y->cK), A(y->cV), A(r->crow), A(r->rope), I(mp));
     else GO(kv, M, 2, 256, A(r->b32a), A(r->b32b), A(y->kn), A(y->K), A(y->V), A(r->st), A(r->rope));
 }
+static inline int r_will_omma(const LinferResident *r, int M, RMat m) {
+    return M >= 16 && !r->par && r->has_sm121a && m.bits == 7 && (r->omma_all || r_is_rot(m));
+}
 static inline void r_attend(LinferResident *r, const RLayer *y, int M, int off) { // off: token index of the only query (keys are cached already)
     Dev qq = (r_is_rot(y->q) ? r->qr : r->qp) + (uint64_t)off * 32 * RQA;
     Dev qk = (r_is_rot(y->k) ? r->qr : r->qp) + (uint64_t)off * 32 * RQA;
     Dev qv = (r_is_rot(y->v) ? r->qr : r->qp) + (uint64_t)off * 32 * RQA;
     if (off) GEMM(M, 4, JOB(y->q, qq, 32, r->bufA, RHW));
     else { GEMM(M, 4, JOB(y->q, qq, 32, r->bufA, RHW), JOB(y->k, qk, 32, r->b32a, 512), JOB(y->v, qv, 32, r->b32b, 512)); r_kv(r, y, M); }
-    int mp = r_maxpos(r), rot_o = r_is_rot(y->o);
+    int mp = r_maxpos(r), rot_o = r_is_rot(y->o), skip_qo = r_will_omma(r, M, y->o);
     if (r->kv_i8) {
         if (r->par) GO(attnpi8, 16, M, 256, A(r->bufA), A(y->qn), A(y->cK), A(y->cV), A(r->att), A(r->crow), A(r->rope), I(mp), I(r->chats), A(r->qo), I(rot_o));
         else if (M > RSTEP) {
             GO(attnwi8, 4, M, 256, A(r->bufA), A(y->qn), A(y->K), A(y->V), A(r->att), A(r->st), A(r->rope), I(mp));
-            GO(quant, 8, M, 64, A(r->att), I(4096), I(64), A(rot_o ? 0 : r->qo), A(rot_o ? r->qo : 0));
+            if (!skip_qo) GO(quant, 8, M, 64, A(r->att), I(4096), I(64), A(rot_o ? 0 : r->qo), A(rot_o ? r->qo : 0));
         } else GO(attni8, 16, M, 256, A(r->bufA), A(y->qn), A(y->K), A(y->V), A(r->att), A(r->st), I(off), A(r->rope), I(mp), A(r->qo), I(rot_o));
     } else {
         if (r->par) GO(attnp, 16, M, 256, A(r->bufA), A(y->qn), A(y->cK), A(y->cV), A(r->att), A(r->crow), A(r->rope), I(mp));
         else if (M > RSTEP) GO(attnw, 4, M, 256, A(r->bufA), A(y->qn), A(y->K), A(y->V), A(r->att), A(r->st), A(r->rope));
         else GO(attn, 16, M, 256, A(r->bufA), A(y->qn), A(y->K), A(y->V), A(r->att), A(r->st), I(off), A(r->rope));
-        GO(quant, 8, M, 64, A(r->att), I(4096), I(64), A(rot_o ? 0 : r->qo), A(rot_o ? r->qo : 0));
+        if (!skip_qo) GO(quant, 8, M, 64, A(r->att), I(4096), I(64), A(rot_o ? 0 : r->qo), A(rot_o ? r->qo : 0));
     }
     GEMM(M, 8, JOB(y->o, r->qo, 64, r->br, RH));
 }
@@ -759,12 +763,17 @@ static inline void r_moe(LinferResident *r, const RLayer *y, int M, Dev hy, Dev 
         const int kgu = wide ? (eb == 2 ? RK_guw2 : eb == 7 ? RK_guw7 : RK_guw3) : (eb == 2 ? RK_gu2 : eb == 7 ? RK_gu7 : RK_gu3);
         r_launch(r, r->k[kgu], 2 * REI / 64, n, wide ? 128 : 256, (void *[]){ A(y->gu.w), SZ(gup), I(2 * REI), I(32), FL(y->gu.off), A(hits), A(qex_in), I(0), A(r->exg) });
     }
-    GO(swiglu, M * RTK, 1, 64, A(r->exg), A(r->exg + REI * 4), I(2 * REI), A(r->qe), I(r_is_rot(y->ex)));
-    if (wide && eb == 7) {
-        r_launch(r, r->k[RK_exwtc7], RH / 64, n, 128, (void *[]){ A(y->ex.w), SZ(exp), I(RH), I(8), FL(y->ex.off), A(hits), A(r->qe), I(1), A(r->exo) });
+    if (wide && eb == 7 && M >= 16 && !r->par && r->has_sm121a && (r->omma_all || r_is_rot(y->ex)) && r->k_swfp4) {
+        r_launch(r, r->k_swfp4, M * RTK, 1, 64, (void *[]){ A(r->exg), A(r->exg + REI * 4), I(2 * REI), A(r->qe4), I(r_is_rot(y->ex)) });
+        r_launch(r, r->k_eomma, RH / 64, n, 128, (void *[]){ A(y->ex.w), SZ(exp), I(RH), I(8), FL(y->ex.off), A(hits), A(r->qe4), I(1), A(r->exo) });
     } else {
-        const int kex = wide ? (eb == 2 ? RK_exw2 : eb == 7 ? RK_exw7 : RK_exw3) : (eb == 2 ? RK_ex2 : eb == 7 ? RK_ex7 : RK_ex3);
-        r_launch(r, r->k[kex], RH / 64, n, wide ? 64 : 128, (void *[]){ A(y->ex.w), SZ(exp), I(RH), I(8), FL(y->ex.off), A(hits), A(r->qe), I(1), A(r->exo) });
+        GO(swiglu, M * RTK, 1, 64, A(r->exg), A(r->exg + REI * 4), I(2 * REI), A(r->qe), I(r_is_rot(y->ex)));
+        if (wide && eb == 7) {
+            r_launch(r, r->k[RK_exwtc7], RH / 64, n, 128, (void *[]){ A(y->ex.w), SZ(exp), I(RH), I(8), FL(y->ex.off), A(hits), A(r->qe), I(1), A(r->exo) });
+        } else {
+            const int kex = wide ? (eb == 2 ? RK_exw2 : eb == 7 ? RK_exw7 : RK_exw3) : (eb == 2 ? RK_ex2 : eb == 7 ? RK_ex7 : RK_ex3);
+            r_launch(r, r->k[kex], RH / 64, n, wide ? 64 : 128, (void *[]){ A(y->ex.w), SZ(exp), I(RH), I(8), FL(y->ex.off), A(hits), A(r->qe), I(1), A(r->exo) });
+        }
     }
     GEMM(M, 2, JOB(y->shd, r->qsh, 8, r->sho, RH));
     GO(moe_out, M * RH / 256, 1, 256, A(hy), A(inj), A(r->sho), A(r->shw), A(r->exo), A(r->wt), I(M));
@@ -814,7 +823,7 @@ static inline void r_backbone(LinferResident *r, int M, int n, int logits) { // 
             else if (M <= RSTEP) GO(deltanetq, 32, 1, 512, A(c), A(y->cw), A(r->b32a), A(r->b32b), A(r->bufZ), A(y->alog), A(y->dtb), A(y->dn), A(y->rec), A(y->pend), A(r->st), I(1), A(r->att), I(M), A(0), A(r->qo), I(rot_out));
             else {
                 GO(deltanet, 32, 1, 512, A(c), A(y->cw), A(r->b32a), A(r->b32b), A(r->bufZ), A(y->alog), A(y->dtb), A(y->dn), A(y->rec), A(y->pend), A(r->st), I(0), A(r->att), I(M), A(0));
-                GO(quant, 8, M, 64, A(r->att), I(4096), I(64), A(rot_out ? 0 : r->qo), A(rot_out ? r->qo : 0));
+                if (!r_will_omma(r, M, y->out)) GO(quant, 8, M, 64, A(r->att), I(4096), I(64), A(rot_out ? 0 : r->qo), A(rot_out ? r->qo : 0));
             }
             GEMM(M, 8, JOB(y->out, r->qo, 64, r->br, RH));
         }
