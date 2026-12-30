@@ -23,16 +23,18 @@ class Tools(Sandbox):
             folder.chmod(0o755)
         for name, text in sources.items():
             put(folder, f"{name}.py", text.encode())
-        super().__init__({"/tools": self.sources.name}, {}, seconds, memory, 1 << 23)
+        super().__init__({"/tools": self.sources.name}, {"PYTHONHASHSEED": "0"}, seconds, memory, 1 << 23)
 
     def replay(self, item, turns, last=0, truth=None):
-        """(ok, the results or the verdict), or (how the sandbox ended, None): a call can take forever or all memory."""
+        """(ok, the results or the verdict), or (how the sandbox ended, None): a call can take forever or all memory, or say too much."""
         job = {k: item[k] for k in ("classes", "config", "long")} | {"turns": turns, "last": last, "truth": truth}
         with tempfile.TemporaryDirectory() as tmp:
             os.chmod(tmp, 0o755)
             put(tmp, "job", json.dumps(job).encode())
             put(tmp, "replay.py", Path(__file__).with_name("replay.py").read_bytes())
             how, out = self.run(tmp, "python3 -I -B /in/replay.py 2>/dev/null")
+        if how == "ok" and len(out) > self.limit:
+            how = "too much output"
         return how, json.loads(out) if how == "ok" else None
 
     def ready(self):

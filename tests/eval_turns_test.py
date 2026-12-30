@@ -20,6 +20,9 @@ class Shop:
     def look(self, item):
         return self.stock[item]
 
+    def shout(self):
+        return "a" * (5 << 20)
+
     def wait(self):
         while True:
             pass
@@ -73,6 +76,7 @@ class Turns(unittest.TestCase):
                                                   "Error during execution: the arguments are not a JSON object"]))
         self.assertTrue(all(x.startswith("Error during execution: ") for x in said[4:]) and len(said) == 7, said)
         self.assertEqual(self.tools.replay(ITEM, [[call("wait")]], 1), ("timeout", None))
+        self.assertEqual(self.tools.replay(ITEM, [[call("shout")] * 2], 2), ("too much output", None))  # more than is read, less than a file may have
 
     def test_talk(self):
         look, buy = call("look", item="tea"), call("buy", item="tea")
@@ -100,7 +104,8 @@ class Reply(unittest.TestCase):
         self.assertEqual(reply({"content": None, "reasoning_content": "Hm.", "tool_calls": [made | {"index": 0}]}, "tool_calls"),
                          ({"role": "assistant", "content": "", "reasoning_content": "Hm.", "tool_calls": [made]}, 1, "m", "tool_calls"))
         self.assertEqual(reply({"content": "Hi."}, "stop")[0], {"role": "assistant", "content": "Hi."})
-        self.assertRaises(ValueError, reply, {"content": None, "tool_calls": [made | {"id": None}]}, "tool_calls")
+        for bad in ({"content": None, "tool_calls": [made | {"id": None}]}, {"content": [1], "tool_calls": [made]}):
+            self.assertRaises(ValueError, reply, bad, "tool_calls")
 
 
 if __name__ == "__main__":

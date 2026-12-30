@@ -68,6 +68,8 @@ def ask(url, body, timeout, whole=False):
             made = [(c["function"]["name"], c["function"]["arguments"]) for c in choice["message"]["tool_calls"]]
             if not made or not all(isinstance(x, str) for c in made for x in c):
                 raise ValueError("unexpected reply")
+            if not isinstance(text, str | None):
+                raise ValueError("unexpected reply")
             text = json.dumps(made)
     except (LookupError, TypeError, AttributeError):
         raise ValueError("unexpected reply") from None

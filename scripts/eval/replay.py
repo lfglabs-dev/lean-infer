@@ -78,7 +78,8 @@ def main():
         job = json.load(f)
     if job["truth"] is None:
         _, functions = start(job)
-        said = [result(lambda: by_name(functions, *call)) for turn in job["turns"] for call in turn][-job["last"]:]
+        said = [result(lambda: by_name(functions, *call)) for turn in job["turns"] for call in turn]
+        said = said[len(said) - job["last"]:]
     else:
         said = verdict(job)
     with os.fdopen(out, "w") as f:

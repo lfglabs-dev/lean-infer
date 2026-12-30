@@ -168,10 +168,11 @@ def items(folder, name):
         for r in rows(folder, name):
             known, missing = [t for c in r["involved_classes"] for t in described[c]], r.get("missed_function", {})
             questions, offered = [], []
+            late = {n: int(turn) for turn, names in missing.items() for n in names}  # added at the end, as in the official program
+            known.sort(key=lambda t: late.get(t["function"]["name"], -1))
             for i, question in enumerate(r["question"]):
-                later = {n for turn, names in missing.items() if int(turn) > i for n in names}
                 questions.append(question or [{"role": "user", "content": MORE_TOOLS}])
-                offered.append([t for t in known if t["function"]["name"] not in later])
+                offered.append([t for t in known if late.get(t["function"]["name"], -1) <= i])
             # the four sets are variants of the same 200 problems, with the same numbers
             yield {"id": f"{name}/{r['id']}", "suite": name, "group": "bfcl multi turn " + r["id"].rsplit("_", 1)[1], "kind": "turns",
                    "prompt": json.dumps([questions, offered, r["initial_config"]]), "answer": json.dumps(answers[r["id"]]), "questions": questions, "offered": offered,
