@@ -65,7 +65,8 @@ slot with its own caches and states, about 200 MB. The slots are allocated at th
 - A bad token or a full context fails only its own request. A driver error ends all.
 
 Shared steps use the kernels of steps of 1 to 8 tokens, or others with the same order of sums. The
-text of a chat must therefore not depend on the other chats.
+text of a chat must therefore not depend on the other chats. The tensor-core kernels of prompt chunks add
+in another order, so shared steps never use them, not even with more than 8 rows.
 
 ## Limits
 
