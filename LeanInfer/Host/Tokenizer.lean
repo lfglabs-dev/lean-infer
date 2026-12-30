@@ -1980,49 +1980,57 @@ private def jsonItems (raw : String) : List String :=
   | '[' :: rest => ((parseRawJsonArrayItems rest).map (·.1)).getD []
   | _ => []
 
-/-- The types that a JSON Schema allows: `type`, the kinds of the `enum` values, and those of `anyOf`, `oneOf` and `allOf`.
-    Empty if it names none. -/
-private def schemaTypes : Nat → String → List String
-  | 0, _ => []
+/-- The part of a JSON Schema that `#/$defs/Name` or a similar reference names. -/
+private def schemaRef? (root ref : String) : Option String := do
+  let "#" :: path := ref.splitOn "/" | none
+  path.foldlM (fun at_ key => (jsonFields at_).bind (·.lookup key)) root
+
+/-- The types that a JSON Schema allows: `type`, the kinds of `enum` and `const`, those of `anyOf`, `oneOf` and `allOf`, and of what a
+    `$ref` names inside `root`. A part that says nothing about the type gives "any". -/
+private def schemaTypes (root : String) : Nat → String → List String
+  | 0, _ => ["any"]
   | depth + 1, raw =>
     let fields := (jsonFields raw).getD []
     let named := match fields.lookup "type" with
       | some t => match jsonText? t with
         | some name => [name]
         | none => (jsonItems t).filterMap jsonText?
-      | none => []
-    let values := (jsonItems ((fields.lookup "enum").getD "")).map fun v =>
+      | none => (if (fields.lookup "properties").isSome then ["object"] else []) ++ (if (fields.lookup "items").isSome then ["array"] else [])
+    let values := (jsonItems ((fields.lookup "enum").getD "") ++ (fields.lookup "const").toList).map fun v =>
       if v.startsWith "\"" then "string" else if v == "true" || v == "false" then "boolean" else if v == "null" then "null"
       else if v.startsWith "[" then "array" else if v.startsWith "{" then "object"
       else if v.all fun c => c.isDigit || c == '-' then "integer" else "number"
-    named ++ values ++ ["anyOf", "oneOf", "allOf"].flatMap fun key =>
-      (jsonItems ((fields.lookup key).getD "")).flatMap (schemaTypes depth)
+    let parts (key : String) := (jsonItems ((fields.lookup key).getD "")).flatMap (schemaTypes root depth)
+    let ref := match (fields.lookup "$ref").bind jsonText? with
+      | some r => schemaTypes root depth ((schemaRef? root r).getD "{}")
+      | none => []
+    match named ++ values ++ ref ++ parts "anyOf" ++ parts "oneOf" ++ (parts "allOf").filter (· != "any") with
+    | [] => ["any"]
+    | types => types
 
-/-- The described arguments of a function among the offered tools, each with its raw JSON Schema. -/
-private def describedArguments (tools : List String) (fnName : String) : List (String × String) :=
+/-- The JSON Schema of the arguments of a function among the offered tools. -/
+private def describedArguments (tools : List String) (fnName : String) : String :=
   (tools.findSome? fun tool => do
     let fields ← jsonFields tool
     let fn ← jsonFields ((fields.lookup "function").getD tool)
     guard ((fn.lookup "name").bind jsonText? == some fnName)
-    let parameters ← jsonFields (← fn.lookup "parameters")
-    jsonFields (← parameters.lookup "properties")).getD []
+    fn.lookup "parameters").getD "{}"
 
 /-- The JSON value for the text of one argument. Qwen writes all of them as bare text, so `False`, `5` and `94016` mean what the tool's
-    description says: the first of null, number, boolean, object and array that is allowed and fits, else a string. Without a known type
-    the text itself decides. -/
+    description says: the first of null, number, boolean, object and array that is allowed and fits, else a string if that is allowed.
+    If nothing allowed fits, or the type is not known, the text itself decides. -/
 private def argumentJson (types : List String) (text : String) : String :=
   let t := text.trimAscii.toString
-  let low := t.toLower
-  let guess := if isValidJsonLiteral text then (pyJson? t).getD (pyJsonQuote text) else pyJsonQuote text
+  let low := if t.length ≤ 5 then t.toLower else ""
   let has (names : List String) := types.any names.contains
-  if types.isEmpty then guess
-  else if has ["null"] && low == "null" then "null"
+  let asString := has ["string"] && !has ["any"]
+  if has ["null"] && low == "null" then "null"
   else if isValidJsonNumber t && (has ["number"] || has ["integer"] && (!has ["string"] || t.all fun c => c.isDigit || c == '-')) then t
   else if has ["boolean"] && (low == "true" || low == "1") then "true"
   else if has ["boolean"] && (low == "false" || low == "0") then "false"
-  else if (has ["object"] && t.startsWith "{" || has ["array"] && t.startsWith "[") && (pyJson? t).isSome then guess
-  else if has ["string"] then pyJsonQuote text
-  else guess
+  else if asString && !(has ["object"] && t.startsWith "{" || has ["array"] && t.startsWith "[") then pyJsonQuote text
+  else if isValidJsonLiteral text then (pyJson? t).getD (pyJsonQuote text)
+  else pyJsonQuote text
 
 /-- Parse Qwen4 `<function=NAME>\n<parameter=KEY>\nVAL\n</parameter>\n</function>` inner markup
     into `(NAME, "{\"KEY\":...}")`. `tools`: the raw JSON of the offered tools, which say the type of each value. -/
@@ -2036,6 +2044,7 @@ def parseQwen4ToolXmlBlock (raw : String) (tools : List String := []) : Option (
   let body := (String.intercalate ">" bodyRest).splitOn "</function>" |>.headD ""
   let paramChunks := body.splitOn "<parameter="
   let described := describedArguments tools fnName
+  let properties := ((jsonFields described).bind (·.lookup "properties")).bind jsonFields |>.getD []
   let mut kvPairs : Array String := #[]
   for chunk in paramChunks.drop 1 do
     let kSplit := chunk.splitOn ">"
@@ -2048,7 +2057,7 @@ def parseQwen4ToolXmlBlock (raw : String) (tools : List String := []) : Option (
       else if v.startsWith "\n" then v := (v.drop 1).toString
       if v.endsWith "\r\n" then v := (v.dropEnd 2).toString
       else if v.endsWith "\n" then v := (v.dropEnd 1).toString
-      let types := ((described.lookup k).map (schemaTypes 8)).getD []
+      let types := ((properties.lookup k).map (schemaTypes described 8)).getD ["any"]
       kvPairs := kvPairs.push (pyJsonQuote k ++ ":" ++ argumentJson types v)
     | [] => pure ()
   return some (fnName, "{" ++ String.intercalate "," kvPairs.toList ++ "}")
