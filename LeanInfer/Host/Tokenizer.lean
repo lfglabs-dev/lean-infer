@@ -1202,28 +1202,94 @@ private def pyJsonQuote (s : String) : String := Id.run do
     else out := out.push c
   return out.push '\"'
 
+private def isValidJsonNumber (s : String) : Bool := Id.run do
+  let cs0 := s.toList
+  let cs1 := match cs0 with | '-' :: r => r | r => r
+  if cs1.isEmpty then return false
+  let mut cs := cs1
+  let mut intDigits := 0
+  while !cs.isEmpty && '0' ≤ cs.head! && cs.head! ≤ '9' do
+    intDigits := intDigits + 1
+    cs := cs.tail!
+  if intDigits == 0 then return false
+  if intDigits > 1 && cs1.head! == '0' then return false
+  if !cs.isEmpty && cs.head! == '.' then
+    cs := cs.tail!
+    let mut fracDigits := 0
+    while !cs.isEmpty && '0' ≤ cs.head! && cs.head! ≤ '9' do
+      fracDigits := fracDigits + 1
+      cs := cs.tail!
+    if fracDigits == 0 then return false
+  if !cs.isEmpty && (cs.head! == 'e' || cs.head! == 'E') then
+    cs := cs.tail!
+    if !cs.isEmpty && (cs.head! == '+' || cs.head! == '-') then
+      cs := cs.tail!
+    let mut expDigits := 0
+    while !cs.isEmpty && '0' ≤ cs.head! && cs.head! ≤ '9' do
+      expDigits := expDigits + 1
+      cs := cs.tail!
+    if expDigits == 0 then return false
+  return cs.isEmpty
+
+/-- A number, `true`, `false` or `null` at the start of the text. -/
+private def takeJsonWord (cs : List Char) : Option (String × List Char) :=
+  let (word, rest) := cs.span fun c => c.isAlphanum || c == '-' || c == '+' || c == '.'
+  let w := String.ofList word
+  if w == "true" || w == "false" || w == "null" || isValidJsonNumber w then some (w, rest) else none
+
+/-- What may come next while `pyJson?` reads. -/
+private inductive JsonNext
+  | value | valueOrEnd | key | keyOrEnd | colon | commaOrEnd
+
 /-- Rewrite one JSON value the way Python's `json.dumps(…, ensure_ascii=False)` writes it: `", "` and
     `": "` between parts, no other space outside strings, and characters instead of `\uXXXX`.
-    Numbers keep their spelling. Text that is not one JSON value is returned as it is. -/
-def pyJson (raw : String) : String := Id.run do
+    Numbers keep their spelling, repeated keys stay. `none` if the text is not one JSON value. -/
+def pyJson? (raw : String) : Option String := Id.run do
   let mut cs := skipWsChars raw.toList
-  match skipJsonValue cs with
-  | some rest => if !(skipWsChars rest).isEmpty then return raw
-  | none => return raw
   let mut out := ""
-  let mut fuel := cs.length + 1
+  let mut open_ : List Char := []  -- the closing characters still to come
+  let mut next := JsonNext.value
+  let mut fuel := raw.length + 1
   while fuel > 0 do
     fuel := fuel - 1
-    match skipWsChars cs with
-    | [] => return out
-    | '\"' :: body =>
-      let some (s, rest) := parseJsonStringBody body [] | return raw
-      out := out ++ pyJsonQuote s
-      cs := rest
-    | ',' :: rest => out := out ++ ", "; cs := rest
-    | ':' :: rest => out := out ++ ": "; cs := rest
-    | c :: rest => out := out.push c; cs := rest
-  return out
+    match cs, next with
+    | [], .commaOrEnd => return if open_.isEmpty then some out else none
+    | ':' :: rest, .colon => out := out ++ ": "; next := .value; cs := skipWsChars rest
+    | ',' :: rest, .commaOrEnd =>
+      match open_ with
+      | '}' :: _ => next := .key
+      | _ :: _ => next := .value
+      | [] => return none
+      out := out ++ ", "
+      cs := skipWsChars rest
+    | c :: rest, now =>
+      let atValue := now matches .value | .valueOrEnd
+      if c == '}' || c == ']' then
+        if !(now matches .commaOrEnd | .valueOrEnd | .keyOrEnd) || open_.head? != some c then return none
+        out := out.push c
+        open_ := open_.tail
+        next := .commaOrEnd
+        cs := skipWsChars rest
+      else if c == '\"' then
+        if !(atValue || now matches .key | .keyOrEnd) then return none
+        if (rest.take (jsonStringSteps rest 0)).any (·.toNat < 32) then return none
+        let some (str, afterStr) := parseJsonStringBody rest [] | return none
+        out := out ++ pyJsonQuote str
+        next := if atValue then .commaOrEnd else .colon
+        cs := skipWsChars afterStr
+      else if !atValue then return none
+      else if c == '{' || c == '[' then
+        out := out.push c
+        open_ := (if c == '{' then '}' else ']') :: open_
+        next := if c == '{' then .keyOrEnd else .valueOrEnd
+        cs := skipWsChars rest
+      else
+        let some (word, afterWord) := takeJsonWord cs | return none
+        out := out ++ word
+        next := .commaOrEnd
+        cs := skipWsChars afterWord
+    | _, _ => return none
+  return none
 
 /-- Fields of one JSON object with their raw values, last one first. -/
 private def jsonFields (raw : String) : Option (List (String × String)) := Id.run do
@@ -1248,15 +1314,20 @@ private def jsonFields (raw : String) : Option (List (String × String)) := Id.r
 /-- One tool as Mistral's `InstructTokenizerV15` writes it: type, name, description and parameters, in
     this order and nothing else. A tool of another shape keeps its fields. -/
 def mistralToolJson (raw : String) : String := Id.run do
-  let some f := (jsonFields raw).bind (·.lookup "function") | return pyJson raw
-  let some fields := jsonFields f | return pyJson raw
-  let some name := fields.lookup "name" | return pyJson raw
+  let asIs := (pyJson? raw).getD raw
+  let some f := (jsonFields raw).bind (·.lookup "function") | return asIs
+  let some fields := jsonFields f | return asIs
+  let some name := fields.lookup "name" | return asIs
   let get (key dflt : String) : String :=
     match fields.lookup key with
-    | some v => if v == "null" then dflt else pyJson v
+    | some v => if v == "null" then dflt else (pyJson? v).getD v
     | none => dflt
-  return "{\"type\": \"function\", \"function\": {\"name\": " ++ pyJson name ++ ", \"description\": " ++
+  return "{\"type\": \"function\", \"function\": {\"name\": " ++ (pyJson? name).getD name ++ ", \"description\": " ++
     get "description" "\"\"" ++ ", \"parameters\": " ++ get "parameters" "{}" ++ "}}"
+
+/-- Arguments of an earlier tool call as `InstructTokenizerV15` writes them. Broken JSON becomes a JSON string. -/
+def mistralArgsJson (raw : String) : String :=
+  if raw.isEmpty then "{}" else (pyJson? raw).getD (pyJsonQuote raw)
 
 /-- Mistral Tekken `v15` `InstructTokenizerV15` chat encoder (`<s>`, `[SYSTEM_PROMPT]`, first-user
     `[AVAILABLE_TOOLS]` + `[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]` + `[INST]`,
@@ -1306,8 +1377,7 @@ def encodeTekkenChatMessagesFull (tok : Qwen4Tokenizer) (messages : List ChatMes
           out := out.push tekkenToolCallsId
           out := out ++ encodeSegment tok fnName false
           out := out.push tekkenArgsId
-          let cleanArgs := if argsJson.trimAscii.toString.isEmpty then "{}" else pyJson argsJson.trimAscii.toString
-          out := out ++ encodeSegment tok cleanArgs false
+          out := out ++ encodeSegment tok (mistralArgsJson argsJson) false
       out := out.push tekkenEosId
   return out
 
@@ -1645,7 +1715,7 @@ private def parseOneToolCallHistory (input : List Char) : Option (String × (Str
                 fcs := afterA
               | _ =>
                 let some (rawA, afterA) := takeJsonValueRaw fVal | return none
-                fnArgs := rawA
+                fnArgs := if rawA == "null" then "" else rawA
                 fcs := afterA
             else
               let some afterOther := skipJsonValue fVal | return none
@@ -1676,7 +1746,7 @@ private def parseOneToolCallHistory (input : List Char) : Option (String × (Str
           cs := afterA
         | _ =>
           let some (rawA, afterA) := takeJsonValueRaw valStart | return none
-          fnArgs := rawA
+          fnArgs := if rawA == "null" then "" else rawA
           cs := afterA
       else
         let some afterVal := skipJsonValue valStart | return none
@@ -1900,35 +1970,6 @@ private def escapeJsonStrLocal (s : String) : String := Id.run do
     else if c == '\t' then out := out ++ "\\t"
     else out := out.push c
   return out
-
-private def isValidJsonNumber (s : String) : Bool := Id.run do
-  let cs0 := s.toList
-  let cs1 := match cs0 with | '-' :: r => r | r => r
-  if cs1.isEmpty then return false
-  let mut cs := cs1
-  let mut intDigits := 0
-  while !cs.isEmpty && '0' ≤ cs.head! && cs.head! ≤ '9' do
-    intDigits := intDigits + 1
-    cs := cs.tail!
-  if intDigits == 0 then return false
-  if intDigits > 1 && cs1.head! == '0' then return false
-  if !cs.isEmpty && cs.head! == '.' then
-    cs := cs.tail!
-    let mut fracDigits := 0
-    while !cs.isEmpty && '0' ≤ cs.head! && cs.head! ≤ '9' do
-      fracDigits := fracDigits + 1
-      cs := cs.tail!
-    if fracDigits == 0 then return false
-  if !cs.isEmpty && (cs.head! == 'e' || cs.head! == 'E') then
-    cs := cs.tail!
-    if !cs.isEmpty && (cs.head! == '+' || cs.head! == '-') then
-      cs := cs.tail!
-    let mut expDigits := 0
-    while !cs.isEmpty && '0' ≤ cs.head! && cs.head! ≤ '9' do
-      expDigits := expDigits + 1
-      cs := cs.tail!
-    if expDigits == 0 then return false
-  return cs.isEmpty
 
 private def isValidJsonLiteral (s : String) : Bool :=
   let t := s.trimAscii.toString

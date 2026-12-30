@@ -426,8 +426,10 @@ def tokenizerChecks : IO (Array Bool) := do
     ["{\"function\":{\"name\":\"m\"}}", "{\"function\":{\"name\":\"m\",\"description\":null,\"parameters\":null}}"].all (mistralToolJson · ==
       "{\"type\": \"function\", \"function\": {\"name\": \"m\", \"description\": \"\", \"parameters\": {}}}") &&
     mistralToolJson "{\"type\":\"other\"}" == "{\"type\": \"other\"}" &&
-    pyJson " {\"a\":[ ] , \"b\":null}" == "{\"a\": [], \"b\": null}" &&
-    ["", "{", "{\"a\":1} x", "not json", "{\"a\":\"\\x\"}"].all fun t => pyJson t == t))
+[(" {\"a\":[ ] , \"b\":null}", "{\"a\": [], \"b\": null}"), ("[[1,-2.5e3],{\"a\":{}}]", "[[1, -2.5e3], {\"a\": {}}]"), ("", "{}"),
+      ("null", "null"), ("a\n", "\"a\\n\"")].all (fun (t, w) => mistralArgsJson t == w) &&
+    ["", " ", "{", "}", "{\"a\":1} x", "not json", "{\"a\":\"\\x\"}", "[1 2]", "[1,]", "[,1]", "{\"a\":1,}", "{\"a\"}", "{\"a\":}", "{a:1}", "{1:1}", "[1}",
+      "{\"a\":1]", "a:b", "01", "[\"a\":1]", "{\"a\":\"\n\"}", "\"a"].all (pyJson? · == none)))
 
   -- Synthetic Tekken v15 JSON + min_p + [THINK]/[MODEL_SETTINGS]/[TOOL_CALLS]...[ARGS] wire checks
   let synthTekkenJson :=
@@ -468,6 +470,16 @@ def tokenizerChecks : IO (Array Bool) := do
       [{ role := "system", content := "a" }, { role := "user", content := "ab" }] true "high" []
     let chatOff := encodeChatMessagesFull mtok
       [{ role := "user", content := "ab" }] true "off" []
+    -- The same request, as a client writes it and as Mistral's library does; 44 is the space.
+    let toolChat (tools args : String) :=
+      let (msgs, _, ts) := parseChatRequestFullJson ("{\"messages\":[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\"," ++
+        "\"tool_calls\":[{\"function\":{\"name\":\"ab\",\"arguments\":" ++ args ++ "}}]}],\"tools\":[" ++ tools ++ "]}")
+      encodeChatMessagesFull mtok msgs true "off" ts
+    let spaces (ids : Array UInt32) := (ids.filter (· == 44)).size
+    let toolText := "{\"type\": \"function\", \"function\": {\"name\": \"b\", \"description\": \"\", \"parameters\": {}}}"
+    let toolsOk := toolChat "{\"function\":{\"name\":\"b\"}}" "{}" == toolChat toolText "{}" && spaces (toolChat toolText "{}") == 8 &&
+      spaces (toolChat toolText "{\"a\":\"b\"}") == 9 && spaces (toolChat toolText "\"{\\\"a\\\":\\\"b\\\"}\"") == 9 &&
+      toolChat toolText "null" == toolChat toolText "{}" && toolChat toolText "\"\"" == toolChat toolText "{}"
     let parsedAssist := parseAssistantResponseTokens mtok [34, 40, 35, 43, 9, 43, 32, 42, 2] false
     let spParsed := parseSamplingParamsJson "{\"temperature\":0.7,\"min_p\":0.15,\"model\":\"mistral-5-nano-derisked\"}"
     let logitsMinP := floatsToByteArray #[10.0, 5.0, 1.0]
@@ -477,7 +489,7 @@ def tokenizerChecks : IO (Array Bool) := do
     results := results.push (← check "synthetic Tekken v15 parse, InstructTokenizerV15, [THINK]/[TOOL_CALLS] & min_p" (
       mtok.isTekken && mtok.idToBytes.size == 45 && abIds == #[43] &&
       chatHigh[0]! == 1 && chatHigh.contains 17 && chatHigh.contains 36 && chatHigh.contains 37 &&
-      !chatOff.contains 36 &&
+      !chatOff.contains 36 && toolsOk &&
       parsedAssist.reasoning? == some "a" && parsedAssist.content == "ab" &&
       parsedAssist.toolCalls == [("ab", "{}")] &&
       (spParsed.minP - 0.15).abs < 1.0e-6 && (spParsed.refusalAlpha - 1.0).abs < 1.0e-6 &&
