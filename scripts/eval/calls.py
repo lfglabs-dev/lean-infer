@@ -1,7 +1,7 @@
 """Whether a model calls the right tools with the right arguments: the problems of the Berkeley Function-Calling Leaderboard, version 3
 (https://gorilla.cs.berkeley.edu/leaderboard.html, Apache 2.0), as native tool calls. For each argument the set lists the values that are
-right; an empty string among them means that the argument may be left out. Unlike the official program, this one takes 5 and 5.0 for
-the same number, because JSON does."""
+right; an empty string among them means that the argument may be left out, or be empty if it is a string or a list. Unlike the official
+program, this one takes 5 and 5.0 for the same number, because JSON does, and accepts parallel calls in every order."""
 import json
 import re
 
@@ -32,36 +32,32 @@ def plain(text):
     return re.sub(r"[ ,./\-_*^]", "", text).lower().replace("'", '"')
 
 
-def same(value, option):
-    """Whether an argument has a value of the set. Case, spaces and some punctuation of strings do not count, as in the official program."""
+def same(value, option, kind):
+    """Whether an argument has a value of the set. Case, spaces and some punctuation of strings do not count, as in the official program.
+    `kind`: the argument's JSON Schema."""
+    if value == [] and option == "":
+        return True
     if isinstance(value, bool) or isinstance(option, bool):
         return value is option
     if isinstance(value, str) and isinstance(option, str):
-        return plain(value) == plain(option)
+        return plain(value) == plain(option) and (option != "" or kind.get("type", "string") == "string")
     if isinstance(value, list) and isinstance(option, list):
-        return len(value) == len(option) and all(map(same, value, option))
+        return len(value) == len(option) and all(same(v, o, kind.get("items", {})) for v, o in zip(value, option))
     if isinstance(value, dict) and isinstance(option, dict):
-        return fits(value, option)
+        return fits(value, option, kind.get("properties", {}))
     return value == option
 
 
-def values(options):
-    """Without the empty string where it only says that an argument of another type may be left out."""
-    if not isinstance(options, list):
-        return [options]
-    return [o for o in options if o != ""] if any(not isinstance(o, str) for o in options) else options
-
-
-def fits(arguments, wanted):
+def fits(arguments, wanted, kinds):
     """`wanted`: for each argument the list of right values."""
-    return all(k in wanted and any(same(v, o) for o in values(wanted[k])) for k, v in arguments.items()) \
+    return all(k in wanted and any(same(v, o, kinds.get(k, {})) for o in (wanted[k] if isinstance(wanted[k], list) else [wanted[k]])) for k, v in arguments.items()) \
         and all(k in arguments or isinstance(options, list) and "" in options for k, options in wanted.items())
 
 
-def right(calls, answer, required):
-    """`calls`: (name, arguments as JSON text) in any order; `answer`: [{name: wanted}]; `required`: for each name the arguments that may
-    not be missing. No answer means that no tool fits and none must be called."""
-    left = []
+def right(calls, answer, offered):
+    """`calls`: (name, arguments as JSON text) in any order; `answer`: [{name: wanted}]; `offered`: the tools as in the request. No answer
+    means that no tool fits and none must be called."""
+    made = []
     for name, text in calls:
         try:
             arguments = json.loads(text)
@@ -69,13 +65,19 @@ def right(calls, answer, required):
             return False, "broken JSON"
         if not isinstance(arguments, dict):
             return False, "broken JSON"
-        left.append((name, arguments))
-    if len(left) != len(answer):
+        made.append((name, arguments))
+    if len(made) != len(answer):
         return False, "number of calls"
-    for one in answer:
-        (name, wanted), = one.items()
-        found = next((c for c in left if c[0] == tool_name(name) and set(required[name]) <= set(c[1]) and fits(c[1], wanted)), None)
-        if found is None:
-            return False, "arguments" if any(c[0] == tool_name(name) for c in left) else "tool"
-        left.remove(found)
-    return True, None
+    wanted = [(tool_name(name), values) for one in answer for name, values in one.items()]
+    if sorted(n for n, _ in made) != sorted(n for n, _ in wanted):
+        return False, "tool"
+    known = {t["function"]["name"]: t["function"]["parameters"] for t in offered}
+
+    def pair(name, arguments, values):
+        kinds = known[name].get("properties", {})
+        return set(known[name].get("required", [])) <= set(arguments) <= set(kinds) and fits(arguments, values, kinds)
+
+    def match(i, left):
+        """Whether the wanted calls from `i` on can be given to different calls in `left`."""
+        return i == len(wanted) or any(made[j][0] == wanted[i][0] and pair(*made[j], wanted[i][1]) and match(i + 1, left - {j}) for j in left)
+    return (True, None) if match(0, frozenset(range(len(made)))) else (False, "arguments")

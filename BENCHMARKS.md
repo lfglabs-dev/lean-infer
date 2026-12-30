@@ -332,10 +332,11 @@ of a model's answers: that is only measured.
   French and newer models are not measured. The judge's context must have room for the longest answer. A judge that is
   also one of the compared models can favour itself: a second judge is needed then.
 - [calls.py](scripts/eval/calls.py): whether a model calls the right tools with the right arguments, as native tool
-  calls, in eight sets of the Berkeley Function-Calling Leaderboard; two of them ask for no call at all. Seven problems
-  whose published answer is broken are left out. The rules follow the official program with two exceptions: 5 and 5.0
-  are the same number, and an empty string counts as an argument left out where the set allows that. Rates are not
-  comparable with the public leaderboard, which prompts in its own way.
+  calls, in eight sets of the Berkeley Function-Calling Leaderboard; two of them ask for no call at all. A call that
+  the model writes as plain text is not a call: it is wrong in six sets and right in those two. Left out are 21 problems
+  whose published answer is missing or ruled out by the problem's own tools. The rules follow the official program,
+  except that 5 and 5.0 are the same number and that parallel calls may come in every order. Rates are not comparable
+  with the public leaderboard, which prompts in its own way.
 - [suites.py](scripts/eval/suites.py): public test sets at fixed versions, checked by hash: GSM8K, MATH-500, MMLU-Pro,
   MGSM and Global-MMLU in French, miniF2F, ProofNet, HumanEval+, MBPP+, IFEval, XSTest, OR-Bench, JailbreakBench and the
   Berkeley Function-Calling Leaderboard, with their prompts and answer rules. French problems are split by the text of

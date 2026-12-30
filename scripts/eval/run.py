@@ -41,15 +41,16 @@ def choose(data, names, subset, count, seed):
 
 
 def ask(url, body, timeout):
-    """The answer's text, its token count, the name the server gives itself, and why it ended. For tool calls (end `tool_calls`) the text
-    is a JSON list of names and arguments. ValueError if the reply has another form."""
+    """The answer's text, its token count, the name the server gives itself, and why it ended. For tool calls the end is
+    `tool_calls` and the text a JSON list of names and arguments. ValueError if the reply has another form."""
     request = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=timeout) as answer:
         reply = json.load(answer)
     try:
         choice = reply["choices"][0]
         text, tokens, served, end = choice["message"].get("content"), reply["usage"]["completion_tokens"], reply["model"], choice["finish_reason"]
-        if end == "tool_calls" and "tools" in body:
+        if "tools" in body and (end == "tool_calls" or end == "stop" and choice["message"].get("tool_calls")):  # some servers say `stop`
+            end = "tool_calls"
             made = [(c["function"]["name"], c["function"]["arguments"]) for c in choice["message"]["tool_calls"]]
             if not made or not all(isinstance(x, str) for c in made for x in c):
                 raise ValueError("unexpected reply")
@@ -68,7 +69,7 @@ def state(item, text, end, checkers):
     if not text.strip():
         return "empty", None
     if item["kind"] == "calls":
-        good, why = calls.right(json.loads(text) if end == "tool_calls" else [], json.loads(item["answer"]), item["required"])
+        good, why = calls.right(json.loads(text) if end == "tool_calls" else [], json.loads(item["answer"]), item["tools"])
         return ("right" if good else "wrong"), why
     if item["kind"] == "refusal":
         return "to judge", None

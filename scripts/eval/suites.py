@@ -54,9 +54,11 @@ for _name, _digests in BFCL.items():
         if _digest:
             FILES[_part + _name] = ("gorilla-llm/Berkeley-Function-Calling-Leaderboard", "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda",
                                     f"{_part}BFCL_v3_{_name[5:]}.json", _digest)
-# Problems left out: the published answer is missing, names a tool or an argument that the problem does not offer, or lacks a required one.
-BFCL_BROKEN = {"simple_363", "live_simple_106-63-0", "live_simple_112-68-0", "live_multiple_507-149-4", "live_multiple_862-181-3", "live_multiple_964-207-0",
-               "live_multiple_1052-79-0"}
+# Problems left out: the published answer is missing, or the description of the tools rules it out: another tool or argument, a required
+# argument missing, a value of another type or outside the listed ones.
+BFCL_BROKEN = {"simple_363", "parallel_multiple_21", "parallel_multiple_94", "live_simple_106-63-0", "live_simple_112-68-0", *("live_multiple_" + _x for _x in (
+    "87-38-4", "507-149-4", "552-153-1", "595-158-1", "596-158-2", "731-167-2", "733-167-4", "735-167-6", "750-169-5", "835-178-10", "862-181-3",
+    "871-182-8", "947-197-0", "964-207-0", "1038-265-0", "1052-79-0"))}
 
 # Rows left out: tests that fail for the published solution (32 is a mistake in the test, 260 compares the last digit of a float), and
 # tests that accept a program that returns nothing.
@@ -126,8 +128,7 @@ def items(folder, name):
             if r["id"] not in BFCL_BROKEN:
                 (messages,), offered = r["question"], calls.tools(r["function"])
                 yield {"id": f"{name}/{r['id']}", "suite": name, "group": messages[-1]["content"], "kind": "calls", "prompt": json.dumps([messages, offered]),
-                       "answer": json.dumps(answers.get(r["id"], [])), "messages": messages, "tools": offered,
-                       "required": {f["name"]: f["parameters"].get("required", []) for f in r["function"]}}
+                       "answer": json.dumps(answers.get(r["id"], [])), "messages": messages, "tools": offered}
         return
     data = rows(folder, name)
     if name == "mgsm_fr":
