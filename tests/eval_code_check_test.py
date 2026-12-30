@@ -1,6 +1,9 @@
 """Needs Linux with systemd, and root or sudo."""
+import os
+import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from eval import code_check, suites
 
@@ -39,6 +42,20 @@ class CodeCheck(unittest.TestCase):
             for name, how in zip(CASES, pool.map(lambda c: runner.check(ITEM, c[0]), CASES.values()), strict=True):
                 with self.subTest(name):
                     self.assertEqual(how, CASES[name][1])
+
+    def test_private(self):
+        """Nothing that can be written belongs to a file system that the host uses too, and the host's shared memory is not visible."""
+        runner = code_check.Runner(seconds=10, memory="512M")
+        host = {line.split()[2] for line in Path("/proc/self/mountinfo").read_text().splitlines()}
+        with tempfile.NamedTemporaryFile(dir="/dev/shm") as shared:
+            os.chmod(shared.name, 0o644)
+            how, out = runner.run(runner.root.name, f"cat /proc/self/mountinfo; test -e {shared.name} && echo visible; ls -A /dev/shm")
+        self.assertEqual(how, "ok")
+        mounts = [line.split() for line in out.decode().splitlines()]
+        self.assertTrue(all(len(m) > 5 for m in mounts), "something is visible in /dev/shm")
+        writable = {m[4]: m[2] for m in mounts if "rw" in m[5].split(",")}
+        self.assertLessEqual({"/work", "/dev/shm"}, set(writable))
+        self.assertEqual({place for place, device in writable.items() if device in host}, set())
 
     def test_program(self):
         text = "First:\n```python\ndef g(): pass\n```\n```python\ndef f(x):\n    return 1\n```\nUse:\n```python\nprint(f(2))\n```"

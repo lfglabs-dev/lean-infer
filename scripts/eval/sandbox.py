@@ -29,14 +29,16 @@ class Sandbox:
         """Runs a shell command with `folder` as read-only /in, and an empty /work. Returns how it ended (ok, failed, timeout,
         memory, crash) and its output. How it ended comes from systemd, where the command cannot change it."""
         binds = [f"{folder}:/in"] + [f"{host}:{inside}" for inside, host in self.binds.items()]
+        # /tmp and /var/tmp: DynamicUser would otherwise put writable folders of the host's disk there. /dev/shm: PrivateDevices and PrivateIPC
+        # leave the host's in place.
         # LimitCORE=1: with 0 Linux still starts the host's crash reporter, outside of the sandbox and for one crash at a time
-        props = ["DynamicUser=yes", "InaccessiblePaths=/tmp /var/tmp", "PrivateNetwork=yes", "PrivateDevices=yes", "PrivateIPC=yes",
+        props = ["DynamicUser=yes", "InaccessiblePaths=/tmp /var/tmp -+/dev/pts -+/dev/hugepages", "PrivateNetwork=yes", "PrivateDevices=yes", "PrivateIPC=yes",
                  "PrivateMounts=yes", "ProtectSystem=strict", "ProtectProc=invisible", "ProcSubset=pid", "ProtectKernelTunables=yes",
                  "ProtectControlGroups=yes", "RestrictNamespaces=yes", "RestrictAddressFamilies=AF_UNIX", "RestrictSUIDSGID=yes",
                  "SystemCallArchitectures=native", "SystemCallFilter=~@privileged @mount @debug @keyring",
                  "NoNewPrivileges=yes", "CapabilityBoundingSet=", "LimitCORE=1", "LimitMSGQUEUE=0", f"LimitFSIZE={2 * self.limit}", "TasksMax=256", "CPUQuota=200%",
                  f"MemoryMax={self.memory}", "MemorySwapMax=0", "OOMPolicy=kill", f"RuntimeMaxSec={self.seconds}", "TimeoutStopSec=2",
-                 f"RootDirectory={self.root.name}", "MountAPIVFS=yes", "TemporaryFileSystem=/work:size=512M,mode=1777",
+                 f"RootDirectory={self.root.name}", "MountAPIVFS=yes", "TemporaryFileSystem=/work:size=512M,mode=1777 /dev/shm:size=64M,mode=1777",
                  "WorkingDirectory=/work", "BindReadOnlyPaths=/usr /lib -/lib64 /bin " + " ".join(binds)]
         unit = f"eval-check-{secrets.token_hex(8)}.service"
         command = self.sudo + ["systemd-run", "--quiet", "--wait", "--pipe", "--expand-environment=no", f"--unit={unit}", "--service-type=exec"]
