@@ -28,7 +28,7 @@ parameterized so realistic mutants are kernel-refuted against the exact same sta
    every orthogonal feature (`⟨v, u⟩ = 0`) completely invariant for all `alpha`.
 6. `SteeringRowsIndependent`: in a step shared by several chats, a row depends only on its own
    activation and its own chat's strength, and a row of strength `0` is the base activation
-   whatever the strengths of the other rows are.
+   whatever the strengths of the other rows are; a row of strength `1` is orthogonal to `u`.
 -/
 
 namespace LeanInfer.Contracts
@@ -141,6 +141,9 @@ def SteeringRowsIndependent
   -- 2. A row of strength `0` is the base activation
   (∀ (M n : Nat) (normSq : Int) (alpha : Fin M → Int) (x : Fin M → Fin n → Int)
       (u : Fin n → Int) (m : Fin M) (i : Fin n),
-    alpha m = 0 → steer M n normSq alpha x u m i = normSq * x m i)
+    alpha m = 0 → steer M n normSq alpha x u m i = normSq * x m i) ∧
+  -- 3. A row of strength `1` has no component left along `u`
+  (∀ (M n : Nat) (alpha : Fin M → Int) (x : Fin M → Fin n → Int) (u : Fin n → Int) (m : Fin M),
+    alpha m = 1 → intVecDot n (steer M n (intVecDot n u u) alpha x u m) u = 0)
 
 end LeanInfer.Contracts

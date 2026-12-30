@@ -137,7 +137,7 @@ typedef struct {
     Dev mtp_ik;                   // [num_slots_alloc, maxpos, 128] U8
     Dev mtp_iks;                  // [num_slots_alloc, maxpos] U8
 
-    // Dynamic activation workspace (sized for M5_CHUNK = 256 tokens)
+    // Dynamic activation workspace (sized for M5_CHUNK tokens)
     Dev d_tokens;                 // I32[M5_CHUNK]
     Dev d_pos;                    // M5SlotPosH[M5_CHUNK]
     Dev d_alpha;                  // F32[M5_CHUNK], steering strength of each row
@@ -191,7 +191,7 @@ typedef struct {
     M5SlotPosH *h_pos;
     int32_t *h_out_tok;
     float   *h_out_prob;
-    float    cur_alpha[M5_CHUNK]; // host copy of d_alpha
+    float   *h_alpha;             // host copy of d_alpha
     float    alpha;               // strength of the main session
 
     // Session tracking
@@ -277,17 +277,16 @@ static inline float m5_alpha(uint32_t alpha_bits) {
     return a > 0.0f ? (a < 1.0f ? a : 1.0f) : 0.0f;
 }
 
-// Uploads the strengths of rows `0..M-1`; the copy from pageable memory is staged before the call returns.
-static inline void m5_sync_alpha(LinferMistral5 *r, const float *row, int M) {
-    if (!memcmp(r->cur_alpha, row, (size_t)M * 4)) return;
-    memcpy(r->cur_alpha, row, (size_t)M * 4);
-    M5C(cuMemcpyHtoDAsync_v2(r->d_alpha, r->cur_alpha, (size_t)M * 4, r->s));
-}
-
-static inline void m5_sync_alpha_all(LinferMistral5 *r, float a) {
-    float row[M5_CHUNK];
-    for (int m = 0; m < M5_CHUNK; ++m) row[m] = a;
-    m5_sync_alpha(r, row, M5_CHUNK);
+// Strengths of rows `0..M-1`: one per row, or `all` for every row. `h_alpha` is pinned and equals `d_alpha` once the stream has run.
+// It may only change while the stream is idle; every step and every call of `between` leaves it idle.
+static inline void m5_sync_alpha(LinferMistral5 *r, const float *row, float all, int M) {
+    int same = 1;
+    for (int m = 0; m < M; ++m) {
+        const float a = row ? row[m] : all;
+        same &= r->h_alpha[m] == a;
+        r->h_alpha[m] = a;
+    }
+    if (!same) M5C(cuMemcpyHtoDAsync_v2(r->d_alpha, r->h_alpha, (size_t)M * 4, r->s));
 }
 
 static inline int m5_graph_replay(LinferMistral5 *r, int kind, int M, int *recording) {
@@ -977,14 +976,15 @@ static inline int linfer_m5_open(LinferMistral5 **out, const char *model_path) {
     r->d_mtp_part_s  = m5_alloc(r, (size_t)M5_CHATS * M5_SHORT_PART * 4);
 
     void *h_stage = NULL;
-    size_t h_sz = M5_CHUNK * 4 + M5_CHUNK * sizeof(M5SlotPosH) + M5_CHUNK * 4 + M5_CHUNK * 4;
+    size_t h_sz = M5_CHUNK * 4 + M5_CHUNK * sizeof(M5SlotPosH) + M5_CHUNK * 4 + M5_CHUNK * 4 + M5_CHUNK * 4;
     M5C(cuMemHostAlloc(&h_stage, h_sz, 0));
     if (!r->err[0] && h_stage) {
         uint8_t *p = (uint8_t *)h_stage;
         r->h_tok      = (int32_t *)p; p += M5_CHUNK * 4;
         r->h_pos      = (M5SlotPosH *)p; p += M5_CHUNK * sizeof(M5SlotPosH);
         r->h_out_tok  = (int32_t *)p; p += M5_CHUNK * 4;
-        r->h_out_prob = (float *)p;
+        r->h_out_prob = (float *)p; p += M5_CHUNK * 4;
+        r->h_alpha    = memset(p, 0, M5_CHUNK * 4);
     }
 
     return m5_leave(r);
@@ -1036,7 +1036,7 @@ static inline int linfer_m5_prefill_ext(LinferMistral5 *r, const int32_t *tok, i
 
     for (int p = 0; p < n; p += M5_CHUNK) {
         int M = (n - p < M5_CHUNK) ? (n - p) : M5_CHUNK;
-        m5_sync_alpha_all(r, r->alpha); // chats may have stepped since the last chunk
+        m5_sync_alpha(r, NULL, r->alpha, M); // chats may have stepped since the last chunk
         int is_tail = (p + M == n);
         m5_stage_seq(r, tok + p, p, M, 0);
         memcpy(r->hist + p, tok + p, (size_t)M * 4);
@@ -1376,7 +1376,7 @@ static inline int linfer_m5_verify(LinferMistral5 *r, const int32_t *tok, int n,
     if (n < 1 || n > M5_STEP) return EINVAL;
     if (m5_enter(r)) return EIO;
     if (!m5_tokens_ok(r, tok, n)) return m5_refuse(r);
-    m5_sync_alpha_all(r, r->alpha);
+    m5_sync_alpha(r, NULL, r->alpha, n);
 
     int pos = r->len;
     m5_stage_seq(r, tok, pos, n, 0);
@@ -1647,7 +1647,7 @@ static inline int linfer_m5_shared(LinferMistral5 *r, int n, RAsk *a) {
         r->bad = "parallel verify batch exceeds snapshot capacity";
         return m5_refuse(r);
     }
-    m5_sync_alpha(r, row, M);
+    m5_sync_alpha(r, row, 0.0f, M);
     M5C(cuMemcpyHtoDAsync_v2(r->d_tokens, r->h_tok, (size_t)M * 4, r->s));
     M5C(cuMemcpyHtoDAsync_v2(r->d_pos, r->h_pos, (size_t)M * sizeof(M5SlotPosH), r->s));
 

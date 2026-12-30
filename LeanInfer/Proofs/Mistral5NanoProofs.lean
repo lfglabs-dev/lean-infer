@@ -279,11 +279,14 @@ theorem reversibleOrthogonalProjectionSound_holds :
     simp [projectOutDirectionScaled, hOrth]
 
 theorem steeringRowsIndependent_holds : SteeringRowsIndependent projectOutRows := by
-  refine ⟨?_, ?_⟩
+  refine ⟨?_, ?_, ?_⟩
   · intro M n normSq alpha beta x y u m hAlpha hRow
     simp only [projectOutRows, hAlpha, hRow]
   · intro M n normSq alpha x u m i h
     simp [projectOutRows, projectOutDirectionScaled, h]
+  · intro M n alpha x u m h
+    simp only [projectOutRows, h]
+    exact reversibleOrthogonalProjectionSound_holds.2.1 n (x m) u
 
 /-! ## 7. Two-Sided Mutant Refutations -/
 
@@ -379,8 +382,19 @@ def sharedAlphaMutant (M n : Nat) (normSq : Int) (alpha : Fin M → Int) (x : Fi
 
 theorem sharedAlphaMutant_not_rowsIndependent : ¬ SteeringRowsIndependent sharedAlphaMutant := by
   intro h
-  have h0 := h.2 2 1 1 (fun m => if m.val = 0 then 0 else 1) (fun _ _ => 1) (fun _ => 1)
+  have h0 := h.2.1 2 1 1 (fun m => if m.val = 0 then 0 else 1) (fun _ _ => 1) (fun _ => 1)
     ⟨0, by decide⟩ ⟨0, by decide⟩ rfl
+  revert h0
+  decide
+
+/-- Mutant 7: Never steers, whatever the strength is. -/
+def neverSteersMutant (M n : Nat) (normSq : Int) (_alpha : Fin M → Int) (x : Fin M → Fin n → Int)
+    (_u : Fin n → Int) : Fin M → Fin n → Int :=
+  fun m i => normSq * x m i
+
+theorem neverSteersMutant_not_rowsIndependent : ¬ SteeringRowsIndependent neverSteersMutant := by
+  intro h
+  have h0 := h.2.2 1 1 (fun _ => 1) (fun _ _ => 1) (fun _ => 1) ⟨0, by decide⟩ rfl
   revert h0
   decide
 

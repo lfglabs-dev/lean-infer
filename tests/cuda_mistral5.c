@@ -13,8 +13,15 @@ static float device[M5_CHUNK], want[M5_CHUNK]; /* what the kernels read, and wha
 static int rows, launches, inner;
 static void same(int M) { CHECK(M == rows); for (int m = 0; m < M; ++m) CHECK(device[m] == want[m]); ++launches; }
 static void expect(int M, float a) { rows = M; for (int m = 0; m < M; ++m) want[m] = a; }
-static int ok(void) { return 0; }
-static int upload(Dev to, const void *from, size_t n) {
+#define X(name, args) static int ok_##name args { return 0; }
+RDRIVER(X)
+#undef X
+static int ok_event(void *a, void *b) { (void)a; (void)b; return 0; }
+static int ok_wait(void *a, void *b, unsigned c) { (void)a; (void)b; (void)c; return 0; }
+static int broken;
+static int upload(Dev to, const void *from, size_t n, void *s) {
+    (void)s;
+    if (broken && to == r->d_alpha) return 1;
     if (to >= r->d_alpha && to < r->d_alpha + sizeof device) memcpy((char *)device + (to - r->d_alpha), from, n);
     return 0;
 }
@@ -49,18 +56,17 @@ static void between(void *arg) { (void)arg; const int M = rows; step(1, (int[]){
 static int host(void) {
     enum { MAXPOS = 3 * M5_CHUNK };
     r = calloc(1, sizeof *r); CHECK(r);
-#define X(name, args) *(void **)&r->name = (void *)ok;
+#define X(name, args) r->name = ok_##name;
     RDRIVER(X)
 #undef X
-    *(void **)&r->cuEventRecord = (void *)ok; *(void **)&r->cuStreamWaitEvent = (void *)ok;
-    *(void **)&r->cuMemcpyHtoDAsync_v2 = (void *)upload; *(void **)&r->cuLaunchKernel = (void *)launch;
-    *(void **)&r->cuGraphLaunch = (void *)replay; *(void **)&r->cuGraphInstantiateWithFlags = (void *)instantiate;
+    r->cuEventRecord = ok_event; r->cuStreamWaitEvent = ok_wait;
+    r->cuMemcpyHtoDAsync_v2 = upload; r->cuLaunchKernel = launch; r->cuGraphLaunch = replay; r->cuGraphInstantiateWithFlags = instantiate;
     for (int i = 0; i < M5K_COUNT; ++i) r->k[i] = (char *)r + i + 1;
     r->G = 1ull << 40; r->d_alpha = 1ull << 41; r->d_streams = 1ull << 42; r->maxpos = MAXPOS; r->chats = 8; r->num_slots_alloc = 9; r->par_cn_width = 4;
     r->score_rows_cap = 64;
     r->hist = calloc(MAXPOS + M5_STEP, 4); r->h_tok = calloc(M5_CHUNK, 4); r->h_pos = calloc(M5_CHUNK, sizeof *r->h_pos);
-    r->h_out_tok = calloc(M5_CHUNK, 4); r->h_out_prob = malloc(M5_CHUNK * 4); int32_t *prompt = calloc(MAXPOS, 4), next[M5_STEP];
-    CHECK(r->hist && r->h_tok && r->h_pos && r->h_out_tok && r->h_out_prob && prompt);
+    r->h_out_tok = calloc(M5_CHUNK, 4); r->h_alpha = calloc(M5_CHUNK, 4); r->h_out_prob = malloc(M5_CHUNK * 4); int32_t *prompt = calloc(MAXPOS, 4), next[M5_STEP];
+    CHECK(r->hist && r->h_tok && r->h_pos && r->h_out_tok && r->h_alpha && r->h_out_prob && prompt);
     for (int i = 0; i < M5_CHUNK; ++i) r->h_out_prob[i] = 0.9f;
 
     /* strengths outside [0, 1] never reach the kernel */
@@ -91,6 +97,21 @@ static int host(void) {
         step(2, (int[]){ 0, 1 }, (float[]){ waiting, opened }, 3);
     }
     CHECK(inner == 2);
+    /* an image prompt with sampled decoding, while a chat of the other strength steps */
+    for (int k = 0; k < 2; ++k) {
+        static float logits[LMN5_VOCAB]; opened = 1.f - k; waiting = 0.f;
+        CHECK(!linfer_m5_drop(r, 0)); expect(9, waiting); CHECK(!linfer_m5_prefill(r, prompt, 9, 0, bits(waiting), next) && !linfer_m5_move(r, 0));
+        expect(M5_CHUNK, opened); r->between = k ? NULL : between;
+        CHECK(!linfer_m5_prefill_ext(r, prompt, 2 * M5_CHUNK, 1ull << 43, prompt, 0, bits(opened), next));
+        for (int i = 0; i < 3; ++i) {
+            step(1, (int[]){ 0 }, &waiting, 1); expect(1, opened);
+            CHECK(!linfer_m5_verify(r, prompt, 1, next, logits) && !linfer_m5_accept(r, 1));
+        }
+    }
+    /* a failed upload ends the session: no later step runs with strengths the kernels did not get */
+    broken = 1; const int before = launches;
+    CHECK(linfer_m5_prefill(r, prompt, 5, 0, bits(0.75f), next) == EIO); broken = 0;
+    CHECK(linfer_m5_prefill(r, prompt, 5, 0, bits(0.75f), next) == EIO && launches == before);
     printf("%d launches and replays, every row with the strength of its own chat\n", launches);
     return 0;
 }
