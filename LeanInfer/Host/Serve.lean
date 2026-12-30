@@ -553,7 +553,7 @@ def parseSamplingParamsJson (body : String) : Qwen4Runtime.SamplingParams :=
     presencePenalty  := pres
     frequencyPenalty := freq
     seed             := seedNat.toUInt64
-    refusalAlpha     := alpha }
+    refusalAlpha     := if alpha > 0.0 then (if alpha < 1.0 then alpha else 1.0) else 0.0 }
 
 /-- Tokens requested for one loopback completion (capped at 32). -/
 def requestedTokens (body : String) : Nat :=

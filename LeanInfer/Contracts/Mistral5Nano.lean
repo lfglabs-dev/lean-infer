@@ -26,6 +26,9 @@ parameterized so realistic mutants are kernel-refuted against the exact same sta
    `projectOutDirectionScaled` recovers the immutable base vector identically at `alpha = 0`,
    annihilates the target direction (`⟨P(x), u⟩ = 0`) at `alpha = 1` (`normSq = ⟨u, u⟩`), and leaves
    every orthogonal feature (`⟨v, u⟩ = 0`) completely invariant for all `alpha`.
+6. `SteeringRowsIndependent`: in a step shared by several chats, a row depends only on its own
+   activation and its own chat's strength, and a row of strength `0` is the base activation
+   whatever the strengths of the other rows are.
 -/
 
 namespace LeanInfer.Contracts
@@ -126,5 +129,18 @@ def ReversibleOrthogonalProjectionSound
   -- 3. Zero collateral perturbation on every vector orthogonal to `u` (`⟨v, u⟩ = 0`) for any `alpha`
   (∀ (n : Nat) (normSq alpha : Int) (v u : Fin n → Int),
     intVecDot n v u = 0 → ∀ i : Fin n, proj n normSq alpha v u i = normSq * v i)
+
+/-- Contract 6: Chats of different strengths can share one step (`alpha m` belongs to row `m`). -/
+def SteeringRowsIndependent
+    (steer : (M n : Nat) → Int → (Fin M → Int) → (Fin M → Fin n → Int) → (Fin n → Int) →
+      Fin M → Fin n → Int) : Prop :=
+  -- 1. Other rows have no influence, neither through their activations nor through their strengths
+  (∀ (M n : Nat) (normSq : Int) (alpha beta : Fin M → Int) (x y : Fin M → Fin n → Int)
+      (u : Fin n → Int) (m : Fin M),
+    alpha m = beta m → x m = y m → steer M n normSq alpha x u m = steer M n normSq beta y u m) ∧
+  -- 2. A row of strength `0` is the base activation
+  (∀ (M n : Nat) (normSq : Int) (alpha : Fin M → Int) (x : Fin M → Fin n → Int)
+      (u : Fin n → Int) (m : Fin M) (i : Fin n),
+    alpha m = 0 → steer M n normSq alpha x u m i = normSq * x m i)
 
 end LeanInfer.Contracts

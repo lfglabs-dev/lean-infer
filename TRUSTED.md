@@ -74,7 +74,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 4181 lines, fnv1a64=0x8498b50aaf19d258
+`c/linfer_host_shim.c`, 4177 lines, fnv1a64=0xdaab376879933ed4
 `c/linfer_backend.h`, 150 lines, fnv1a64=0x89babca6ff1ccf2e
 `c/linfer_backend_cpu.h`, 28 lines, fnv1a64=0x85bf43c0c8f8b916
 `c/linfer_backend_cdsp.h`, 30 lines, fnv1a64=0xf96c68f0c1e0ac3f
@@ -308,7 +308,7 @@ addressing. PTX compilation alone leaves GPU execution and parity unverified.
 ## Optional Linux CUDA driver adapter
 
 `cuda/driver.h`, 239 lines, fnv1a64=0x840bcce2ec4f7702
-`cuda/embed.py`, 90 lines, fnv1a64=0x0c254589c09f0fdf
+`cuda/embed.py`, 90 lines, fnv1a64=0xe1a0949c5eb5cb06
 `tests/cuda_driver.c`, 207 lines, fnv1a64=0x55342fb95f3f9520
 
 The driver adapter is excluded unless `LINFER_ENABLE_CUDA` is defined. The
@@ -343,8 +343,8 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `cuda/resident.cu`, 1883 lines, fnv1a64=0x6e97a77f778a18e8
 `cuda/resident.h`, 1321 lines, fnv1a64=0x5bc21e2d58e02628
 `cuda/mistral5_format.h`, 151 lines, fnv1a64=0x07fbe52d53e664a3
-`cuda/mistral5_cuda.cu`, 3246 lines, fnv1a64=0x4a072b70382aa017
-`cuda/mistral5_cuda.h`, 1709 lines, fnv1a64=0x4275b25daa457fc7
+`cuda/mistral5_cuda.cu`, 3246 lines, fnv1a64=0xb0c3dd987ecedee6
+`cuda/mistral5_cuda.h`, 1724 lines, fnv1a64=0x5886071395637420
 `cuda/cohere_asr.cu`, 1015 lines, fnv1a64=0x1f99f0b0dba37733
 `cuda/cohere_asr.h`, 2035 lines, fnv1a64=0x493aedcd16d7d45c
 `cuda/qwen35_ocr.cu`, 1616 lines, fnv1a64=0xf5897f5465f4192e
@@ -357,6 +357,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `tests/cuda_attention.c`, 41 lines, fnv1a64=0xb465abd81ae62525
 `tests/cuda_experts.c`, 101 lines, fnv1a64=0xcf7d35bb40ab8282
 `tests/cuda_parallel.c`, 83 lines, fnv1a64=0x02329b88ba79db48
+`tests/cuda_mistral5.c`, 134 lines, fnv1a64=0x2780e1bab27963f0
 
 Excluded unless `LINFER_ENABLE_CUDA` is defined, and idle unless
 `LINFER_CUDA_RESIDENT=1`. Trust the kernels, Clang NVPTX, the driver JIT and the

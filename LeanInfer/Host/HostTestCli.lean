@@ -468,6 +468,10 @@ def tokenizerChecks : IO (Array Bool) := do
       parsedAssist.reasoning? == some "a" && parsedAssist.content == "ab" &&
       parsedAssist.toolCalls == [("ab", "{}")] &&
       (spParsed.minP - 0.15).abs < 1.0e-6 && (spParsed.refusalAlpha - 1.0).abs < 1.0e-6 &&
+      ([("mistral-5-nano", "", 0.0), ("mistral-5-nano", ",\"adaptation_alpha\":0.5", 0.5),
+        ("mistral-5-nano-derisked", ",\"adaptation_alpha\":0", 0.0), ("mistral-5-nano", ",\"adaptation_alpha\":40", 1.0),
+        ("mistral-5-nano-derisked", ",\"adaptation_alpha\":-3", 0.0)].all fun (model, extra, want) =>
+          (parseSamplingParamsJson ("{\"model\":\"" ++ model ++ "\"" ++ extra ++ "}")).refusalAlpha == want) &&
       pickedMinP == 0 &&
       (mHealth.splitOn "\"model\":\"mistral-5-nano\"").length > 1))
 

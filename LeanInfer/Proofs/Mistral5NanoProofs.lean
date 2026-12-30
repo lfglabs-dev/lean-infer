@@ -278,6 +278,13 @@ theorem reversibleOrthogonalProjectionSound_holds :
   · intro n normSq alpha v u hOrth i
     simp [projectOutDirectionScaled, hOrth]
 
+theorem steeringRowsIndependent_holds : SteeringRowsIndependent projectOutRows := by
+  refine ⟨?_, ?_⟩
+  · intro M n normSq alpha beta x y u m hAlpha hRow
+    simp only [projectOutRows, hAlpha, hRow]
+  · intro M n normSq alpha x u m i h
+    simp [projectOutRows, projectOutDirectionScaled, h]
+
 /-! ## 7. Two-Sided Mutant Refutations -/
 
 /-- Mutant 1: Accept `0xFF` (`255`) NaN scale byte in OCP `UE8M0`. -/
@@ -361,6 +368,19 @@ theorem alwaysActiveAlphaMutant_not_projectionSound :
   let x : Fin 1 → Int := fun _ => 1
   let u : Fin 1 → Int := fun _ => 1
   have h0 := h.1 1 1 x u ⟨0, by decide⟩
+  revert h0
+  decide
+
+/-- Mutant 6: One strength for the whole step (that of the last row, as with a value shared by all chats). -/
+def sharedAlphaMutant (M n : Nat) (normSq : Int) (alpha : Fin M → Int) (x : Fin M → Fin n → Int)
+    (u : Fin n → Int) : Fin M → Fin n → Int :=
+  fun m => projectOutDirectionScaled n normSq
+    (alpha ⟨M - 1, Nat.sub_lt (Nat.lt_of_le_of_lt (Nat.zero_le _) m.isLt) Nat.one_pos⟩) (x m) u
+
+theorem sharedAlphaMutant_not_rowsIndependent : ¬ SteeringRowsIndependent sharedAlphaMutant := by
+  intro h
+  have h0 := h.2 2 1 1 (fun m => if m.val = 0 then 0 else 1) (fun _ _ => 1) (fun _ => 1)
+    ⟨0, by decide⟩ ⟨0, by decide⟩ rfl
   revert h0
   decide
 

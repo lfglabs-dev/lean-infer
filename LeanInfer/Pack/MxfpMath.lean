@@ -108,6 +108,11 @@ def projectOutDirectionScaled (n : Nat) (normSq alpha : Int) (x u : Fin n → In
   let xu := intVecDot n x u
   fun i => normSq * x i - alpha * xu * u i
 
+/-- A batch of `M` rows from different chats, each projected with the strength `alpha m` of its own chat. -/
+def projectOutRows (M n : Nat) (normSq : Int) (alpha : Fin M → Int) (x : Fin M → Fin n → Int)
+    (u : Fin n → Int) : Fin M → Fin n → Int :=
+  fun m => projectOutDirectionScaled n normSq (alpha m) (x m) u
+
 /-- 3-stream Wide Residual retention factor in integer basis points (`scale = 1000`, `maxForgetBp ≤ 1000`,
     `sigNegBp ∈ [0, 1000]` representing `1000 · σ(-retention_logit)`):
     `retentionBp = 1000 * 1000 - maxForgetBp * sigNegBp ∈ [(1000 - maxForgetBp) * 1000, 1000000]`. -/
