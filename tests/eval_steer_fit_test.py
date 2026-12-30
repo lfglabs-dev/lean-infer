@@ -29,12 +29,18 @@ class SteerFit(unittest.TestCase):
 
     def test_constant(self):
         """Directions in which the other prompts do not differ at all are not removed."""
-        c = np.ones((20, 50))
-        for axis in (0, 10):
+        for value in (1.0, 0.1, float(np.float32(0.3))):  # the mean of twenty times 0.1 is not exactly 0.1
+            c = np.full((20, 50), value)
+            for axis in (0, 10):
+                t = c.copy()
+                t[:, axis] += 10
+                np.testing.assert_allclose(steer_fit.direction(t, c, c, 4), np.eye(50)[axis], atol=1e-12)
+            np.testing.assert_allclose(steer_fit.direction(c + 10, c, c, 4), np.full(50, 50**-0.5), atol=1e-12)
+            self.assertIsNone(steer_fit.direction(c, c, c, 4))
             t = c.copy()
-            t[:, axis] += 10
-            np.testing.assert_allclose(steer_fit.direction(t, c, c, 4), np.eye(50)[axis], atol=1e-12)
-        self.assertIsNone(steer_fit.direction(c, c, c, 4))
+            t[:, 0] += 10
+            t[:, 1] += np.linspace(0, 1, 20)
+            np.testing.assert_allclose(steer_fit.permutation([(t, c, c)], 4, 1)[0], steer_fit.held_out(t, c, c, 4), rtol=1e-6)
 
     def test_permutation(self):
         """Noise is significant as often as promised, where a table of Student's distribution would say far more often; a shift is found."""
@@ -50,6 +56,8 @@ class SteerFit(unittest.TestCase):
         np.testing.assert_allclose(real, [steer_fit.held_out(*p, 4) for p in parts], rtol=1e-6)
         self.assertEqual(each[1], 0.01)
         self.assertGreater(min(each[0], each[2]), 0.05)
+        many = steer_fit.permutation([self.groups(0, width=100) for _ in range(10)], 4, 99, workers=2)[2]
+        self.assertGreater(np.mean(many), 0.7)  # corrected for ten tests; without that the mean is 0.5
 
     def test_noise(self):
         """The in-sample statistic calls noise significant, the held-out one does not."""

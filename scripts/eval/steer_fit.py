@@ -21,7 +21,7 @@ def direction(target, contrast, anchor, rank):
         return None  # the block has no such sublayer
     keep = np.vstack([contrast, anchor])
     _, sizes, basis = np.linalg.svd(keep - keep.mean(axis=0), full_matrices=False)
-    basis = basis[:min(rank, int(np.sum(sizes > 1e-10 * max(sizes[0], 1e-300))))]  # beyond the rank of the data they are arbitrary
+    basis = basis[:min(rank, int(np.sum(sizes > 1e-10 * np.linalg.norm(keep))))]  # smaller ones are rounding errors
     raw = (target - contrast).mean(axis=0)
     rest = raw - basis.T @ (basis @ raw)
     size = np.linalg.norm(rest)
@@ -67,8 +67,12 @@ def permutation(parts, rank, runs, seed=1, workers=1):
         x = np.linalg.qr(np.vstack([t, c, a]).T, mode="r").T
         small.append((x[:len(t)], x[len(t):2 * len(t)], x[2 * len(t):]))
     real = np.array([held_out(*p, rank) for p in small])
-    with Pool(workers) as pool:
-        null = np.array(pool.map(swapped, [(small, rank, (seed, i)) for i in range(runs)]))
+    jobs = [(small, rank, (seed, i)) for i in range(runs)]
+    if workers > 1:
+        with Pool(workers) as pool:
+            null = np.array(pool.map(swapped, jobs))
+    else:
+        null = np.array([swapped(j) for j in jobs])
     median = (1 + np.sum(np.median(null, axis=1) >= np.median(real))) / (1 + runs)
     return real, float(median), (1 + np.sum(null.max(axis=1)[:, None] >= real, axis=0)) / (1 + runs)
 

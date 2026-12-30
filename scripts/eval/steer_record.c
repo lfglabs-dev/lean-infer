@@ -62,7 +62,7 @@ static int sr_all(LinferMistral5 *r, FILE *in, FILE *out) {
         if (rc) { fprintf(stderr, "prompt %d failed (%d)\n", prompts + 1, rc); goto bad; }
         if (fwrite(sr.out, sizeof sr.out, 1, out) != 1) { perror("writing"); goto bad; }
     }
-    if (ferror(in) || fflush(out)) { perror("reading or writing"); goto bad; }
+    if (!feof(in) || ferror(in) || fflush(out)) { perror("reading or writing"); goto bad; }
     free(line);
     return prompts;
 bad:

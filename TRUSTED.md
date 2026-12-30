@@ -368,7 +368,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `tests/cuda_experts.c`, 101 lines, fnv1a64=0xcf7d35bb40ab8282
 `tests/cuda_parallel.c`, 83 lines, fnv1a64=0x02329b88ba79db48
 `tests/cuda_mistral5.c`, 206 lines, fnv1a64=0x4c0830535185e737
-`scripts/eval/steer_record.c`, 88 lines, fnv1a64=0xb44d1a10761cfdd7
+`scripts/eval/steer_record.c`, 88 lines, fnv1a64=0x8fcfb82d1de5db0a
 
 Excluded unless `LINFER_ENABLE_CUDA` is defined, and idle unless
 `LINFER_CUDA_RESIDENT=1`. Trust the kernels, Clang NVPTX, the driver JIT and the
