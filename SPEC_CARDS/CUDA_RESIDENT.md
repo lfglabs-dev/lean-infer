@@ -49,10 +49,11 @@ The next request of a conversation begins with the text of the one before. The s
 its state (caches, recurrent state, last convolution inputs, the drafter's cache) at two places of a prompt:
 at the last whole chunk that ends at least 16 tokens before the end, and where the prompt leaves
 an earlier one, for example after a shared system prompt. A later prompt that begins with exactly the same
-tokens loads the longest such state and runs only the rest.
+tokens, and one more after them, loads the longest such state and runs only the rest.
 
 - **Same bits.** A kept state ends on a multiple of 128 tokens, so the rest of the prompt runs in the same chunks,
   with the same kernels, as without it. States are copies. Tokens are compared one by one, not by a hash.
+  The one token more is needed because the drafter's last entry is made from it.
 - **Memory.** A state takes about 66 MB plus 11 KB per token. At most 16 are kept, and at most `LINFER_REUSE_MIB` MiB
   in all (default 1024; 0 keeps none). The least recently used one goes first. If the device has no memory left, nothing is kept.
 - **Not used** for prompts with images, with the DFlash drafter (without `--parallel`), or if the request says `"cache_prompt": false`.

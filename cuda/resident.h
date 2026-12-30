@@ -99,7 +99,7 @@ typedef struct {
 } RDFlash;
 
 enum { RKEPT = 16, RKEPT_MIN = 2 * RCHUNK, RKEPT_TAIL = 16 }; // RKEPT_TAIL: the end of a prompt opens the answer and differs in the next one, so it is not kept
-typedef struct { Dev d; int32_t *tok; int n, mtp; uint64_t bytes, used; } RKept; // the session's state after the first n tokens of a prompt, a multiple of RCHUNK; mtp: with the drafter's cache. d: 0 if free
+typedef struct { Dev d; int32_t *tok; int n, mtp; uint64_t bytes, used; } RKept; // the session's state after the first n tokens of a prompt, a multiple of RCHUNK. tok: n + 1 tokens, as the drafter's last entry depends on the next one. mtp: with the drafter's cache. d: 0 if free
 
 typedef struct LinferResident {
     void *lib, *ctx, *mod, *s, *k[RK_COUNT], *gemm[4][6], *scan[4], *exact[4];
@@ -982,7 +982,7 @@ static inline uint64_t r_kept_copy(LinferResident *r, const RKept *k, int mode) 
     return at;
 }
 static inline void r_kept_free(LinferResident *r, RKept *k) { if (!k->d) return; RC(cuStreamSynchronize(r->s)); RC(cuMemFree_v2(k->d)); free(k->tok); *k = (RKept){ 0 }; }
-static inline void r_kept_save(LinferResident *r, const int32_t *tok, int mtp) { // keep the state at len; the least recently used make room. Without memory nothing is kept
+static inline void r_kept_save(LinferResident *r, const int32_t *tok, int mtp) { // keep the state at len, before the end of the prompt; the least recently used make room. Without memory nothing is kept
     RKept z = { .n = r->len, .mtp = mtp, .used = ++r->kept_clock }; z.bytes = r_kept_copy(r, &z, 0); if (z.bytes > r->kept_cap || r->err[0]) return;
     RKept *to;
     for (;;) {
@@ -991,17 +991,17 @@ static inline void r_kept_save(LinferResident *r, const int32_t *tok, int mtp) {
         if (to && sum <= r->kept_cap) break;
         r_kept_free(r, old); if (r->err[0]) return;
     }
-    if (!(z.tok = malloc(4 * (size_t)z.n))) return;
+    if (!(z.tok = malloc(4 * ((size_t)z.n + 1)))) return;
     if (r->cuMemAlloc_v2(&z.d, z.bytes)) { free(z.tok); return; }
-    memcpy(z.tok, tok, 4 * (size_t)z.n); *to = z; r_kept_copy(r, to, 1);
+    memcpy(z.tok, tok, 4 * ((size_t)z.n + 1)); *to = z; r_kept_copy(r, to, 1);
 }
-// The longest kept start of this prompt, NULL if none. `fork`: where the prompt leaves another kept one later than that, rounded down to a chunk; 0 if nowhere.
+// The longest kept start of this prompt that has the same next token, NULL if none. `fork`: the last such place that this prompt shares with another kept one, if later; otherwise 0.
 static inline RKept *r_kept_find(LinferResident *r, const int32_t *tok, int n, int mtp, int *fork) {
     RKept *best = NULL; *fork = 0;
     for (int i = 0; i < RKEPT; ++i) {
         RKept *k = r->kept + i; int same = 0; if (!k->d || (mtp && !k->mtp)) continue;
-        while (same < k->n && same < n - 1 && k->tok[same] == tok[same]) ++same;
-        if (same == k->n) { if (!best || k->n > best->n) best = k; } else if (same / RCHUNK * RCHUNK > *fork) *fork = same / RCHUNK * RCHUNK;
+        while (same <= k->n && same < n && k->tok[same] == tok[same]) ++same;
+        if (same > k->n) { if (!best || k->n > best->n) best = k; } else if (same && (same - 1) / RCHUNK * RCHUNK > *fork) *fork = (same - 1) / RCHUNK * RCHUNK;
     }
     if (best && *fork <= best->n) *fork = 0;
     return best;

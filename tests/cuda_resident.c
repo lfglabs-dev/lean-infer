@@ -209,6 +209,8 @@ __attribute__((unused)) static void reuse(int i8) {
     fresh_kept(); CHECK(!start(a, 655, 1, 1) && kept() == 1 && start(a, 655, 1, 2) == 512 && holds(512, 1, 1, 2));
     /* two prompts part at token 300: the third one starts there, and the kept state is that of the second one */
     fresh_kept(); b[690] = a[690]; b[300] = 9; CHECK(!start(a, 700, 1, 1) && !start(b, 700, 1, 2) && kept() == 3); b[300] = 8; CHECK(start(b, 1000, 1, 3) == 256 && holds(256, 1, 2, 3));
+    /* the drafter's last entry holds the next token: a prompt that differs in token 640 does not start there but one chunk earlier, next time */
+    fresh_kept(); b[300] = a[300]; b[640] = 9; CHECK(!start(a, 700, 1, 1) && !start(b, 700, 1, 2)); b[640] = 8; CHECK(start(b, 700, 1, 3) == 512 && holds(512, 1, 2, 3)); b[640] = a[640]; b[641] = 9; CHECK(start(b, 700, 1, 4) == 640 && holds(640, 1, 1, 4)); b[641] = a[641];
     /* past position 2,048 the convolution rows start over */
     fresh_kept(); CHECK(!start(a, 2600, 1, 1) && start(a, 2601, 1, 2) == 2560 && holds(2560, 1, 1, 2)); fresh_kept(); CHECK(!start(a, 2100, 1, 1) && start(a, 2101, 1, 2) == 2048 && holds(2048, 1, 1, 2));
     /* a state without the drafter's cache does not serve a prompt that drafts, the other way round it does */

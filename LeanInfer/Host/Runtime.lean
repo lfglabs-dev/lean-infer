@@ -1532,12 +1532,10 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
       lastTok != tekkenImgEndId.toNat
     let mut expPromptLen := promptIds.size
     let mut firstTok := 0
-    let mut reused := 0
     if canSplitLast then
       let prefixIds := promptIds.extract 0 (promptIds.size - 1)
       let pk ← residentPrefillMm (u32ArrayToByteArray (prefixIds.map (·.toUInt32))) imagesBlob whole
       expPromptLen := (pk >>> 32).toNat + 1
-      reused := (← residentReused 0).toNat
       let lastPromptTok := promptIds.back!.toUInt32
       let vOut ← residentVerify (u32ArrayToByteArray #[lastPromptTok]) 1
       residentAccept 1
@@ -1548,6 +1546,7 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
       let pk ← residentPrefillMm (u32ArrayToByteArray (promptIds.map (·.toUInt32))) imagesBlob whole
       expPromptLen := (pk >>> 32).toNat
       firstTok := pk.toUInt32.toNat
+    let reused := (← residentReused 0).toNat
     let t1 ← IO.monoMsNow
     let stats0 : RuntimeGenStats := {
       promptTokens := expPromptLen, emittedTokens := 0, prefillMs := t1 - t0, reusedTokens := reused
