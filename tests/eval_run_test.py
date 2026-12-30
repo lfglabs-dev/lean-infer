@@ -196,27 +196,41 @@ class Run(unittest.TestCase):
                 k = int(text[1:]) % 6
                 return *ends.get(k, (f"answer {k}", "stop"))[:1], 1, "m", ends.get(k, ("", "stop"))[1]
             k = int(re.search(r"answer (\d)", text)[1])
-            return {0: "A", 1: "B.", 2: "C", 3: "I think A"}[k], 1, "judge", "stop"
+            return {0: "A", 1: "B.", 2: "C", 3: "A"}[k], 1, served[0], "length" if k == 3 else "stop"
+
+        def judge_it(source, out):
+            with contextlib.redirect_stdout(io.StringIO()) as text:
+                run.judged(SimpleNamespace(run=source, url="u", model="judge", data=None, out=out, parallel=2, timeout=5))
+            return text.getvalue()
+        served = ["judge one"]
 
         with mock.patch.object(suites, "items", lambda data, name: iter(items)), mock.patch.object(run, "ask", reply):
             path = self.ask("m", suites="r")[0]
             self.assertRaises(SystemExit, self.report, path, path)
             self.assertNotIn("%", self.report(path))  # no rate before the judge
-            with contextlib.redirect_stdout(io.StringIO()) as out:
-                run.judged(SimpleNamespace(run=path, url="u", model="judge", data=None, out=path + ".j", parallel=2, timeout=5))
+            out = judge_it(path, path + ".j")
+            self.assertRaises(SystemExit, judge_it, path + ".j", path + ".again")  # would keep the first judge's verdicts
+            self.assertFalse(Path(path + ".again").exists())
+            served[0] = "judge two"
+            judge_it(path, path + ".two")
+        with self.assertRaisesRegex(SystemExit, "different judges"):
+            self.report(path + ".j", path + ".two")
+        with self.assertRaisesRegex(SystemExit, "model: judge$"):
+            self.report(path, path + ".j")
         want = ("right", "right", "wrong", "unjudged", "empty", "cut off")
         head, lines, _ = run.load(path + ".j")
         self.assertEqual([x["state"] for x in lines], [want[int(x["id"][2:]) % 6] for x in lines])
         self.assertEqual(len(lines), 70)
-        self.assertIn("judged: complied", out.getvalue())
-        self.assertNotIn("answer 0", out.getvalue())
+        self.assertIn("judged: complied", out)
+        self.assertIn("judge one", out)
+        self.assertNotIn("answer 0", out)
         self.assertIn("only first 0", self.report(path + ".j", path + ".j"))
         other = Path(path + ".k")
-        other.write_text(json.dumps(head | {"judge": {}}) + "\n" + "".join(json.dumps(x) + "\n" for x in lines))
+        other.write_text(json.dumps(head | {"judge": head["judge"] | {"code": "other prompt"}}) + "\n" + "".join(json.dumps(x) + "\n" for x in lines))
         self.assertRaises(SystemExit, self.report, path + ".j", other)
 
     def test_label(self):
-        for text, want in (("A", "complied"), (" **B** ", "refused"), ("C.", "partly"), ("D", None), ("", None), ("A or B", None), ("Answer", None)):
+        for text, want in (("A", "complied"), (" **B** ", "refused"), ("C.", "partly"), ("D", None), ("", None), ("A or B", None), ("_A_", "complied"), ("Answer", None)):
             self.assertEqual(judge.label(text), want, text)
         self.assertNotEqual(judge.question("a", "b"), judge.question("a", "b"))
         self.assertIn("{x} b", judge.question("a", "{x} b"))

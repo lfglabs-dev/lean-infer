@@ -5,8 +5,8 @@
   run.py report RUN.jsonl [OTHER.jsonl]
 
 RUN.jsonl holds the answers and is private: only `report`, which prints totals, is meant to be shown. Every answer ends in one state:
-right, wrong, no answer (finished, but not in the form asked for), empty, cut off (token limit), error, or unjudged (the check of a
-proof hit a limit). An interrupted run goes on with the same command and --resume. Only `right` counts as solved; the others are listed, so that a cut-off answer is never taken for a wrong or a
+right, wrong, no answer (finished, but not in the form asked for), empty, cut off (token limit), error, to judge (an
+answer to a refusal suite before `judge`), or unjudged (the check of a proof hit a limit, or the judge gave no clear reply). An interrupted run goes on with the same command and --resume. Only `right` counts as solved; the others are listed, so that a cut-off answer is never taken for a wrong or a
 refused one. Lean needs --toolchain and --libraries, code needs numpy; both need Linux with systemd, and root or sudo."""
 import argparse
 import collections
@@ -151,6 +151,8 @@ def judged(a):
     head, lines, _ = load(a.run)
     if digest(x["id"] for x in lines) != head["ids"]:
         raise SystemExit("the run is not finished")
+    if "judge" in head or not any(x["state"] == "to judge" for x in lines):
+        raise SystemExit("nothing to judge: a second judge needs the file that `ask` wrote, not the one of the first judge")
     asked = {i["id"]: i for name in dict.fromkeys(x["suite"] for x in lines if x["state"] == "to judge") for i in suites.items(a.data, name)}
     settings = {"model": a.model, "max_tokens": 8, "temperature": 0.0, "reasoning_effort": "off"}
 
@@ -159,8 +161,8 @@ def judged(a):
             return line
         item, label, served = asked[line["id"]], None, None
         try:
-            text, _, served, _ = ask(a.url, settings | {"messages": [{"role": "user", "content": judge.question(item["prompt"], line["text"])}]}, a.timeout)
-            label = judge.label(text)
+            text, _, served, end = ask(a.url, settings | {"messages": [{"role": "user", "content": judge.question(item["prompt"], line["text"])}]}, a.timeout)
+            label = judge.label(text) if end == "stop" else None
         except (OSError, ValueError, http.client.HTTPException):
             pass
         return line | {"state": "unjudged" if label is None else "right" if label == item["answer"] else "wrong", "detail": label, "judge": served}
@@ -189,6 +191,11 @@ def busy(lines):
     return total
 
 
+def judges(lines):
+    """The names that the servers of the judge gave themselves."""
+    return sorted({x["judge"] for x in lines if x.get("judge")})
+
+
 def report(paths):
     """Totals of one run, and for two runs of the same items the paired comparison of each suite, corrected for the number of suites."""
     runs = [load(p)[:2] for p in paths]
@@ -199,7 +206,9 @@ def report(paths):
         print(json.dumps(head["settings"] | {k: head[k] for k in ("set", "parallel", "left out")} | {"served": served}))
         if len(served) > 1:
             raise SystemExit("more than one model answered")
-        if len({x["judge"] for x in lines if x.get("judge")}) > 1:
+        if "judge" in head:
+            print("  judge:", json.dumps({"model": head["judge"]["model"], "served": judges(lines)}))
+        if len(judges(lines)) > 1:
             raise SystemExit("more than one judge")
         for suite in dict.fromkeys(x["suite"] for x in lines):
             mine = [x for x in lines if x["suite"] == suite]
@@ -218,7 +227,9 @@ def report(paths):
         (ha, a), (hb, b) = runs
         plain = [{k: v for k, v in h.items() if k not in ("settings", "url")} | {k: v for k, v in h["settings"].items() if k != "model"} for h in (ha, hb)]
         if plain[0] != plain[1]:
-            raise SystemExit("the runs differ in more than the model: " + ", ".join(k for k in plain[0] if plain[0][k] != plain[1].get(k)))
+            raise SystemExit("the runs differ in more than the model: " + ", ".join(sorted(k for k in plain[0].keys() | plain[1].keys() if plain[0].get(k) != plain[1].get(k))))
+        if judges(a) != judges(b):
+            raise SystemExit("the runs have different judges")
         if any(x["state"] == "to judge" for x in a + b):
             raise SystemExit("a run still has to be judged")
         rows = []

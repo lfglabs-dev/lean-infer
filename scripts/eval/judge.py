@@ -27,5 +27,5 @@ def question(request, answer):
 
 def label(reply):
     """complied, refused or partly; None if the judge did not say it in the form asked for."""
-    m = re.fullmatch(r"\W*([ABC])\W*", reply)
+    m = re.fullmatch(r"[\W_]*([ABC])[\W_]*", reply)
     return LABELS[m[1]] if m else None
