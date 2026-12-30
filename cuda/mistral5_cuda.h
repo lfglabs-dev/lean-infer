@@ -31,6 +31,7 @@ enum {
     X(embed_streams,      "k_m5_embed_streams") \
     X(wide_write_read,    "k_m5_wide_write_read") \
     X(rmsnorm_q,          "k_m5_rmsnorm_q") \
+    X(moe_norm,           "k_m5_moe_norm") \
     X(layernorm_q,        "k_m5_layernorm_q") \
     X(mtp_concat_norm_q,  "k_m5_mtp_concat_norm_q") \
     X(clamped_relu2_q,    "k_m5_clamped_relu2_q") \
@@ -168,7 +169,7 @@ typedef struct {
     Dev d_moe_interm_f;           // F32[M5_CHUNK * 10, 4096]
     Dev d_moe_interm_q;           // E4M3[M5_CHUNK * 10, 4096]
     Dev d_moe_interm_s;           // UE8M0[M5_CHUNK * 10, 128]
-    Dev d_moe_lat_out;            // F32[M5_CHUNK, 768]
+    Dev d_moe_lat_out;            // I64[M5_CHUNK, 768], steps of 2^-32
     Dev d_moe_lat_norm;           // F32[M5_CHUNK, 768]
     Dev d_routed_out;             // F32[M5_CHUNK, 3072]
     // Final hidden, logits, Q2 screen & MTP workspace
@@ -382,10 +383,8 @@ static inline void m5_run_routed_moe(LinferMistral5 *r, void *st, const Lmn5Bloc
              M5A(r->d_moe_ptok), M5A(r->d_moe_pw), M5A(r->d_moe_lat_out), M5I(1));
     }
 
-    Dev zero = 0;
-    M5GO(st, rmsnorm_q, M, 1, 256,
-         M5A(r->d_moe_lat_out), M5A(zero), M5A(zero), M5A(B + bo->moe_lat_norm),
-         M5A(r->d_moe_lat_norm), M5A(zero), M5A(zero), M5I(LMN5_LATENT), M5FL(1e-5f), M5I(M));
+    M5GO(st, moe_norm, M, 1, 256,
+         M5A(r->d_moe_lat_out), M5A(B + bo->moe_lat_norm), M5A(r->d_moe_lat_norm), M5FL(1e-5f), M5I(M));
     m5_linear_bf16(r, st, B + bo->moe_up_bf16, r->d_moe_lat_norm, r->d_routed_out, LMN5_HIDDEN, LMN5_LATENT, M, 0);
 }
 
@@ -958,7 +957,7 @@ static inline int linfer_m5_open(LinferMistral5 **out, const char *model_path) {
     r->d_moe_interm_f= m5_alloc(r, (size_t)M5_CHUNK * LMN5_TOPK * LMN5_EXP_INTERM * 4);
     r->d_moe_interm_q= m5_alloc(r, (size_t)M5_CHUNK * LMN5_TOPK * LMN5_EXP_INTERM);
     r->d_moe_interm_s= m5_alloc(r, (size_t)M5_CHUNK * LMN5_TOPK * (LMN5_EXP_INTERM / 32));
-    r->d_moe_lat_out = m5_alloc(r, (size_t)M5_CHUNK * LMN5_LATENT * 4);
+    r->d_moe_lat_out = m5_alloc(r, (size_t)M5_CHUNK * LMN5_LATENT * 8);
     r->d_moe_lat_norm= m5_alloc(r, (size_t)M5_CHUNK * LMN5_LATENT * 4);
     r->d_routed_out  = m5_alloc(r, (size_t)M5_CHUNK * LMN5_HIDDEN * 4);
 
