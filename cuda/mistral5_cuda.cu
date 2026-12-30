@@ -210,19 +210,20 @@ DEV float warp_max(float v) {
 }
 
 // Sums that several blocks add to are kept as integers in steps of 2^-32: a sum of floats would depend on which block comes first,
-// and with it the text. At most 16 values go into one sum (10 experts per token). A value that is not finite or not below 2^20 counts
-// as 2^26: whatever the others are, the sum then ends between 2^25 and 2^31, which from_fixed reads as NaN. Nothing wraps around.
+// and with it the text. Up to 128 values may go into one sum (at most 80 do: 10 experts per token, 8 blocks each). A value that is not
+// finite or not below 2^15 counts as 2^55. The others add less than 2^54 in size, so a sum with such a value lies between 2^54 and 2^63,
+// which from_fixed reads as NaN, and a sum without one lies below 2^54.
 DEV void add_fixed(int64_t *p, float v) {
     int64_t q;
     asm("cvt.rni.s64.f32 %0, %1;" : "=l"(q) : "f"(v * 4294967296.0f));
-    if (!(fabsf(v) < 1048576.0f)) q = 1ll << 58;
+    if (!(fabsf(v) < 32768.0f)) q = 1ll << 55;
     asm volatile("{ .reg .u64 g; cvta.to.global.u64 g, %0; red.global.add.u64 [g], %1; }" : : "l"(p), "l"(q) : "memory");
 }
 
 DEV float from_fixed(int64_t q) {
     float v;
     asm("cvt.rn.f32.s64 %0, %1;" : "=f"(v) : "l"(q));
-    return q > (1ll << 57) ? __builtin_nanf("") : v * 2.3283064365386963e-10f;
+    return q > (1ll << 54) ? __builtin_nanf("") : v * 2.3283064365386963e-10f;
 }
 
 // Bit i: whether `x` holds in lane i of this warp.

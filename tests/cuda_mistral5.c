@@ -222,15 +222,30 @@ static void sums(void) {
     memset(sc, 120, sizeof sc);
     for (int i = 0; i < T * 4096; ++i) in[i] = i % 7 ? 0.f : fabsf(rnd());
     Dev dw = room(sizeof w), ds = room(sizeof sc), di = room(sizeof in), zero = room(4), four = room(4), tok = room(16), pw = room(16), sum = room(sizeof none), out = room(sizeof got);
-    CHECK(!r->cuMemcpyHtoD_v2(dw, w, sizeof w) && !r->cuMemcpyHtoD_v2(ds, sc, sizeof sc) && !r->cuMemcpyHtoD_v2(di, in, sizeof in) && !r->cuMemcpyHtoD_v2(sum, none, sizeof none));
+    CHECK(!r->cuMemcpyHtoD_v2(dw, w, sizeof w) && !r->cuMemcpyHtoD_v2(ds, sc, sizeof sc) && !r->cuMemcpyHtoD_v2(di, in, sizeof in));
     CHECK(!r->cuMemcpyHtoD_v2(zero, &(int32_t){ 0 }, 4) && !r->cuMemcpyHtoD_v2(four, &(int32_t){ T }, 4) && !r->cuMemcpyHtoD_v2(tok, (int32_t[]){ 0, 1, 2, 3 }, 16));
-    CHECK(!r->cuMemcpyHtoD_v2(pw, (float[]){ NAN, -INFINITY, -1e30f, 0.1f }, 16));
-    for (int e = 0; e < LMN5_TOPK; ++e) RUN(moe_w2_sparse, 192, 8, 1, P(dw), P(ds), P(di), P(zero), P(zero), P(four), P(tok), P(pw), P(sum));
     float one[768]; for (int i = 0; i < 768; ++i) one[i] = 1.f;
-    Dev gain = room(sizeof one); CHECK(!r->cuMemcpyHtoD_v2(gain, one, sizeof one));
-    RUN(moe_norm, 256, T, 1, P(sum), P(gain), P(out), &(float){ 1e-5f }, &(int32_t){ T });
-    CHECK(!r->cuMemcpyDtoH_v2(got, out, sizeof got));
-    for (int i = 0; i < T * 768; ++i) CHECK(i < 3 * 768 ? isnan(got[i]) : isfinite(got[i]));
+    Dev gain = room(sizeof one), good = room(16); CHECK(!r->cuMemcpyHtoD_v2(gain, one, sizeof one));
+    /* 1 to 10 experts with a bad weight (8 blocks each add to every sum), the others with ordinary ones of either sign */
+    CHECK(!r->cuMemcpyHtoD_v2(pw, (float[]){ NAN, -INFINITY, -1e30f, 0.1f }, 16));
+    for (int bad = 1; bad <= LMN5_TOPK; ++bad) for (int sign = -1; sign < 2; sign += 2) {
+        CHECK(!r->cuMemcpyHtoD_v2(sum, none, sizeof none) && !r->cuMemcpyHtoD_v2(good, (float[]){ sign, sign * 100.f, sign * .5f, sign }, 16));
+        for (int e = 0; e < LMN5_TOPK; ++e) RUN(moe_w2_sparse, 192, 8, 1, P(dw), P(ds), P(di), P(zero), P(zero), P(four), P(tok), P(e < bad ? pw : good), P(sum));
+        RUN(moe_norm, 256, T, 1, P(sum), P(gain), P(out), &(float){ 1e-5f }, &(int32_t){ T });
+        CHECK(!r->cuMemcpyDtoH_v2(got, out, sizeof got));
+        for (int i = 0; i < T * 768; ++i) CHECK(i < 3 * 768 ? isnan(got[i]) : isfinite(got[i]));
+    }
+    /* the bounds themselves: 128 values, given as sums of integers */
+    const int64_t B = 1ll << 55, v = (1ll << 47) - (1 << 23); /* the largest float below 2^15 */
+    CHECK(128 * v < 1ll << 54 && B - 127 * v > 1ll << 54 && (INT64_MAX - 128 * B) > 0);
+    int64_t edge[768]; for (int i = 0; i < 768; ++i) edge[i] = i % 2 ? 128 * v : -128 * v;
+    for (int k = 0; k < 3; ++k) {
+        if (k) edge[5] = k == 1 ? B - 127 * v : 128 * B;
+        CHECK(!r->cuMemcpyHtoD_v2(sum, edge, sizeof edge));
+        RUN(moe_norm, 256, 1, 1, P(sum), P(gain), P(out), &(float){ 1e-5f }, &(int32_t){ 1 });
+        CHECK(!r->cuMemcpyDtoH_v2(got, out, sizeof edge / 2));
+        for (int i = 0; i < 768; ++i) CHECK(k ? isnan(got[i]) : isfinite(got[i]));
+    }
 }
 
 static int gpu(void) {
