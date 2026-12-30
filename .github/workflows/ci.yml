@@ -38,6 +38,7 @@ jobs:
           python3 -B cuda/embed.py .lake/build/cuda
           bash tests/cuda_moe.sh
           bash tests/cuda_resident.sh
+          bash tests/cuda_mistral5.sh
           sudo apt-get update && sudo apt-get install -y glslang-tools libvulkan-dev
           python3 -B vulkan/embed.py .lake/build/vulkan
           bash tests/vulkan_resident.sh

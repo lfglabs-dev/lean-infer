@@ -86,6 +86,7 @@ typedef struct {
 
 typedef struct {
     int used, pos, open, hid, snap_base;
+    float alpha; // steering strength of this chat, fixed by its prompt
     int32_t t[M5_STEP];
 } M5Chat;
 
@@ -136,10 +137,10 @@ typedef struct {
     Dev mtp_ik;                   // [num_slots_alloc, maxpos, 128] U8
     Dev mtp_iks;                  // [num_slots_alloc, maxpos] U8
 
-    // Dynamic activation workspace (sized for M5_CHUNK = 256 tokens)
+    // Dynamic activation workspace (sized for M5_CHUNK tokens)
     Dev d_tokens;                 // I32[M5_CHUNK]
     Dev d_pos;                    // M5SlotPosH[M5_CHUNK]
-    Dev d_alpha;                  // F32[1]
+    Dev d_alpha;                  // F32[M5_CHUNK], steering strength of each row
     Dev d_streams;                // F32[M5_CHUNK, 3, 3072]
     Dev d_norm1_f, d_norm1_q, d_norm1_s; // [M5_CHUNK, 3072]
     Dev d_norm2_f, d_norm2_q, d_norm2_s; // [M5_CHUNK, 3072] (shortcut MoE input)
@@ -190,7 +191,8 @@ typedef struct {
     M5SlotPosH *h_pos;
     int32_t *h_out_tok;
     float   *h_out_prob;
-    float    cur_alpha;
+    float   *h_alpha;             // host copy of d_alpha
+    float    alpha;               // strength of the main session
 
     // Session tracking
     int32_t *hist;
@@ -268,18 +270,29 @@ static inline void m5_linear_bf16(LinferMistral5 *r, void *st, Dev w_bf16, Dev x
     }
 }
 
-static inline void m5_sync_alpha(LinferMistral5 *r, uint32_t alpha_bits) {
+// Steering strength from its Binary32 bits: `[0, 1]`, anything else is brought into that range and NaN is off.
+static inline float m5_alpha(uint32_t alpha_bits) {
     float a = 0.0f;
     memcpy(&a, &alpha_bits, 4);
-    if (!isfinite(a)) a = 0.0f;
-    if (a != r->cur_alpha) {
-        r->cur_alpha = a;
-        M5C(cuMemcpyHtoDAsync_v2(r->d_alpha, &r->cur_alpha, 4, r->s));
+    return a > 0.0f ? (a < 1.0f ? a : 1.0f) : 0.0f;
+}
+
+// Strengths of rows `0..M-1`: one per row, or `all` for every row. `h_alpha` is pinned and equals `d_alpha` once the stream has run.
+// A value may only change while the stream is idle; every step and every call of `between` leaves it idle.
+static inline void m5_sync_alpha(LinferMistral5 *r, const float *row, float all, int M) {
+    int same = 1;
+    for (int m = 0; m < M; ++m) {
+        const float a = row ? row[m] : all;
+        if (r->h_alpha[m] == a) continue; // an unchanged value may still be read by an earlier copy
+        r->h_alpha[m] = a;
+        same = 0;
     }
+    if (!same) M5C(cuMemcpyHtoDAsync_v2(r->d_alpha, r->h_alpha, (size_t)M * 4, r->s));
 }
 
 static inline int m5_graph_replay(LinferMistral5 *r, int kind, int M, int *recording) {
     *recording = 0;
+    if (r->err[0]) return 1; // nothing runs after an error, e.g. a failed upload of this step's inputs
     for (int i = 0; i < r->ngraphs; ++i) {
         if (r->graphs[i].kind == kind && r->graphs[i].M == M) {
             M5C(cuGraphLaunch(r->graphs[i].exec, r->s));
@@ -904,7 +917,7 @@ static inline int linfer_m5_open(LinferMistral5 **out, const char *model_path) {
 
     r->d_tokens      = m5_alloc(r, M5_CHUNK * 4);
     r->d_pos         = m5_alloc(r, M5_CHUNK * sizeof(M5SlotPosH));
-    r->d_alpha       = m5_alloc(r, 16);
+    r->d_alpha       = m5_alloc(r, (size_t)M5_CHUNK * 4);
     r->d_streams     = m5_alloc(r, (size_t)M5_CHUNK * 3 * LMN5_HIDDEN * 4);
     r->d_norm1_f     = m5_alloc(r, (size_t)M5_CHUNK * LMN5_HIDDEN * 4);
     r->d_norm1_q     = m5_alloc(r, (size_t)M5_CHUNK * LMN5_HIDDEN);
@@ -965,14 +978,15 @@ static inline int linfer_m5_open(LinferMistral5 **out, const char *model_path) {
     r->d_mtp_part_s  = m5_alloc(r, (size_t)M5_CHATS * M5_SHORT_PART * 4);
 
     void *h_stage = NULL;
-    size_t h_sz = M5_CHUNK * 4 + M5_CHUNK * sizeof(M5SlotPosH) + M5_CHUNK * 4 + M5_CHUNK * 4;
+    size_t h_sz = M5_CHUNK * 4 + M5_CHUNK * sizeof(M5SlotPosH) + M5_CHUNK * 4 + M5_CHUNK * 4 + M5_CHUNK * 4;
     M5C(cuMemHostAlloc(&h_stage, h_sz, 0));
     if (!r->err[0] && h_stage) {
         uint8_t *p = (uint8_t *)h_stage;
         r->h_tok      = (int32_t *)p; p += M5_CHUNK * 4;
         r->h_pos      = (M5SlotPosH *)p; p += M5_CHUNK * sizeof(M5SlotPosH);
         r->h_out_tok  = (int32_t *)p; p += M5_CHUNK * 4;
-        r->h_out_prob = (float *)p;
+        r->h_out_prob = (float *)p; p += M5_CHUNK * 4;
+        r->h_alpha    = memset(p, 0, M5_CHUNK * 4);
     }
 
     return m5_leave(r);
@@ -1020,10 +1034,11 @@ static inline int linfer_m5_prefill_ext(LinferMistral5 *r, const int32_t *tok, i
     if (n < 1) return EINVAL;
     if (linfer_m5_reset(r) || m5_enter(r)) return EIO;
     if (!m5_tokens_ok(r, tok, n)) return m5_refuse(r);
-    m5_sync_alpha(r, alpha_bits);
+    r->alpha = m5_alpha(alpha_bits);
 
     for (int p = 0; p < n; p += M5_CHUNK) {
         int M = (n - p < M5_CHUNK) ? (n - p) : M5_CHUNK;
+        m5_sync_alpha(r, NULL, r->alpha, M); // chats may have stepped since the last chunk
         int is_tail = (p + M == n);
         m5_stage_seq(r, tok + p, p, M, 0);
         memcpy(r->hist + p, tok + p, (size_t)M * 4);
@@ -1359,11 +1374,11 @@ static inline int linfer_m5_draft(LinferMistral5 *r, int32_t tok, int32_t *next,
 }
 
 static inline int linfer_m5_verify(LinferMistral5 *r, const int32_t *tok, int n,
-                                   uint32_t alpha_bits, int32_t *next, float *logits) {
+                                   int32_t *next, float *logits) {
     if (n < 1 || n > M5_STEP) return EINVAL;
     if (m5_enter(r)) return EIO;
     if (!m5_tokens_ok(r, tok, n)) return m5_refuse(r);
-    m5_sync_alpha(r, alpha_bits);
+    m5_sync_alpha(r, NULL, r->alpha, n);
 
     int pos = r->len;
     m5_stage_seq(r, tok, pos, n, 0);
@@ -1462,7 +1477,7 @@ static inline int linfer_m5_move(LinferMistral5 *r, int slot) {
     if (r->err[0]) return m5_leave(r);
 
     M5Chat *c = &r->chat[slot];
-    *c = (M5Chat){ .used = 1, .pos = n, .open = 0, .hid = has_mtp ? r->hcount : 0, .snap_base = 0 };
+    *c = (M5Chat){ .used = 1, .pos = n, .open = 0, .hid = has_mtp ? r->hcount : 0, .snap_base = 0, .alpha = r->alpha };
     if (has_mtp && r->hcount > 1) {
         memcpy(c->t, r->hist + r->hpos + 1, (size_t)(r->hcount - 1) * 4);
     }
@@ -1581,7 +1596,7 @@ static inline void m5_shared_drafts(LinferMistral5 *r, int n, RAsk *a) {
 }
 
 // Batched multi-slot step across `n` concurrent streams (with batched MTP speculative drafting & verification!)
-static inline int linfer_m5_shared(LinferMistral5 *r, int n, RAsk *a, uint32_t alpha_bits) {
+static inline int linfer_m5_shared(LinferMistral5 *r, int n, RAsk *a) {
     uint64_t seen = 0;
     r->bad = NULL;
     if (n < 1 || n > r->chats) return EINVAL;
@@ -1600,7 +1615,6 @@ static inline int linfer_m5_shared(LinferMistral5 *r, int n, RAsk *a, uint32_t a
     }
     if (r->bad) return EINVAL;
     if (m5_enter(r)) return EIO;
-    m5_sync_alpha(r, alpha_bits);
 
     for (int i = 0; i < n; ++i) {
         a[i].n = 1;
@@ -1612,11 +1626,13 @@ static inline int linfer_m5_shared(LinferMistral5 *r, int n, RAsk *a, uint32_t a
     }
 
     int M = 0, max_seq = 0;
+    float row[M5_CHATS * M5_STEP];
     for (int i = 0; i < n; ++i) {
         int s = a[i].slot;
         M5Chat *c = &r->chat[s];
         c->snap_base = M;
         for (int k = 0; k < a[i].n; ++k) {
+            row[M] = c->alpha;
             int p = c->pos + k;
             r->h_tok[M] = a[i].tok[k];
             r->h_pos[M] = (M5SlotPosH){
@@ -1633,6 +1649,7 @@ static inline int linfer_m5_shared(LinferMistral5 *r, int n, RAsk *a, uint32_t a
         r->bad = "parallel verify batch exceeds snapshot capacity";
         return m5_refuse(r);
     }
+    m5_sync_alpha(r, row, 0.0f, M);
     M5C(cuMemcpyHtoDAsync_v2(r->d_tokens, r->h_tok, (size_t)M * 4, r->s));
     M5C(cuMemcpyHtoDAsync_v2(r->d_pos, r->h_pos, (size_t)M * sizeof(M5SlotPosH), r->s));
 

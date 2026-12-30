@@ -313,7 +313,7 @@ __global__ void k_m5_wide_write_read(float *streams,
             up[i] = u0[d] + (ue ? ue[d] : 0.0f);
         }
         if (u_dir && d_alpha) {
-            float alpha = *d_alpha;
+            float alpha = d_alpha[m];
             if (alpha != 0.0f) {
                 float dp = 0.0f;
                 UNROLL for (int i = 0; i < 12; ++i) dp = fmaf(up[i], u_dir[tid + i * 256], dp);

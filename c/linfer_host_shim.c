@@ -3243,7 +3243,7 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
 #ifdef LINFER_ENABLE_VULKAN
 #include "../vulkan/resident.h"
 #endif
-static volatile uint32_t g_resident_refusal_alpha_bits = 0u;
+static volatile uint32_t g_resident_refusal_alpha_bits = 0u; /* for one prompt, which takes it and leaves 0: set by the request that holds the session */
 #if defined(LINFER_ENABLE_CUDA) || defined(LINFER_ENABLE_VULKAN)
 enum { RESIDENT_STEP = 8, RESIDENT_VOCAB = 248320, RESIDENT_ROPE = (2048 + 64) * 32 * 8 };
 typedef struct {
@@ -3274,14 +3274,11 @@ RESIDENT_OPS(cuda, LinferResident, linfer_resident, RESIDENT_VOCAB)
 static void linfer_m5_why_fn(LinferMistral5 *r, char *out, size_t n) { snprintf(out, n, "%s", r->err[0] ? r->err : r->bad ? r->bad : "invalid argument"); }
 static int m5_cuda_close(void *s) { return linfer_m5_close((LinferMistral5 *)s); }
 static int m5_cuda_prefill(void *s, const int32_t *t, int n, int mtp, int32_t *o) {
-    uint32_t ab = __atomic_load_n(&g_resident_refusal_alpha_bits, __ATOMIC_ACQUIRE);
+    uint32_t ab = __atomic_exchange_n(&g_resident_refusal_alpha_bits, 0u, __ATOMIC_ACQ_REL);
     return linfer_m5_prefill((LinferMistral5 *)s, t, n, mtp, ab, o);
 }
 static int m5_cuda_draft(void *s, int32_t t, int32_t *o, float *p) { return linfer_m5_draft((LinferMistral5 *)s, t, o, p); }
-static int m5_cuda_verify(void *s, const int32_t *t, int n, int32_t *o, float *l) {
-    uint32_t ab = __atomic_load_n(&g_resident_refusal_alpha_bits, __ATOMIC_ACQUIRE);
-    return linfer_m5_verify((LinferMistral5 *)s, t, n, ab, o, l);
-}
+static int m5_cuda_verify(void *s, const int32_t *t, int n, int32_t *o, float *l) { return linfer_m5_verify((LinferMistral5 *)s, t, n, o, l); }
 static int m5_cuda_accept(void *s, int n) { return linfer_m5_accept((LinferMistral5 *)s, n); }
 static void m5_cuda_why(void *s, char *out, size_t n) { linfer_m5_why_fn((LinferMistral5 *)s, out, n); }
 static void m5_cuda_clear(void *s) { ((LinferMistral5 *)s)->bad = NULL; }
@@ -3337,8 +3334,7 @@ static void m5_s_run(LinferMistral5 *r) {
         }
     }
     if (!n) return;
-    uint32_t ab = __atomic_load_n(&g_resident_refusal_alpha_bits, __ATOMIC_ACQUIRE);
-    int rc = linfer_m5_shared(r, n, q, ab);
+    int rc = linfer_m5_shared(r, n, q);
     for (int i = 0; i < n; ++i) {
         int k = q[i].slot;
         g_share.c[k].asked = 0;
@@ -3488,7 +3484,7 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_prefill_mm(b_lean_obj_arg token
             rc = linfer_resident_prefill_mm((LinferResident *)g_resident, (const int32_t *)lean_sarray_cptr(tokens),
                                             (int)n, ilen ? lean_sarray_cptr(images) : NULL, ilen, mtp != 0, &next, &exp_len);
         } else if (g_resident_ops == &m5_cuda_ops) {
-            uint32_t ab = __atomic_load_n(&g_resident_refusal_alpha_bits, __ATOMIC_ACQUIRE);
+            uint32_t ab = __atomic_exchange_n(&g_resident_refusal_alpha_bits, 0u, __ATOMIC_ACQ_REL);
             rc = linfer_m5_prefill_mm((LinferMistral5 *)g_resident, (const int32_t *)lean_sarray_cptr(tokens),
                                       (int)n, ilen ? lean_sarray_cptr(images) : NULL, ilen, mtp != 0, ab, &next, &exp_len);
         } else

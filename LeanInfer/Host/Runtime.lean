@@ -1848,6 +1848,7 @@ private def residentPerplexity (rt : Qwen4Runtime) (tokenIds : Array Nat) (win :
   let bytes (a b : Nat) := u32ArrayToByteArray ((tokenIds.extract a b).map (·.toUInt32))
   let mut nllSum : Float := 0.0
   let mut scored : Nat := 0
+  residentSetAlpha 0
   for ci in [:tokenIds.size / win] do
     let base := ci * win
     discard <| residentPrefill (bytes base (base + win / 2)) 0

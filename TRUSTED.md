@@ -74,7 +74,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 4181 lines, fnv1a64=0x8498b50aaf19d258
+`c/linfer_host_shim.c`, 4177 lines, fnv1a64=0x63d01066441abf71
 `c/linfer_backend.h`, 150 lines, fnv1a64=0x89babca6ff1ccf2e
 `c/linfer_backend_cpu.h`, 28 lines, fnv1a64=0x85bf43c0c8f8b916
 `c/linfer_backend_cdsp.h`, 30 lines, fnv1a64=0xf96c68f0c1e0ac3f
@@ -82,7 +82,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 `c/linfer_backend_amx.h`, 209 lines, fnv1a64=0x1b09d601569856a1
 `c/linfer_backend_ane.h`, 131 lines, fnv1a64=0x01343d2d2095d4b0
 `c/linfer_backend_gpu.h`, 691 lines, fnv1a64=0x732a9545c8daaf36
-`LeanInfer/Host/OdirectFfi.lean`, 226 lines, fnv1a64=0xdb2915ee70d57ce5
+`LeanInfer/Host/OdirectFfi.lean`, 226 lines, fnv1a64=0xfa69a4c3f697acc1
 
 - **Does:** Forty-three Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
   `linfer_odirect_size`, `linfer_odirect_pread`, `linfer_odirect_pwrite`, `linfer_odirect_close`,
@@ -308,7 +308,7 @@ addressing. PTX compilation alone leaves GPU execution and parity unverified.
 ## Optional Linux CUDA driver adapter
 
 `cuda/driver.h`, 239 lines, fnv1a64=0x840bcce2ec4f7702
-`cuda/embed.py`, 90 lines, fnv1a64=0x0c254589c09f0fdf
+`cuda/embed.py`, 90 lines, fnv1a64=0xe1a0949c5eb5cb06
 `tests/cuda_driver.c`, 207 lines, fnv1a64=0x55342fb95f3f9520
 
 The driver adapter is excluded unless `LINFER_ENABLE_CUDA` is defined. The
@@ -343,8 +343,8 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `cuda/resident.cu`, 1883 lines, fnv1a64=0x6e97a77f778a18e8
 `cuda/resident.h`, 1321 lines, fnv1a64=0x5bc21e2d58e02628
 `cuda/mistral5_format.h`, 151 lines, fnv1a64=0x07fbe52d53e664a3
-`cuda/mistral5_cuda.cu`, 3246 lines, fnv1a64=0x4a072b70382aa017
-`cuda/mistral5_cuda.h`, 1709 lines, fnv1a64=0x4275b25daa457fc7
+`cuda/mistral5_cuda.cu`, 3246 lines, fnv1a64=0xb0c3dd987ecedee6
+`cuda/mistral5_cuda.h`, 1726 lines, fnv1a64=0xe5b209351c1363dc
 `cuda/cohere_asr.cu`, 1015 lines, fnv1a64=0x1f99f0b0dba37733
 `cuda/cohere_asr.h`, 2035 lines, fnv1a64=0x493aedcd16d7d45c
 `cuda/qwen35_ocr.cu`, 1616 lines, fnv1a64=0xf5897f5465f4192e
@@ -357,6 +357,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `tests/cuda_attention.c`, 41 lines, fnv1a64=0xb465abd81ae62525
 `tests/cuda_experts.c`, 101 lines, fnv1a64=0xcf7d35bb40ab8282
 `tests/cuda_parallel.c`, 83 lines, fnv1a64=0x02329b88ba79db48
+`tests/cuda_mistral5.c`, 163 lines, fnv1a64=0x5f94f99352d15917
 
 Excluded unless `LINFER_ENABLE_CUDA` is defined, and idle unless
 `LINFER_CUDA_RESIDENT=1`. Trust the kernels, Clang NVPTX, the driver JIT and the
