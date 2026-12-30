@@ -1,12 +1,16 @@
 import Lean
-/-! `verdict REF.olean NAME`: does the module `Answer` on the search path prove the theorem `NAME` of the compiled file `REF.olean`,
-which was compiled as a module `Answer` too (so private names agree)? Prints `ok`, or `no: ` and a reason.
+/-! `verdict REF.olean ANSWER.olean NAME`: does the second file prove the theorem `NAME` of the first? Both were compiled as a module
+`Answer`, so that private names agree. Prints `ok`, or `no: ` and a reason.
 
-`ok` means: `Answer` imports every module the reference imports and declares nothing those modules declare, so library constants
-are the same ones; every constant of the reference file that the statement depends on, directly or not, is identical in `Answer`;
-`NAME` is a theorem there with the same type; and it rests on Lean's three standard axioms alone. The comparison is
-syntactic: an equivalent but different statement is refused. Reads both files as data and runs none of their code. Run it
-only after `leanchecker` has replayed `Answer` through the kernel. -/
+`ok` means: the answer imports every module the reference imports and declares nothing those modules declare, so library constants
+are the same ones; every constant of the reference file that the statement depends on, directly or not, is identical in the
+answer; `NAME` is a theorem there with the same type; and it rests on Lean's three standard axioms alone. The comparison is
+syntactic: an equivalent but different statement is refused. Runs no code of either file. It says nothing
+about the proof itself: that needs `leanchecker`, which replays the answer through the kernel.
+
+The answer may be forged: code run while it was compiled can write any file. Lean's import reads the constants from a search tree
+in the file, `leanchecker` from two arrays, and nothing makes them agree. So the answer is never imported here: its constants come
+from the arrays, under the names the kernel saw, and everything else from the libraries alone. -/
 open Lean
 
 private def allowed : List Name := [``propext, ``Classical.choice, ``Quot.sound]
@@ -35,8 +39,11 @@ private def same (a b : ConstantInfo) : Bool :=
 
 private abbrev Consts := Std.HashMap Name ConstantInfo
 
-private def consts (m : ModuleData) : Consts :=
-  (m.constNames.zip m.constants).foldl (fun s (n, c) => s.insert n c) {}
+/-- The constants `leanchecker` replays. Fails unless each is listed once and under its own name. -/
+private def consts (m : ModuleData) : Except String Consts := do
+  let all : Consts := (m.constNames.zip m.constants).foldl (fun s (n, c) => s.insert n c) {}
+  unless m.constNames == m.constants.map (·.name) && all.size == m.constants.size do throw "lists its constants wrongly"
+  return all
 
 /-- Every constant of the reference file among `todo` and what they depend on is the same in the answer. -/
 private partial def statement (ref ans : Consts) (todo : List Name) (seen : NameHashSet) : Except String Unit := do
@@ -49,34 +56,39 @@ private partial def statement (ref ans : Consts) (todo : List Name) (seen : Name
     unless same a b do throw s!"{n} is different"
     statement ref ans (uses a false ++ rest) (seen.insert n)
 
-private partial def axioms (env : Environment) (todo : List Name) (seen : NameHashSet) (out : List Name) :
+private partial def axioms (find? : Name → Option ConstantInfo) (todo : List Name) (seen : NameHashSet) (out : List Name) :
     Except String (List Name) := do
   match todo with
   | [] => return out
   | n :: rest =>
-    if seen.contains n then return ← axioms env rest seen out
-    let some c := env.find? n | throw s!"unknown constant {n}"
-    axioms env (uses c true ++ rest) (seen.insert n) (if c matches .axiomInfo _ then n :: out else out)
+    if seen.contains n then return ← axioms find? rest seen out
+    let some c := find? n | throw s!"unknown constant {n}"
+    axioms find? (uses c true ++ rest) (seen.insert n) (if c matches .axiomInfo _ then n :: out else out)
 
-private def judge (ref ans : ModuleData) (env : Environment) (name : Name) : Except String Unit := do
-  for i in ref.imports do
-    unless env.header.moduleNames.contains i.module do throw s!"does not import {i.module}"
-  for n in ans.constNames do
-    unless (env.getModuleIdxFor? n).bind (env.header.moduleNames[·.toNat]?) == some `Answer do throw s!"declares {n} of a library again"
-  let mine := consts ans
-  statement (consts ref) mine [name] {}
+private def judge (ref : Consts) (imports : Array Import) (mine : Consts) (libraries : Environment) (name : Name) :
+    Except String Unit := do
+  for i in imports do
+    unless libraries.header.moduleNames.contains i.module do throw s!"does not import {i.module}"
+  for (n, _) in mine do
+    if (libraries.find? n).isSome then throw s!"declares {n} of a library again"
+  statement ref mine [name] {}
   unless mine[name]? matches some (.thmInfo _) do throw "not a theorem"
-  if let bad :: _ := (← axioms env [name] {} []).filter (!allowed.contains ·) then throw s!"uses the axiom {bad}"
+  let used ← axioms (fun n => mine[n]? <|> libraries.find? n) [name] {} []
+  if let bad :: _ := used.filter (!allowed.contains ·) then throw s!"uses the axiom {bad}"
 
 def main (args : List String) : IO UInt32 := do
-  let [file, name] := args | throw (IO.userError "usage: REF.olean NAME")
+  let [reference, file, name] := args | throw (IO.userError "usage: REF.olean ANSWER.olean NAME")
   initSearchPath (← findSysroot)
-  let (ref, _) ← readModuleData file
-  unless (consts ref).contains name.toName do throw (IO.userError "the reference has no such theorem")
+  let (r, _) ← readModuleData reference
+  let ref ← IO.ofExcept (consts r)
+  unless ref.contains name.toName do throw (IO.userError "the reference has no such theorem")
   let answer : IO (Except String Unit) := do
-    let (ans, _) ← readModuleData (← findOLean `Answer)
-    if ans.isModule then return .error "uses the module system"
-    return judge ref ans (← importModules #[{ module := `Answer }] {} (loadExts := false)) name.toName
+    let (a, _) ← readModuleData file
+    if a.isModule then return .error "uses the module system"
+    match consts a with
+    | .error e => return .error e
+    -- The search path holds the libraries only: a file that imports itself does not load.
+    | .ok mine => return judge ref r.imports mine (← importModules a.imports {} (loadExts := false)) name.toName
   match ← (try answer catch _ => return .error "cannot be loaded") with
   | .ok _ => IO.println "ok"
   | .error e => IO.println s!"no: {e}"

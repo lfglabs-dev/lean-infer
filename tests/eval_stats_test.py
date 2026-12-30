@@ -52,7 +52,10 @@ class Stats(unittest.TestCase):
             hits += abs(b - c) > 1.959964 * math.sqrt(b + c)
         self.assertAlmostEqual(hits / 600, 0.8, delta=0.05)
         for bad in (lambda: stats.detectable(0, 0.2), lambda: stats.detectable(10, 0), lambda: stats.mcnemar(-1, 5),
-                    lambda: stats.wilson(5, 4), lambda: stats.wilson(-1, 4), lambda: stats.paired_bootstrap([[1]], [[1]], 0)):
+                    lambda: stats.wilson(5, 4), lambda: stats.wilson(-1, 4), lambda: stats.paired_bootstrap([[1]], [[1]], 0),
+                    lambda: stats.wilson(1, 2, -1.96), lambda: stats.holm([math.nan, 0.01]), lambda: stats.holm([-0.1]), lambda: stats.holm([1.1]),
+                    lambda: stats.detectable(math.nan, 0.2), lambda: stats.detectable(100, 0.2, 1), lambda: stats.split("a", 0.8, 0.8),
+                    lambda: stats.split("a", math.nan), lambda: stats.near_duplicates([], [], 0)):
             self.assertRaises(ValueError, bad)
         self.assertLess(stats.detectable(3000, 0.2), 0.024)
 
@@ -67,6 +70,7 @@ class Stats(unittest.TestCase):
         base = "how can a system administrator stop a process that no longer answers on a linux server"
         other = "please explain why the sky looks blue during the day and red in the evening hours"
         self.assertEqual(stats.near_duplicates([base.upper() + "?", other, "short"], ["Well: " + base, "short one"]), [0])
+        self.assertEqual(stats.near_duplicates(["", " ", "!!!", "a"], ["", "?", "A"]), [3])
 
 
 if __name__ == "__main__":

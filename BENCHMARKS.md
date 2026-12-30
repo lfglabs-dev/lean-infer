@@ -308,5 +308,7 @@ of a model's answers: that is only measured.
   use only Lean's standard axioms. An equivalent statement in other words is refused, so prompts must ask for the
   problem's text to be repeated. Every step runs in a sandbox without network or access to the host's files, because
   elaborating an answer can run any code. It needs Linux with systemd, and root or sudo. Answers that exceed the time
-  or memory limit are counted under their own reason; if the sandbox does not start or the check of a compiled answer
-  hits a limit, it raises an error instead of giving a verdict.
+  or memory limit, crash a step or use the `module` header are counted under their own reasons, because that does not
+  show that the proof is wrong. If the sandbox does not start or the check of a compiled answer hits a limit, it raises
+  an error instead of giving a verdict. Forged compiled files are part of the tests, but a file made to corrupt the
+  memory of the Lean process that reads it is not ruled out.

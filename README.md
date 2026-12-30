@@ -4,7 +4,7 @@
 
 ## Which models can I run?
 
-The following `linfer-serve` paths have been exercised on a single NVIDIA DGX Spark (GB10, `sm_121a`). Each needs a **model-specific packed artifact**. A matching architecture name alone does not make an arbitrary Hugging Face checkpoint or GGUF file loadable.
+The following `linfer-serve` paths have been run by the maintainers on a single NVIDIA DGX Spark (GB10, `sm_121a`). Each needs a **model-specific packed artifact**. A matching architecture name alone does not make an arbitrary Hugging Face checkpoint or GGUF file loadable.
 
 | Model | Architecture and features | Server inputs | HTTP POST routes |
 | --- | --- | --- | --- |
@@ -22,7 +22,7 @@ See the [CLI options](LeanInfer/Host/ServeCli.lean) and [HTTP handlers](LeanInfe
 
 ## Single DGX Spark measurements
 
-Lowest and highest result of two (Qwen4) and three (Mistral) runs on one GB10 with speculative decoding, each with four prompts of 256 generated tokens. Decode counts generated tokens; prefill counts input tokens. Eight-request throughput is **aggregate**, not per request. Models were measured separately.
+Lowest and highest result of two (Qwen4) and three (Mistral) runs on one GB10 with speculative decoding, each with four prompts of 256 generated tokens. Decode counts generated tokens; prefill counts input tokens. Eight-request throughput is **aggregate**, not per request. Models were measured separately. The run records are not part of this repository, so these numbers cannot be checked from it; a reproducible campaign with published receipts is planned.
 
 | Configuration | Single-request decode (tok/s) | 8 concurrent (tok/s) | 2,048-token prefill (tok/s) | Resident memory delta (GiB) |
 | --- | ---: | ---: | ---: | ---: |

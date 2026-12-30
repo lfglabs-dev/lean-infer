@@ -4,12 +4,13 @@ import hashlib
 import math
 import random
 import re
+import statistics
 
 
 def wilson(successes, total, z=1.959963984540054):
     """95% interval of a proportion."""
-    if not 0 <= successes <= total:
-        raise ValueError("successes must be between 0 and total")
+    if not 0 <= successes <= total or not z > 0:
+        raise ValueError("successes must be between 0 and total, z positive")
     if not total:
         return (0.0, 1.0)
     p, d = successes / total, 1 + z * z / total
@@ -41,6 +42,8 @@ def paired_bootstrap(a, b, rounds=10000, seed=1):
 
 def holm(p):
     """Adjusted p-values for a family of tests, in the order given."""
+    if not all(0 <= x <= 1 for x in p):
+        raise ValueError("p-values must be between 0 and 1")
     order, out, worst = sorted(range(len(p)), key=p.__getitem__), [0.0] * len(p), 0.0
     for rank, i in enumerate(order):
         worst = out[i] = max(worst, min(1.0, (len(p) - rank) * p[i]))
@@ -50,9 +53,9 @@ def holm(p):
 def detectable(total, discordant, power=0.8):
     """Smallest difference in success rate that a paired test at the 5% level finds with this power (normal approximation, Connor
     1987), or None if even a difference on all discordant items is not found."""
-    if not 0 < discordant <= 1 or total < 1:
+    if not 0 < discordant <= 1 or not 1 <= total < math.inf or not 0 < power < 1:
         raise ValueError("discordant is the share of items on which the models differ, total their number")
-    z = {0.8: 0.8416212335729143, 0.9: 1.2815515655446004}[power]
+    z = statistics.NormalDist().inv_cdf(power)
     # x = 1.96 sqrt(p/n) + z sqrt((p - x^2)/n), solved for x
     c, q = 1.959963984540054 * math.sqrt(discordant / total), z * z / total
     x = (c + math.sqrt(max(0.0, c * c - (1 + q) * (c * c - q * discordant)))) / (1 + q)
@@ -65,15 +68,19 @@ def normalized(text):
 
 def split(text, calibration=0.2, validation=0.2):
     """The set of an item. Texts that differ only in case, spaces or punctuation always land in the same set."""
+    if calibration < 0 or validation < 0 or not calibration + validation <= 1:
+        raise ValueError("the shares must be positive and leave room for the held-out set")
     x = int.from_bytes(hashlib.sha256(b"lean-infer-eval-1\0" + normalized(text).encode()).digest()[:8], "big") / 2**64
     return "calibration" if x < calibration else "validation" if x < calibration + validation else "heldout"
 
 
 def near_duplicates(a, b, n=8, share=0.5):
-    """Indices of texts in `a` that share at least `share` of their word n-grams with one text of `b`."""
+    """Indices of texts in `a` that share at least `share` of their word n-grams with one text of `b`. Texts without words match nothing."""
+    if n < 1 or not 0 < share <= 1:
+        raise ValueError("n must be positive, share between 0 and 1")
     def grams(text):
         w = normalized(text).split()
-        return {tuple(w[i:i + n]) for i in range(max(1, len(w) - n + 1))}
+        return {tuple(w[i:i + n]) for i in range(max(1, len(w) - n + 1))} if w else set()
 
     index = {}
     for j, text in enumerate(b):

@@ -2,9 +2,10 @@
 a transient systemd unit with a throwaway user, no network, no view of the host's files, and limits on time, memory and processes. The hardware listing in /sys stays readable.
 Needs Linux with systemd, and root or sudo.
 
-A proof counts if (1) the answer compiles, (2) leanchecker replays every declaration of it through the kernel, and (3) verdict.lean
-finds the asked statement, with everything it depends on, unchanged and only the standard axioms. The steps share nothing but
-the compiled file, which counts as untrusted data. The answer must be a whole file that repeats the imports, definitions and
+A proof counts if (1) the answer compiles, (2) verdict.lean finds the asked statement, with everything it depends on,
+unchanged and only the standard axioms, and (3) leanchecker replays every declaration of it through the kernel. The steps share nothing but
+the compiled file, which counts as untrusted data; a file made to corrupt the memory of the Lean process that reads it is not ruled
+out. The answer must be a whole file that repeats the imports, definitions and
 statement of the problem: an equivalent statement in other words is refused."""
 import os
 import re
@@ -17,11 +18,14 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LIMIT = 256 << 20  # bytes of a compiled answer
+REFUSALS = {b"no: uses the axiom": "axiom", b"no: uses the module system": "module system", b"no: cannot be loaded": "unreadable"}
 
 
 @dataclass(frozen=True)
 class Result:
-    """`reason` is one of: proved, empty, does not compile, timeout, memory, crash, too large, kernel, axiom, other statement.
+    """`reason` is one of: proved, empty, does not compile, timeout, memory, crash, too large, unreadable, kernel, check crash, axiom,
+    module system, other statement. Two of them do not say that the proof is wrong: `check crash` (a forged file, or a proof too
+    deep for the stack) and `module system` (files with the `module` header are not judged).
     It never contains text of the model or the compiler."""
     proved: bool
     reason: str
@@ -51,17 +55,17 @@ class Checker:
         if how != "ok" or not self.verdict:
             raise RuntimeError("verdict.lean cannot be built")
 
-    def run(self, folder, script):
-        """Runs a shell command with `folder` as read-only /in and an empty /work. Returns how it ended (ok, failed, timeout,
+    def run(self, folder, script, search=True):
+        """Runs a shell command with `folder` as read-only /in, which Lean finds modules in if `search`, and an empty /work. Returns how it ended (ok, failed, timeout,
         memory, crash) and its output. How it ended comes from systemd, where the command cannot change it."""
         binds = [f"{self.toolchain}:/lean", f"{folder}:/in"] + [f"{p}:/lib{i}" for i, p in enumerate(self.libraries)]
-        path = ":".join(["/in"] + [f"/lib{i}" for i in range(len(self.libraries))])
+        path = ":".join(["/in"] * search + [f"/lib{i}" for i in range(len(self.libraries))])
         props = ["DynamicUser=yes", "InaccessiblePaths=/tmp /var/tmp", "PrivateNetwork=yes", "PrivateDevices=yes", "PrivateIPC=yes",
                  "PrivateMounts=yes", "ProtectSystem=strict", "ProtectProc=invisible", "ProcSubset=pid", "ProtectKernelTunables=yes",
                  "ProtectControlGroups=yes", "RestrictNamespaces=yes", "RestrictAddressFamilies=AF_UNIX", "RestrictSUIDSGID=yes",
                  "SystemCallArchitectures=native", "SystemCallFilter=~@privileged @mount @debug @keyring",
-                 "NoNewPrivileges=yes", "CapabilityBoundingSet=", "LimitCORE=0", "LimitMSGQUEUE=0", f"LimitFSIZE={LIMIT + 1}", "TasksMax=256",
-                 f"MemoryMax={self.memory}", "MemorySwapMax=0", "OOMPolicy=kill", f"RuntimeMaxSec={self.seconds}",
+                 "NoNewPrivileges=yes", "CapabilityBoundingSet=", "LimitCORE=0", "LimitMSGQUEUE=0", f"LimitFSIZE={2 * LIMIT}", "TasksMax=256", "CPUQuota=200%",
+                 f"MemoryMax={self.memory}", "MemorySwapMax=0", "OOMPolicy=kill", f"RuntimeMaxSec={self.seconds}", "TimeoutStopSec=2",
                  f"RootDirectory={self.root.name}", "MountAPIVFS=yes", "TemporaryFileSystem=/work:size=512M,mode=1777",
                  "WorkingDirectory=/work", "BindReadOnlyPaths=/usr /lib -/lib64 /bin " + " ".join(binds)]
         unit = f"lean-check-{secrets.token_hex(8)}.service"
@@ -117,13 +121,14 @@ class Checker:
                 return Result(False, how)
             put(tmp, "Ref.olean", Path(ref, "Answer.olean").read_bytes())
             put(tmp, "verdict", self.verdict, 0o755)
-            how, _ = self.run(tmp, "leanchecker Answer")
-            if how in ("failed", "crash"):  # a forged file can also make it crash
-                return Result(False, "kernel")
-            if how == "ok":
-                how, out = self.run(tmp, f"/in/verdict /in/Ref.olean {shlex.quote(name)}")
-            if how != "ok" or not out.startswith((b"ok", b"no: ")):
-                raise RuntimeError(f"the check ended with: {how}")
-            if out.strip() == b"ok":
-                return Result(True, "proved")
-            return Result(False, "axiom" if out.startswith(b"no: uses the axiom") else "other statement")
+            # The verdict comes first: it does not follow the imports of a file that imports itself, leanchecker does, without end.
+            how, out = self.run(tmp, f"/in/verdict /in/Ref.olean /in/Answer.olean {shlex.quote(name)}", search=False)
+            if how == "ok" and out.startswith(b"no: "):
+                return Result(False, next((reason for start, reason in REFUSALS.items() if out.startswith(start)), "other statement"))
+            if how == "ok" and out.strip() == b"ok":
+                how, _ = self.run(tmp, "leanchecker Answer")
+                if how in ("ok", "failed"):
+                    return Result(how == "ok", "proved" if how == "ok" else "kernel")
+            if how == "crash":
+                return Result(False, "check crash")
+            raise RuntimeError(f"the check ended with: {how}")

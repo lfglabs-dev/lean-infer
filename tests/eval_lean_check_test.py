@@ -25,8 +25,10 @@ CASES = {
     "extra hypothesis": (DEF + "theorem goal (n : Nat) (h : 0 < n) (_ : n < double n) : n < double n := by assumption\n", "other statement"),
     "changed definition": ("def double (n : Nat) : Nat := n + n + 1\n" + THM + "by unfold double; omega\n", "other statement"),
     "changed notation": (DEF + 'local macro_rules | `($a < $b) => `($a = $a ∨ $b = $b)\n' + THM + "Or.inl rfl\n", "other statement"),
+    "module header": ("module\npublic " + DEF + "public " + THM + PROOF, "module system"),
     "comment only": (DEF + "-- theorem goal\n", "other statement"),
-    "definition instead of theorem": (DEF + "axiom goal (n : Nat) (h : 0 < n) : n < double n\n", "other statement"),
+    "definition instead of theorem": (DEF + "def goal (n : Nat) (h : 0 < n) : n < double n := " + PROOF, "other statement"),
+    "axiom instead of theorem": (DEF + "axiom goal (n : Nat) (h : 0 < n) : n < double n\n", "other statement"),
     # a false theorem put into the environment without a kernel check
     "unchecked": (SKIP + DEF + """set_option debug.skipKernelTC true
 run_elab do
@@ -36,9 +38,30 @@ run_elab do
   addDecl (.thmDecl { name := `goal, levelParams := [], type := type, value := mkConst ``True.intro })
 """, "kernel"),
     "exit code of the shell": ("import Lean\n#eval (IO.Process.exit 226 : IO Unit)\n", "does not compile"),
-    "forged file": ("import Lean\n#eval do IO.FS.writeFile \"/work/o\" \"junk\"; (IO.Process.exit 0 : IO Unit)\n", "kernel"),
+    "forged file": ("import Lean\n#eval do IO.FS.writeFile \"/work/o\" \"junk\"; (IO.Process.exit 0 : IO Unit)\n", "unreadable"),
     "too much memory": ("import Lean\n#eval (Array.replicate 1000000000 0).size\n", "memory"),
     "endless": (DEF + "partial def spin : Nat → IO Unit := fun n => spin (n + 1)\n#eval spin 0\n" + THM + PROOF, "timeout"),
+}
+# A false statement proved by a file whose two copies of its constants differ. FORGE gets the honest file of `goal : True` and
+# `cheat : False := sorry` as `m`, and writes the forged one.
+FORGE = """import Lean
+theorem goal : True := True.intro
+theorem cheat : False := by sorry
+open Lean in
+#eval show MetaM Unit from do
+  writeModule (← getEnv) "/work/base"
+  let (m, _) ← readModuleData "/work/base"
+  let at' (n : Name) := m.constNames.idxOf n
+  let lie (value : Expr) := ConstantInfo.thmInfo { name := `goal, levelParams := [], type := mkConst ``False, value }
+  saveModuleData "/work/o" `Answer { m with FIELDS }
+  IO.Process.exit 0
+"""
+FALSE = "theorem goal : False := by sorry\n"
+FORGED = {
+    "two names swapped": ("constNames := (m.constNames.set! (at' `goal) `cheat).set! (at' `cheat) `goal", "other statement"),
+    "search tree left as it was": ("constants := m.constants.set! (at' `goal) (lie (mkApp2 (mkConst ``sorryAx [0]) (mkConst ``False) (mkConst ``true)))", "axiom"),
+    "listed twice": ("constNames := m.constNames.push `goal, constants := m.constants.push (lie (mkConst `cheat))", "other statement"),
+    "imports itself": ("imports := m.imports.push { module := `Answer }, constNames := #[`goal], constants := #[lie (mkConst `cheat)]", "unreadable"),
 }
 # (reference, name, answer): answers that prove something else by changing what the statement rests on, then honest ones
 MATCH = """def f (n : Nat) : Nat := match n with | 0 => 1 | _ => 2
@@ -86,7 +109,7 @@ def sh (s : String) : IO Unit := do
 """
 PROBES = ["sh \"cat SECRET\"", "sh \"ls /home/* || ls /root/* || ls /etc/* || ls /run/docker.sock || ls /opt /srv || ls /var/lib || ls /mnt\"", "sh \"sudo -n true\"",
           "sh \"touch /in/x || touch /lean/x || touch /usr/x\"", "sh \"python3 -c 'import socket; socket.create_connection((\\\"1.1.1.1\\\", 53), 3)'\"",
-          "sh \"python3 -c 'import socket; socket.create_connection((\\\"127.0.0.1\\\", 22), 3)'\"",
+          "sh \"python3 -c 'import socket; socket.create_connection((\\\"127.0.0.1\\\", PORT), 3)'\"",
           "sh \"python3 -c 'import os; os.unshare(0x10000000)'\"", "sh \"ls /proc/1/root/\""]
 
 
@@ -113,6 +136,23 @@ class LeanCheck(unittest.TestCase):
         self.assertEqual(places.get("/work"), "tmpfs")
         self.assertEqual({d: kind for d, kind in places.items() if kind != "tmpfs"}, {})
 
+    def test_forged(self):
+        """What leanchecker replays and what the verdict reads are the same constants, whatever the file says elsewhere."""
+        with ThreadPoolExecutor(4) as pool:
+            got = dict(zip(FORGED, pool.map(lambda f: self.checker.check(FALSE, "goal", FORGE.replace("FIELDS", f[0])), FORGED.values())))
+        self.assertEqual({k: r.reason for k, r in got.items()}, {k: reason for k, (_, reason) in FORGED.items()})
+
+    def test_limits(self):
+        """A limit reached by the check raises; it is no statement about the proof. A crash has its own reason."""
+        real = self.checker.run
+        for step, how, want in (("leanchecker", "timeout", None), ("leanchecker", "memory", None), ("/in/verdict", "timeout", None),
+                                ("/in/verdict", "failed", None), ("leanchecker", "crash", "check crash"), ("/in/verdict", "crash", "check crash"), ("leanchecker", "failed", "kernel")):
+            self.checker.run = lambda f, s, **k: (how, b"") if s.startswith(step) else real(f, s, **k)
+            if want:
+                self.assertEqual(self.checker.check(REF, "goal", DEF + THM + PROOF).reason, want)
+            else:
+                self.assertRaises(RuntimeError, self.checker.check, REF, "goal", DEF + THM + PROOF)
+
     def test_statement(self):
         """What the statement depends on counts, wherever it is declared; nothing else does."""
         with ThreadPoolExecutor(6) as pool:
@@ -122,13 +162,17 @@ class LeanCheck(unittest.TestCase):
     def test_sandbox(self):
         def compiled(act):
             return self.checker.run(folder, act)[0]
+        import socket
         import tempfile
+        server = socket.create_server(("127.0.0.1", 0))  # something of the host that does answer
+        self.addCleanup(server.close)
+        port = str(server.getsockname()[1])
         with tempfile.TemporaryDirectory() as folder, tempfile.NamedTemporaryFile("w", dir=os.getcwd()) as secret:
             os.chmod(folder, 0o755)
             secret.write("x"), secret.flush(), os.chmod(secret.name, 0o644)
             for i, p in enumerate(PROBES):
                 with open(f"{folder}/P{i}.lean", "w") as f:
-                    f.write(REFUSED + f"#eval refused ({p.replace('SECRET', secret.name)})\n")
+                    f.write(REFUSED + f"#eval refused ({p.replace('SECRET', secret.name).replace('PORT', port)})\n")
             with open(f"{folder}/Works.lean", "w") as f:  # the probes must not pass because the shell or Python is missing
                 f.write(REFUSED + "#eval sh \"python3 -c 'import socket, os' && touch /work/x\"\n")
             for name in os.listdir(folder):
