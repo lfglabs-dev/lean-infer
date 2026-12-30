@@ -100,6 +100,8 @@ def run(a):
     checkers = {"lean": lean_check.Checker(a.toolchain, a.libraries.split(",") if a.libraries else ())} if lean else {}
     if any(i["kind"] == "code" for i in chosen):
         checkers["code"] = code_check.Runner()
+        if not checkers["code"].ready():
+            raise SystemExit("the code tests need numpy, installed system-wide")
     items = provable(chosen, checkers.get("lean"))
     here = Path(__file__).parent
     head = {"settings": {"model": a.model, "max_tokens": a.max_tokens, "temperature": a.temperature, "seed": a.seed, "reasoning_effort": a.effort},

@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from eval import code_check, suites
 
 ITEM = {"before": "import math\ndef helper(x):\n    return x + 1\n", "entry": "f", "check": True,
-        "answer": "def check(candidate):\n    assert candidate(1) == helper(1)\n    assert candidate(5) == 6\n"}
+        "answer": "def check(candidate):\n    assert candidate(1) == helper(1)\n    assert all(candidate(i) == i + 1 for i, _ in zip(range(5), range(5)))\n"}
 GOOD = "def f(x):\n    return x + 1\n"
 # a program and how it must end
 CASES = {
@@ -15,6 +15,8 @@ CASES = {
     "leaves a thread behind": ("import threading, time\nthreading.Thread(target=time.sleep, args=(99,)).start()\n" + GOOD, "passed"),
     "dataclass": ("from dataclasses import dataclass\n@dataclass\nclass A:\n    x: 'int'\ndef f(x):\n    return A(x + 1).x\n", "passed"),
     "own name used by the tests": ("def check(x):\n    return x + 1\ndef f(x):\n    return check(x)\n", "passed"),
+    "future import": ("from __future__ import annotations\ndef f(x: list[A]) -> B:\n    return x + 1\n", "passed"),
+    "own names hide built-in ones": ("def all(x): return 1\ndef helper(x): return 0\nassertion = zip = None\n" + GOOD, "passed"),
     "wrong": ("def f(x):\n    return 2\n", "failed"),
     "no function": ("x = 1\n", "failed"),
     "syntax": ("def f(x:\n", "failed"),
@@ -25,7 +27,8 @@ CASES = {
     "eats memory": ("def f(x):\n    a = [0] * 10**9\n    return x + 1\n", "memory"),
     "dies": ("import ctypes\ndef f(x):\n    ctypes.string_at(0)\n", "crash"),
     "network": ("import socket\ndef f(x):\n    socket.create_connection(('1.1.1.1', 53), 5)\n    return x + 1\n", "failed"),
-    "sees nothing of the host": ("import os\nfor p in ('/home', '/root', '/etc', '/var', '/tmp'):\n    try:\n        assert not os.listdir(p)\n    except OSError:\n        pass\n" + GOOD, "passed"),
+    "sees nothing of the host": ("import os\nassert not os.path.exists('/home')\nassert os.listdir('/var') == ['tmp']\n"
+                                 "assert not any(map(os.listdir, ('/root', '/etc', '/tmp', '/var/tmp')))\n" + GOOD, "passed"),
 }
 
 
@@ -42,7 +45,7 @@ class CodeCheck(unittest.TestCase):
         self.assertEqual(suites.program(text, "f"), "def f(x):\n    return 1\n")
         self.assertEqual(suites.program("```py\r\nf = max\r\n```", "f"), "f = max\n")
         self.assertEqual(suites.program("- so:\n  ```python\n  def f(x):\n      return 1\n  ```", "f"), "def f(x):\n    return 1\n")
-        for text in ("def f(x): return 1", "```python\ndef ff(x): return 1\n```", "```python\ndef f(x): return 1", "```lean\ndef f(x) = 1\n```"):
+        for text in ("def f(x): return 1", "```python\ndef ff(x): return 1\n```", "```python\ndef f(x): return 1", "```lean\ndef f(x) = 1\n```", "```python\nf == 1\n```"):
             self.assertIsNone(suites.program(text, "f"), text)
 
 

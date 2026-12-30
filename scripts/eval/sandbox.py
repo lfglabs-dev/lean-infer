@@ -22,17 +22,19 @@ class Sandbox:
         self.root = tempfile.TemporaryDirectory()  # becomes / inside: nothing but mount points
         for name in ["usr", "lib", "lib64", "bin", "in", "work", "proc", "sys", "dev", "run", "tmp", "etc", "root", "var", "var/tmp"] + [b.strip("/") for b in binds]:
             Path(self.root.name, name).mkdir()
+            os.chmod(Path(self.root.name, name), 0o755)  # the same view of the empty folders under every umask
         os.chmod(self.root.name, 0o755)
 
     def run(self, folder, script):
         """Runs a shell command with `folder` as read-only /in, and an empty /work. Returns how it ended (ok, failed, timeout,
         memory, crash) and its output. How it ended comes from systemd, where the command cannot change it."""
         binds = [f"{folder}:/in"] + [f"{host}:{inside}" for inside, host in self.binds.items()]
+        # LimitCORE=1: with 0 Linux still starts the host's crash reporter, outside of the sandbox and for one crash at a time
         props = ["DynamicUser=yes", "InaccessiblePaths=/tmp /var/tmp", "PrivateNetwork=yes", "PrivateDevices=yes", "PrivateIPC=yes",
                  "PrivateMounts=yes", "ProtectSystem=strict", "ProtectProc=invisible", "ProcSubset=pid", "ProtectKernelTunables=yes",
                  "ProtectControlGroups=yes", "RestrictNamespaces=yes", "RestrictAddressFamilies=AF_UNIX", "RestrictSUIDSGID=yes",
                  "SystemCallArchitectures=native", "SystemCallFilter=~@privileged @mount @debug @keyring",
-                 "NoNewPrivileges=yes", "CapabilityBoundingSet=", "LimitCORE=0", "LimitMSGQUEUE=0", f"LimitFSIZE={2 * self.limit}", "TasksMax=256", "CPUQuota=200%",
+                 "NoNewPrivileges=yes", "CapabilityBoundingSet=", "LimitCORE=1", "LimitMSGQUEUE=0", f"LimitFSIZE={2 * self.limit}", "TasksMax=256", "CPUQuota=200%",
                  f"MemoryMax={self.memory}", "MemorySwapMax=0", "OOMPolicy=kill", f"RuntimeMaxSec={self.seconds}", "TimeoutStopSec=2",
                  f"RootDirectory={self.root.name}", "MountAPIVFS=yes", "TemporaryFileSystem=/work:size=512M,mode=1777",
                  "WorkingDirectory=/work", "BindReadOnlyPaths=/usr /lib -/lib64 /bin " + " ".join(binds)]

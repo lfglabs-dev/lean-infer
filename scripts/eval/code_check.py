@@ -10,17 +10,19 @@ import tempfile
 
 from eval.sandbox import Sandbox, put
 
-# The tests see the names of the program, because some of them use its helpers, but cannot replace them for the program itself.
+# The tests see the helpers that the problem gives and the asked function, not the program's other names, which could hide their own.
 DRIVER = """import json, os, sys, types
 job = json.load(open("/in/job"))
 done = os.dup(1)
 os.dup2(2, 1)
 module = sys.modules["answer"] = types.ModuleType("answer")
-exec(compile(job["program"], "answer", "exec"), module.__dict__)
+exec(compile(job["before"], "before", "exec"), module.__dict__)
 names = dict(module.__dict__)
+exec(compile(job["program"], "answer", "exec"), module.__dict__)
+names[job["entry"]] = module.__dict__[job["entry"]]
 exec(compile(job["tests"], "tests", "exec"), names)
 if job["check"]:
-    names["check"](module.__dict__[job["entry"]])
+    names["check"](names[job["entry"]])
 os.write(done, job["token"].encode())
 os._exit(0)
 """
@@ -30,10 +32,14 @@ class Runner(Sandbox):
     def __init__(self, seconds=60, memory="4G"):
         super().__init__({}, {"OPENBLAS_NUM_THREADS": "1"}, seconds, memory, 1 << 20)
 
+    def ready(self):
+        """Whether the tests can run at all: without numpy every program would fail."""
+        return self.check({"before": "", "answer": "import numpy", "entry": "f", "check": False}, "f = 1") == "passed"
+
     def check(self, item, program):
         """How the program did: passed, failed, timeout, memory or crash. Never text of the program."""
         token = secrets.token_hex(16)
-        job = {"program": item["before"] + program, "tests": item["answer"], "entry": item["entry"], "check": item["check"], "token": token}
+        job = {"before": item["before"], "program": program, "tests": item["answer"], "entry": item["entry"], "check": item["check"], "token": token}
         with tempfile.TemporaryDirectory() as tmp:
             os.chmod(tmp, 0o755)
             put(tmp, "job", json.dumps(job).encode())

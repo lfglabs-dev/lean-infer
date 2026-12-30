@@ -283,5 +283,5 @@ def lean_file(text):
 
 def program(text, entry):
     """The last closed Python code block that defines `entry`, or None: a block with an example of its use may follow."""
-    found = [b for b in map(textwrap.dedent, blocks(text, "python3?|py")) if re.search(rf"^(?:def|class) +{entry}\b|^{entry} *=", b, re.M)]
+    found = [b for b in map(textwrap.dedent, blocks(text, "python3?|py")) if re.search(rf"^(?:def|class) +{entry}\b|^{entry} *=(?!=)", b, re.M)]
     return found[-1] if found else None
