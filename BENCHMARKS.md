@@ -321,8 +321,9 @@ of a model's answers: that is only measured.
   process of its own with 6 seconds. What the program wrote is compared outside of the sandbox, and the right outputs are never
   inside, so a program cannot deceive this check. On 74 programs that a model wrote for the calibration problems, and 148
   altered copies of them, it gives the same verdict as the
-  [official program](https://github.com/LiveCodeBench/LiveCodeBench) in all 222 cases, of which 35 pass. Unlike there, a program that
-  ends with an error code after a right output fails. Problems with several right outputs
+  [official program](https://github.com/LiveCodeBench/LiveCodeBench) in all 222 cases, of which 33 pass. Unlike there, a program that
+  ends with an error code after a right output fails; it runs as a normal program with a real standard input; tuples inside a result count as lists, and
+  the keys of a dictionary as text; all tests of a problem together have 300 seconds and 64 MiB of output. Problems with several right outputs
   or with rounding are judged as strictly as in the official program.
 - [ifeval.py](scripts/eval/ifeval.py): the 25 rules of IFEval, for example a number of words or an answer in JSON. An
   answer is right if it follows every rule of its prompt. It needs nltk with its `punkt_tab` data, and langdetect. On the

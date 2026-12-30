@@ -71,10 +71,12 @@ def contest_tests(item):
 
 
 def numbers(line):
+    """The numbers of a line, or None if it holds anything else. A signalling NaN is none: comparing it is an error."""
     try:
-        return [Decimal(x) for x in line.split()]
+        values = [Decimal(x) for x in line.split()]
     except InvalidOperation:
         return None
+    return None if any(x.is_snan() for x in values) else values
 
 
 def same_output(got, want, method):
@@ -110,6 +112,6 @@ class Contest(Sandbox):
             if said["how"] in ("failed", "timeout", "crash"):
                 return said["how"]
             good = all(same_output(got, want, item["method"]) for got, (_, want) in zip(said["outputs"], tests, strict=True))
-        except (ValueError, LookupError, TypeError, AttributeError, RecursionError):  # the program can write anything, also in the place of the runner
+        except (ValueError, LookupError, TypeError, AttributeError, ArithmeticError, RecursionError):  # the program can write anything, also in the place of the runner
             return "failed"
         return "passed" if good else "failed"

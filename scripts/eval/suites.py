@@ -182,7 +182,7 @@ def items(folder, name):
                    "classes": {c: SIMULATED[c][0] for c in r["involved_classes"]}, "config": r["initial_config"], "long": name == "bfcl_turns_long"}
         return
     if name == "livecodebench":  # the two newest parts: contests from September 2024 to April 2025
-        for r in rows(folder, "livecodebench_5") + rows(folder, "livecodebench_6"):
+        for r in (r for part in ("livecodebench_5", "livecodebench_6") for r in rows(folder, part)):  # one large file at a time
             method = json.loads(r["metadata"]).get("func_name")
             how = (f"Complete the method. Answer with the whole class in one ```python code block, with its imports and without examples or tests.\n\n```python\n{r['starter_code'].rstrip()}\n```" if method else
                    f"Read the input from standard input and write only the answer to standard output. {CODE}")

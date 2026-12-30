@@ -69,7 +69,10 @@ CONTEST = {
     "dies": (SUM, "import ctypes\nctypes.string_at(0)\n", "crash"),
     "eats memory": (SUM, "a = bytearray(10**9)\n", "memory"),
     "finds no answers": (SUM, "import os\nassert sorted(os.listdir('/in')) == ['0', '1', 'job', 'program', 'run.py']\nassert 'output' not in open('/in/job').read()\n" + READ, "passed"),
-    "keeps nothing between tests": (SUM, "import os\nassert not os.listdir('/work')\nopen('/work/x', 'w').close()\n" + READ, "failed"),
+    "finds nothing of the test before": (SUM, "import os\nfor d in ('/work/', '/dev/shm/'):\n    assert not os.listdir(d)\n    open(d + 'x', 'w').close()\n    os.mkdir(d + 'y')\n    os.symlink('/usr', d + 'z')\n" + READ, "passed"),
+    "not a number": (SUM, "print('sNaN')\n", "failed"),
+    "error code after the answer": (SUM, READ + "sys.exit(1)\n", "failed"),
+    "much output before it never ends": (SUM, "input()\nn = len(input().split())\nif n == 3:\n    while True: pass\nprint('\\0' * 900000)\n", "timeout"),
     "method": (TWICE, "class Solution:\n    def add(self, a: List[int], b: int) -> List[int]:\n        print('debug')\n        return [x + b for x in a]\n", "passed"),
     "tuple": (TWICE, "class Solution:\n    def add(self, a, b):\n        return tuple(x + b for x in a)\n", "passed"),
     "wrong method": (TWICE, "class Solution:\n    def add(self, a, b):\n        return a\n", "failed"),
@@ -104,7 +107,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_same_output(self):
         for got, want, same in (("1\n2", "1\n2\n", True), ("1 2", "1\n2", False), ("1  2", "1 2", True), ("a  b", "a b", False), ("0.10", "0.1", True), ("0.1000001", "0.1", False),
-                                ("1e2", "100", True), ("Yes", "YES", False), ("", "", True), ("nan", "nan", True), ("nan 1", "nan 1.0", False), ("50000000000000001", "50000000000000000", False)):
+                                ("1e2", "100", True), ("Yes", "YES", False), ("", "", True), ("nan", "nan", True), ("nan 1", "nan 1.0", False), ("sNaN", "1", False), ("sNaN 1", "sNaN 1.0", False), ("1", "-sNaN", False), ("50000000000000001", "50000000000000000", False)):
             self.assertEqual(code_check.same_output(got, want, ""), same, (got, want))
         for got, want, same in (("[1, 2]", "[1,2]", True), ("1", "1.0", True), ("[2, 1]", "[1,2]", False), ('"a"', '"a"', True), ("null", "0", False)):
             self.assertEqual(code_check.same_output(got, want, "f"), same, (got, want))

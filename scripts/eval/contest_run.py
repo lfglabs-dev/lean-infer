@@ -3,6 +3,7 @@ With a method's name the program is a class `Solution`, the input has one JSON v
 The right outputs are not here, so a program can neither read them nor report a pass."""
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -29,6 +30,14 @@ with open(_out, "w") as _f:
 """
 
 
+def clear():
+    """Empties the folders that a program can write to, so that the next test starts like the first. False if something stays."""
+    for folder in map(Path, ("/work", "/dev/shm")):
+        for x in folder.iterdir():
+            shutil.rmtree(x, ignore_errors=True) if x.is_dir() and not x.is_symlink() else x.unlink(missing_ok=True)
+    return not any(os.listdir(f) for f in ("/work", "/dev/shm"))
+
+
 def main(count, seconds, limit, method):
     outputs, total = [], 0
     for k in range(count):
@@ -37,7 +46,7 @@ def main(count, seconds, limit, method):
             try:
                 code = p.wait(seconds)
             except subprocess.TimeoutExpired:
-                return {"how": "timeout", "outputs": outputs}
+                return {"how": "timeout"}
             finally:
                 try:
                     os.killpg(p.pid, signal.SIGKILL)  # also what it left behind
@@ -45,8 +54,8 @@ def main(count, seconds, limit, method):
                     pass
                 p.wait()
             total += out.seek(0, 2)
-            if code or total > limit:
-                return {"how": "failed" if code >= 0 else "crash", "outputs": outputs}
+            if code or total > limit or not clear():
+                return {"how": "failed" if code >= 0 else "crash"}
             out.seek(0)
             outputs.append(out.read().decode(errors="replace"))
     return {"how": "ok", "outputs": outputs}
