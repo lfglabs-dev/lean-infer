@@ -553,6 +553,7 @@ def parseSamplingParamsJson (body : String) : Qwen4Runtime.SamplingParams :=
     presencePenalty  := pres
     frequencyPenalty := freq
     seed             := seedNat.toUInt64
+    reusePrompt      := (compact.splitOn "\"cache_prompt\":false").length ≤ 1
     refusalAlpha     := if alpha > 0.0 then (if alpha < 1.0 then alpha else 1.0) else 0.0 }
 
 /-- Tokens requested for one loopback completion (capped at 32). -/
@@ -648,11 +649,14 @@ private def formatToolCallsJson (tcs : List (String × String)) : String := Id.r
     idx := idx + 1
   return "[" ++ joinComma items.toList ++ "]"
 
+private def cachedTokensField (st : Qwen4Runtime.RuntimeGenStats) : String :=
+  ",\"prompt_tokens_details\":{\"cached_tokens\":" ++ toString st.reusedTokens ++ "}"
+
 def completionParsedWithStatsJson (parsed : ParsedAssistantResponse) (st : Qwen4Runtime.RuntimeGenStats)
     (maxNewTokens : Nat) (modelId : String := serveModelId) : String :=
   let preMs := max st.prefillMs 1
   let decTenths := Qwen4Runtime.decodeRateTenths st.emittedTokens st.decodeMs
-  let preTenths := (st.promptTokens * 10000) / preMs
+  let preTenths := ((st.promptTokens - st.reusedTokens) * 10000) / preMs
   let hasTools := !parsed.toolCalls.isEmpty
   let finishReason :=
     if hasTools then "tool_calls"
@@ -670,7 +674,7 @@ def completionParsedWithStatsJson (parsed : ParsedAssistantResponse) (st : Qwen4
     reasoningField ++ toolsField ++ "},\"finish_reason\":\"" ++ finishReason ++ "\"}]," ++
     "\"usage\":{\"prompt_tokens\":" ++ toString st.promptTokens ++
     ",\"completion_tokens\":" ++ toString st.emittedTokens ++
-    ",\"total_tokens\":" ++ toString (st.promptTokens + st.emittedTokens) ++ "}," ++
+    ",\"total_tokens\":" ++ toString (st.promptTokens + st.emittedTokens) ++ cachedTokensField st ++ "}," ++
     "\"linfer_telemetry\":{\"prefill_ms\":" ++ toString st.prefillMs ++
     ",\"decode_ms\":" ++ toString st.decodeMs ++
     ",\"prefill_tok_s\":" ++ formatTenthsJson preTenths ++
@@ -717,7 +721,7 @@ def sseUsageChunk (st : Qwen4Runtime.RuntimeGenStats) (modelId : String := serve
   "data: {\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++
     jsonEscape modelId ++ "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" ++ toString st.promptTokens ++
     ",\"completion_tokens\":" ++ toString st.emittedTokens ++
-    ",\"total_tokens\":" ++ toString (st.promptTokens + st.emittedTokens) ++ "}}\n\n"
+    ",\"total_tokens\":" ++ toString (st.promptTokens + st.emittedTokens) ++ cachedTokensField st ++ "}}\n\n"
 
 def sseChunk (tokens : List Nat) (finish : Bool) (modelId : String := serveModelId) : String :=
   sseTextChunk (natListJson tokens) finish modelId

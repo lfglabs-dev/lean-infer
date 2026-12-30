@@ -1383,6 +1383,8 @@ structure RuntimeGenStats where
   mtpAccepted    : Nat
   /-- Completed draft predictions, excluding the anchor and cache warmup. -/
   mtpDrafted     : Nat := 0
+  /-- Prompt tokens whose state came from an earlier prompt. -/
+  reusedTokens   : Nat := 0
   deriving Repr, Inhabited
 
 /-- The first output comes from prefill. A sub-millisecond interval has no measurable rate. -/
@@ -1411,6 +1413,8 @@ structure SamplingParams where
   frequencyPenalty : Float := 0.0
   seed             : UInt64 := 0x9E3779B97F4A7C15
   refusalAlpha     : Float := 0.0
+  /-- Start from the kept state of an earlier prompt with the same beginning. -/
+  reusePrompt      : Bool := true
   deriving Repr, Inhabited
 
 namespace SamplingParams
@@ -1509,6 +1513,7 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
   let greedy := sampling.isGreedy
   let width := if greedy && rt.hasMtp then max 1 (min mtpWidth mtpMaxTreeNodes) else 1
   let residentPositions ← getResidentPositions
+  let whole : UInt32 := if sampling.reusePrompt then 0 else 2
   let t0 ← IO.monoMsNow
   if !greedy then
     -- Sampled decode: prefill `prompt[0..n-1)` (when `n >= 2` and last prompt token is text) so token #0 is sampled from true logits too.
@@ -1529,7 +1534,7 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
     let mut firstTok := 0
     if canSplitLast then
       let prefixIds := promptIds.extract 0 (promptIds.size - 1)
-      let pk ← residentPrefillMm (u32ArrayToByteArray (prefixIds.map (·.toUInt32))) imagesBlob 0
+      let pk ← residentPrefillMm (u32ArrayToByteArray (prefixIds.map (·.toUInt32))) imagesBlob whole
       expPromptLen := (pk >>> 32).toNat + 1
       let lastPromptTok := promptIds.back!.toUInt32
       let vOut ← residentVerify (u32ArrayToByteArray #[lastPromptTok]) 1
@@ -1538,12 +1543,13 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
       firstTok := s0
       rng := rng1
     else
-      let pk ← residentPrefillMm (u32ArrayToByteArray (promptIds.map (·.toUInt32))) imagesBlob 0
+      let pk ← residentPrefillMm (u32ArrayToByteArray (promptIds.map (·.toUInt32))) imagesBlob whole
       expPromptLen := (pk >>> 32).toNat
       firstTok := pk.toUInt32.toNat
+    let reused := (← residentReused 0).toNat
     let t1 ← IO.monoMsNow
     let stats0 : RuntimeGenStats := {
-      promptTokens := expPromptLen, emittedTokens := 0, prefillMs := t1 - t0
+      promptTokens := expPromptLen, emittedTokens := 0, prefillMs := t1 - t0, reusedTokens := reused
       decodeMs := 0, mtpSteps := 0, mtpAccepted := 0 }
     if maxNewTokens == 0 || isStop firstTok then return ([], stats0)
     counts := bumpCount counts firstTok
@@ -1566,14 +1572,15 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
   let crowded := imagesBlob.isEmpty && ((← residentCrowded 0) != 0)
   let (expPromptLen, first) ←
     if imagesBlob.isEmpty then
-      let f ← residentPrefill (u32ArrayToByteArray (promptIds.map (·.toUInt32))) (if width > 1 then 1 else 0)
+      let f ← residentPrefill (u32ArrayToByteArray (promptIds.map (·.toUInt32))) (whole + if width > 1 then 1 else 0)
       pure (promptIds.size, f)
     else
-      let pk ← residentPrefillMm (u32ArrayToByteArray (promptIds.map (·.toUInt32))) imagesBlob (if width > 1 then 1 else 0)
+      let pk ← residentPrefillMm (u32ArrayToByteArray (promptIds.map (·.toUInt32))) imagesBlob (whole + if width > 1 then 1 else 0)
       pure ((pk >>> 32).toNat, pk.toUInt32)
+  let reused := (← residentReused 0).toNat
   let t1 ← IO.monoMsNow
   let mut stats : RuntimeGenStats := {
-    promptTokens := expPromptLen, emittedTokens := 0, prefillMs := t1 - t0
+    promptTokens := expPromptLen, emittedTokens := 0, prefillMs := t1 - t0, reusedTokens := reused
     decodeMs := 0, mtpSteps := 0, mtpAccepted := 0 }
   if maxNewTokens == 0 || isStop first.toNat then return ([], stats)
   if let some cb := onStep? then cb [first.toNat]
@@ -1851,7 +1858,7 @@ private def residentPerplexity (rt : Qwen4Runtime) (tokenIds : Array Nat) (win :
   residentSetAlpha 0
   for ci in [:tokenIds.size / win] do
     let base := ci * win
-    discard <| residentPrefill (bytes base (base + win / 2)) 0
+    discard <| residentPrefill (bytes base (base + win / 2)) 2
     let mut pos := win / 2
     while pos < win - 1 do
       let n := min 8 (win - 1 - pos)

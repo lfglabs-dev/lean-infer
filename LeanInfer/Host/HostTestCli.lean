@@ -521,6 +521,7 @@ def tokenizerChecks : IO (Array Bool) := do
       parsedAssist.reasoning? == some "a" && parsedAssist.content == "ab" &&
       parsedAssist.toolCalls == [("ab", "{}")] &&
       (spParsed.minP - 0.15).abs < 1.0e-6 && (spParsed.refusalAlpha - 1.0).abs < 1.0e-6 &&
+      spParsed.reusePrompt && !(parseSamplingParamsJson "{\"cache_prompt\": false}").reusePrompt &&
       ([("mistral-5-nano", "", 0.0), ("mistral-5-nano", ",\"adaptation_alpha\":0.5", 0.5),
         ("mistral-5-nano-derisked", ",\"adaptation_alpha\":0", 0.0), ("mistral-5-nano", ",\"adaptation_alpha\":40", 1.0),
         ("mistral-5-nano-derisked", ",\"adaptation_alpha\":-3", 0.0)].all fun (model, extra, want) =>
@@ -1078,12 +1079,13 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
       let ppl ← rtPre.evalPerplexity #[1, 2, 3, 4, 5, 6, 7, 8] 4 8
       results := results.push (← check s!"evalPerplexity finite positive ({ppl})" (
         ppl > 1.0 && ppl < 10000.0))
-      let receipt := completionTextWithStatsJson "ok" ⟨512, 4, 1000, 800, 3, 0, 0⟩
+      let receipt := completionTextWithStatsJson "ok" ⟨512, 4, 1000, 800, 3, 0, 0, 256⟩
       results := results.push (← check "decode rate excludes prefill and preserves completion usage" (
         Qwen4Runtime.decodeRateTenths 0 20 == 0 &&
         Qwen4Runtime.decodeRateTenths 1 20 == 0 &&
         Qwen4Runtime.decodeRateTenths 4 0 == 0 &&
         receipt.contains "\"decode_tok_s\":3.7," &&
+        receipt.contains "\"prefill_tok_s\":256.0," && receipt.contains "\"cached_tokens\":256}" &&
         receipt.contains "\"completion_tokens\":4,"))
       let prev ← readLiveTelemetry
       let (one, _) ← rtPre.generateTokens #[1, 2, 3] 1 (publishTelemetry := true)

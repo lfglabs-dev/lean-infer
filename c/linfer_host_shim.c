@@ -3462,9 +3462,17 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_close(uint32_t tag) {
     resident_unlock();
     return rc ? linfer_err("resident close", rc) : lean_io_result_mk_ok(lean_box(0));
 }
+/* `mtp`: 1 fills the drafter's cache, 2 runs the whole prompt even if its start is kept from an earlier one */
+static void resident_fresh(uint32_t mtp) {
+#ifdef LINFER_ENABLE_CUDA
+    if (resident_share()) g_share.r->fresh = (mtp & 2) != 0;
+#endif
+    (void)mtp;
+}
 LEAN_EXPORT lean_obj_res linfer_resident_session_prefill(b_lean_obj_arg tokens, uint32_t mtp) {
     int32_t next = 0;
     resident_lock();
+    resident_fresh(mtp); mtp &= 1;
     if (g_resident) g_resident_ops->clear(g_resident);
     size_t n = lean_sarray_size(tokens) / 4;
     int rc = !g_resident || !n || n > INT_MAX || lean_sarray_size(tokens) % 4 ? EINVAL
@@ -3474,6 +3482,7 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_prefill(b_lean_obj_arg tokens, 
 LEAN_EXPORT lean_obj_res linfer_resident_session_prefill_mm(b_lean_obj_arg tokens, b_lean_obj_arg images, uint32_t mtp) {
     int32_t next = 0, exp_len = 0;
     resident_lock();
+    resident_fresh(mtp); mtp &= 1;
     if (g_resident) g_resident_ops->clear(g_resident);
     size_t n = lean_sarray_size(tokens) / 4;
     size_t ilen = lean_sarray_size(images);
@@ -3548,6 +3557,7 @@ RESIDENT_CHAT(linfer_resident_session_chats, (uint32_t n), int, ((void)n, SHARED
 RESIDENT_CHAT(linfer_resident_session_take, (uint32_t tag), int, ((void)tag, SHARED((s_take(&g_share), 0), (s_take(&g_share), 0), 0)), ((void)out, lean_box(0)))
 RESIDENT_CHAT(linfer_resident_session_release, (uint32_t tag), int, ((void)tag, SHARED((s_release(&g_share), 0), (s_release(&g_share), 0), 0)), ((void)out, lean_box(0)))
 RESIDENT_CHAT(linfer_resident_session_crowded, (uint32_t tag), int, ((void)tag, SHARED((out = s_crowded(&g_share), 0), (out = m5_s_crowded(resident_m5()), 0), 0)), lean_box_uint32((uint32_t)out))
+RESIDENT_CHAT(linfer_resident_session_reused, (uint32_t tag), int, ((void)tag, SHARED((out = g_share.r->reused, 0), 0, 0)), lean_box_uint32((uint32_t)out))
 RESIDENT_CHAT(linfer_resident_session_move, (uint32_t tag), int32_t, ((void)tag, SHARED(s_move(&g_share, &out), m5_s_move(resident_m5(), &out), ENOTSUP)), lean_box_uint32((uint32_t)out))
 #ifdef LINFER_ENABLE_CUDA
 static int resident_step(uint32_t slot, uint32_t tok, uint32_t width, lean_object **out) { /* n tokens, the n greedy tokens after them, the number of drafts made */
@@ -4159,6 +4169,7 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_chats(uint32_t n) { (void)n; re
 LEAN_EXPORT lean_obj_res linfer_resident_session_take(uint32_t n) { (void)n; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_release(uint32_t n) { (void)n; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_crowded(uint32_t n) { (void)n; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_resident_session_reused(uint32_t n) { (void)n; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_move(uint32_t n) { (void)n; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_drop(uint32_t n) { (void)n; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_step(uint32_t slot, uint32_t tok, uint32_t width) { (void)slot; (void)tok; (void)width; return resident_absent(); }

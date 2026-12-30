@@ -74,7 +74,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 4177 lines, fnv1a64=0x63d01066441abf71
+`c/linfer_host_shim.c`, 4188 lines, fnv1a64=0xde2e3fe14b586f9a
 `c/linfer_backend.h`, 150 lines, fnv1a64=0x89babca6ff1ccf2e
 `c/linfer_backend_cpu.h`, 28 lines, fnv1a64=0x85bf43c0c8f8b916
 `c/linfer_backend_cdsp.h`, 30 lines, fnv1a64=0xf96c68f0c1e0ac3f
@@ -82,7 +82,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 `c/linfer_backend_amx.h`, 209 lines, fnv1a64=0x1b09d601569856a1
 `c/linfer_backend_ane.h`, 131 lines, fnv1a64=0x01343d2d2095d4b0
 `c/linfer_backend_gpu.h`, 691 lines, fnv1a64=0x732a9545c8daaf36
-`LeanInfer/Host/OdirectFfi.lean`, 226 lines, fnv1a64=0xfa69a4c3f697acc1
+`LeanInfer/Host/OdirectFfi.lean`, 230 lines, fnv1a64=0x3297ed094aa66975
 
 - **Does:** Forty-three Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
   `linfer_odirect_size`, `linfer_odirect_pread`, `linfer_odirect_pwrite`, `linfer_odirect_close`,
@@ -94,7 +94,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
   `linfer_resident_session_prefill`, `linfer_resident_session_draft`,
   `linfer_resident_session_verify`, `linfer_resident_session_accept`,
   `linfer_resident_session_chats`, `linfer_resident_session_take`, `linfer_resident_session_release`,
-  `linfer_resident_session_crowded`, `linfer_resident_session_move`, `linfer_resident_session_step`,
+  `linfer_resident_session_crowded`, `linfer_resident_session_reused`, `linfer_resident_session_move`, `linfer_resident_session_step`,
   `linfer_resident_session_keep`,
   `linfer_resident_session_drop`,
   `linfer_cohere_asr_session_open`, `linfer_cohere_asr_session_close`,
@@ -351,7 +351,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `cuda/vit.cu`, 609 lines, fnv1a64=0x416680cab5b8ceea
 `cuda/vit.h`, 646 lines, fnv1a64=0x8f42790f0bfba3d2
 `cuda/resident.cu`, 1883 lines, fnv1a64=0x6e97a77f778a18e8
-`cuda/resident.h`, 1322 lines, fnv1a64=0x9468a0fb8c1c967d
+`cuda/resident.h`, 1380 lines, fnv1a64=0x33445837f8019192
 `cuda/mistral5_format.h`, 151 lines, fnv1a64=0x07fbe52d53e664a3
 `cuda/mistral5_cuda.cu`, 3246 lines, fnv1a64=0xb0c3dd987ecedee6
 `cuda/mistral5_cuda.h`, 1726 lines, fnv1a64=0xe5b209351c1363dc
@@ -362,7 +362,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `cuda/qwen3_tei.cu`, 656 lines, fnv1a64=0x70fc530b84cb95bf
 `cuda/qwen3_tei.h`, 1113 lines, fnv1a64=0x27dc93ccc13d69b5
 `cuda/share.h`, 60 lines, fnv1a64=0x010e312190a7dad7
-`tests/cuda_resident.c`, 222 lines, fnv1a64=0xcec4aeb8a43de312
+`tests/cuda_resident.c`, 283 lines, fnv1a64=0x3371d6bf8308c27e
 `tests/cuda_head.c`, 99 lines, fnv1a64=0x02daa88a4edf33a6
 `tests/cuda_attention.c`, 41 lines, fnv1a64=0xb465abd81ae62525
 `tests/cuda_experts.c`, 101 lines, fnv1a64=0xcf7d35bb40ab8282
