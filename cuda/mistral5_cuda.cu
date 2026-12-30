@@ -14,6 +14,7 @@ typedef int int32_t;
 typedef unsigned int uint32_t;
 typedef unsigned long size_t;
 typedef unsigned long long uint64_t;
+typedef long long int64_t;
 typedef unsigned uint4 __attribute__((ext_vector_type(4)));
 typedef float float4 __attribute__((ext_vector_type(4)));
 struct __align__(8) float2 { float x, y; };
@@ -208,9 +209,28 @@ DEV float warp_max(float v) {
     return v;
 }
 
-DEV void atomic_add_f32(float *p, float v) {
-    float old;
-    asm volatile("atom.global.add.f32 %0, [%1], %2;" : "=f"(old) : "l"(p), "f"(v) : "memory");
+// Sums that several blocks add to are kept as integers in steps of 2^-32: a sum of floats would depend on which block comes first,
+// and with it the text. Up to 128 values may go into one sum (at most 80 do: 10 experts per token, 8 blocks each). A value that is not
+// finite or not below 2^15 counts as 2^55. The others add less than 2^54 in size, so a sum with such a value lies between 2^54 and 2^63,
+// which from_fixed reads as NaN, and a sum without one lies below 2^54.
+DEV void add_fixed(int64_t *p, float v) {
+    int64_t q;
+    asm("cvt.rni.s64.f32 %0, %1;" : "=l"(q) : "f"(v * 4294967296.0f));
+    if (!(fabsf(v) < 32768.0f)) q = 1ll << 55;
+    asm volatile("{ .reg .u64 g; cvta.to.global.u64 g, %0; red.global.add.u64 [g], %1; }" : : "l"(p), "l"(q) : "memory");
+}
+
+DEV float from_fixed(int64_t q) {
+    float v;
+    asm("cvt.rn.f32.s64 %0, %1;" : "=f"(v) : "l"(q));
+    return q > (1ll << 54) ? __builtin_nanf("") : v * 2.3283064365386963e-10f;
+}
+
+// Bit i: whether `x` holds in lane i of this warp.
+DEV uint32_t ballot(int x) {
+    uint32_t bits;
+    asm volatile("{ .reg .pred p; setp.ne.s32 p, %1, 0; vote.sync.ballot.b32 %0, p, 0xffffffff; }" : "=r"(bits) : "r"(x));
+    return bits;
 }
 
 DEV int atomic_add_i32(int *p, int v) {
@@ -420,6 +440,22 @@ __global__ void k_m5_rmsnorm_q(float *x_inout, const float *res_add, const float
     if (out_q && out_s) {
         quant_smem_to_mxfp8(smem_y, out_q + (size_t)m * D, out_s + (size_t)m * (D >> 5), D);
     }
+}
+
+// 3b. RMSNorm of the experts' sum [M, 768], which the W2 kernels leave as integers (see add_fixed)
+__global__ void k_m5_moe_norm(const int64_t *sum, const float *norm_w, float *out_f, float eps, int M) {
+    int m = blockIdx.x;
+    if (m >= M) return;
+    int tid = threadIdx.x;
+    __shared__ float smem_red[16];
+    float x[3], sq = 0.0f;
+    UNROLL for (int k = 0; k < 3; ++k) {
+        x[k] = from_fixed(sum[(size_t)m * 768 + k * 256 + tid]);
+        sq = fmaf(x[k], x[k], sq);
+    }
+    float rms = rsqrtf_exact(cta_sum_256(sq, smem_red) / 768.0f + eps);
+    UNROLL for (int k = 0; k < 3; ++k)
+        out_f[(size_t)m * 768 + k * 256 + tid] = bf16_round(x[k] * rms * bf16_round(norm_w[k * 256 + tid]));
 }
 
 // 4. Mean-subtracted LayerNorm (with weight & bias) + optional MXFP8 quantize (for DSA indexer.q_input_norm)
@@ -1553,7 +1589,7 @@ __global__ void k_m5_dsa_cache_write(
     int m = blockIdx.x;
     if (m >= M) return;
     int tid = threadIdx.x; // 0..127 (4 warps)
-    __shared__ float smem_red[4];
+    __shared__ float smem_red[4], smem_sq[4], smem_max[4]; // one per sum: a warp may write the next while another still reads the last
 
     int slot = d_pos[m].slot;
     int pos  = d_pos[m].pos;
@@ -1598,14 +1634,14 @@ __global__ void k_m5_dsa_cache_write(
     float kmean = (smem_red[0] + smem_red[1] + smem_red[2] + smem_red[3]) * (1.0f / 128.0f);
     float kc = kv_val - kmean;
     float kvsq = warp_sum(kc * kc);
-    if ((tid & 31) == 0) smem_red[tid >> 5] = kvsq;
+    if ((tid & 31) == 0) smem_sq[tid >> 5] = kvsq;
     __syncthreads();
-    float kinv = rsqrtf_exact((smem_red[0] + smem_red[1] + smem_red[2] + smem_red[3]) * (1.0f / 128.0f) + 1e-6f);
+    float kinv = rsqrtf_exact((smem_sq[0] + smem_sq[1] + smem_sq[2] + smem_sq[3]) * (1.0f / 128.0f) + 1e-6f);
     float kn = bf16_round(fmaf(kc * kinv, bf16_round(k_norm_w[tid]), bf16_round(k_norm_b[tid])));
     float kamax = warp_max(fabsf(kn));
-    if ((tid & 31) == 0) smem_red[tid >> 5] = kamax;
+    if ((tid & 31) == 0) smem_max[tid >> 5] = kamax;
     __syncthreads();
-    float kmax_all = fmaxf(fmaxf(smem_red[0], smem_red[1]), fmaxf(smem_red[2], smem_red[3]));
+    float kmax_all = fmaxf(fmaxf(smem_max[0], smem_max[1]), fmaxf(smem_max[2], smem_max[3]));
     float k_inv_s;
     uint8_t k_ue = ue8m0_from_amax(kmax_all, 1e-10f, k_inv_s);
     idx_k_fp8[row_off * 128 + tid] = f32_to_e4m3(kn * k_inv_s);
@@ -1715,8 +1751,7 @@ __global__ void k_m5_dsa_topk(const float *scores_out, const M5SlotPos *d_pos,
     __shared__ int hist[256];
     __shared__ uint32_t s_prefix;
     __shared__ int s_rem;
-    __shared__ int s_write_gt;
-    __shared__ int s_write_eq;
+    __shared__ uint32_t s_gt[8], s_eq[8];
 
     const float *sc = scores_out + (size_t)m * score_stride;
     if (tid == 0) { s_prefix = 0u; s_rem = 2048; }
@@ -1757,29 +1792,30 @@ __global__ void k_m5_dsa_topk(const float *scores_out, const M5SlotPos *d_pos,
         __syncthreads();
     }
 
-    // Collect all indices with sortable > s_prefix, then fill remaining ties == s_prefix
-    if (tid == 0) { s_write_gt = 0; s_write_eq = s_rem; }
-    __syncthreads();
-
+    // Collect in rising order all indices above the threshold and the first `s_rem` equal to it: the attention sums in this order
     uint32_t thresh = s_prefix;
-    for (int i = tid; i < seq_len; i += 256) {
-        uint32_t su = f32_to_sortable(sc[i]);
-        if (su > thresh) {
-            int pos = __nvvm_atom_add_gen_i(&s_write_gt, 1);
+    int ties = s_rem, gt_seen = 0, eq_seen = 0;
+    int warp = tid >> 5, lane = tid & 31;
+    uint32_t before = (1u << lane) - 1u;
+    for (int base = 0; base < seq_len; base += 256) {
+        int i = base + tid;
+        uint32_t su = (i < seq_len) ? f32_to_sortable(sc[i]) : 0u;
+        int gt = i < seq_len && su > thresh, eq = i < seq_len && su == thresh;
+        uint32_t bg = ballot(gt), be = ballot(eq);
+        if (lane == 0) { s_gt[warp] = bg; s_eq[warp] = be; }
+        __syncthreads();
+        int g = gt_seen + __builtin_popcount(bg & before), e = eq_seen + __builtin_popcount(be & before);
+        UNROLL for (int w = 0; w < 8; ++w) {
+            int cg = __builtin_popcount(s_gt[w]), ce = __builtin_popcount(s_eq[w]);
+            if (w < warp) { g += cg; e += ce; }
+            gt_seen += cg;
+            eq_seen += ce;
+        }
+        if (gt || (eq && e < ties)) {
+            int pos = g + (e < ties ? e : ties);
             if (pos < 2048) out_row[pos] = i;
         }
-    }
-    __syncthreads();
-    int base_eq = s_write_gt;
-    for (int i = tid; i < seq_len; i += 256) {
-        uint32_t su = f32_to_sortable(sc[i]);
-        if (su == thresh) {
-            int k = __nvvm_atom_add_gen_i(&s_write_eq, -1);
-            if (k > 0) {
-                int pos = base_eq + (k - 1);
-                if (pos < 2048) out_row[pos] = i;
-            }
-        }
+        __syncthreads();
     }
 }
 
@@ -2125,7 +2161,7 @@ __global__ __launch_bounds__(128, 2) void k_m5_dsa_mqa_batch(
 __global__ void k_m5_moe_route_quant(
     const float *logits, const float *router_biases, const float *lat_in,
     int32_t *top_ids, float *top_weights,
-    uint8_t *lat_q, uint8_t *lat_s, float *routed_out_zero,
+    uint8_t *lat_q, uint8_t *lat_s, int64_t *routed_out_zero,
     float router_tau, int M) {
     int m = blockIdx.x;
     if (m >= M) return;
@@ -2145,8 +2181,8 @@ __global__ void k_m5_moe_route_quant(
         s_keys[e] = sc + router_biases[e];
     }
     // Also zero routed_out [M, 768] and quantize lat_in [M, 768] -> MXFP8 (24 blocks of 32!)
-    float *ro = routed_out_zero + (size_t)m * 768;
-    for (int d = tid; d < 768; d += 256) ro[d] = 0.0f;
+    int64_t *ro = routed_out_zero + (size_t)m * 768;
+    for (int d = tid; d < 768; d += 256) ro[d] = 0;
 
     int w = tid >> 5, lane = tid & 31;
     const float *lr = lat_in + (size_t)m * 768;
@@ -2546,7 +2582,7 @@ __global__ __launch_bounds__(192, 4) void k_m5_moe_w2_sparse(
     const float *interm_f32,
     const int32_t *active_eids, const int32_t *exp_offsets, const int32_t *exp_counts,
     const int32_t *pair_tok, const float *pair_w,
-    float *routed_out) {
+    int64_t *routed_out) {
     int ks    = blockIdx.x; // 0..7
     int a_idx = blockIdx.y;
     int eid = active_eids[a_idx];
@@ -2556,31 +2592,36 @@ __global__ __launch_bounds__(192, 4) void k_m5_moe_w2_sparse(
     if (m_cnt <= 0 || m_cnt > 4) return; // m_cnt > 4 handled by k_m5_moe_w2_tc!
 
     __shared__ uint16_t s_nz_kp[256];
-    __shared__ int s_nnz;
+    __shared__ uint32_t s_nz[8];
 
     int tid = threadIdx.x; // 0..191
-    if (tid == 0) s_nnz = 0;
-    __syncthreads();
+    int warp = tid >> 5, lane = tid & 31;
 
     int kp_begin = ks * 256;
-    int kp_end   = kp_begin + 256;
 
     // Scan 256 kpairs in this K-split for any non-zero activation across the 1..4 tokens
-    for (int kp = kp_begin + tid; kp < kp_end; kp += 192) {
+    for (int w = warp; w < 8; w += 6) {
+        int kp = kp_begin + w * 32 + lane;
         int nz = 0;
         for (int m = 0; m < m_cnt; ++m) {
             const float *ar = interm_f32 + (size_t)(p_start + m) * 4096 + kp * 2;
             if (ar[0] != 0.0f || ar[1] != 0.0f) { nz = 1; break; }
         }
-        if (nz) {
-            int pos = __nvvm_atom_add_gen_i(&s_nnz, 1);
-            s_nz_kp[pos] = (uint16_t)kp;
-        }
+        uint32_t bits = ballot(nz);
+        if (lane == 0) s_nz[w] = bits;
     }
     __syncthreads();
 
-    int nnz = s_nnz;
+    // List them in rising order: the order of the sum below must not depend on which thread is first
+    int nnz = 0;
+    for (int w = 0; w < 8; ++w) {
+        uint32_t bits = s_nz[w];
+        if (w % 6 == warp && ((bits >> lane) & 1u))
+            s_nz_kp[nnz + __builtin_popcount(bits & ((1u << lane) - 1u))] = (uint16_t)(kp_begin + w * 32 + lane);
+        nnz += __builtin_popcount(bits);
+    }
     if (nnz == 0) return;
+    __syncthreads();
 
     const uint8_t *w2_w = all_w2_w + (size_t)eid * (2048 * 768);
     const uint8_t *w2_s = all_w2_s + (size_t)eid * (128 * 768);
@@ -2627,9 +2668,9 @@ __global__ __launch_bounds__(192, 4) void k_m5_moe_w2_sparse(
         if (m < m_cnt) {
             int tok = pair_tok[p_start + m];
             float rw = pair_w[p_start + m];
-            float *dst = routed_out + (size_t)tok * 768 + r4;
+            int64_t *dst = routed_out + (size_t)tok * 768 + r4;
             UNROLL for (int j = 0; j < 4; ++j) {
-                atomic_add_f32(dst + j, acc[m][j] * rw);
+                add_fixed(dst + j, acc[m][j] * rw);
             }
         }
     }
@@ -2643,7 +2684,7 @@ __global__ __launch_bounds__(256, 2) void k_m5_moe_w2_tc(
     const uint8_t *interm_q, const uint8_t *interm_s,
     const int32_t *active_eids, const int32_t *exp_offsets, const int32_t *exp_counts,
     const int32_t *pair_tok, const float *pair_w,
-    float *routed_out, int min_mcnt) {
+    int64_t *routed_out, int min_mcnt) {
     int a_idx = blockIdx.y;
     int eid = active_eids[a_idx];
     if (eid < 0) return;
@@ -2753,7 +2794,7 @@ __global__ __launch_bounds__(256, 2) void k_m5_moe_w2_tc(
                             int tok = pair_tok[p_start + sub_m0 + tok_i];
                             float rw = pair_w[p_start + sub_m0 + tok_i];
                             int out_r = r_tile + w_row * 32 + ir * 16 + rows[q];
-                            atomic_add_f32(routed_out + (size_t)tok * 768 + out_r, bf16_round(acc[ir][it][q]) * rw);
+                            add_fixed(routed_out + (size_t)tok * 768 + out_r, bf16_round(acc[ir][it][q]) * rw);
                         }
                     }
                 }
@@ -2835,7 +2876,7 @@ __global__ __launch_bounds__(256, 2) void k_m5_q2_screen(
 }
 
 // 22. Exact Rescore of Q2-Screened Candidates + Exact Greedy Argmax (256 candidates within margin 12.0 of Q2 best!)
-//     Pass 1 (`k_m5_q2_candidates`): finds row max & collects up to 1024 candidate token IDs with approx >= best - 12.0f.
+//     Pass 1 (`k_m5_q2_candidates`): finds row max & collects up to 2048 candidate token IDs with approx >= best - 11.0f.
 //     Pass 2 (`k_m5_rescore_argmax`): computes exact MXFP8 dot product on every candidate and picks exact argmax!
 __global__ void k_m5_q2_candidates(const float *approx_logits, int32_t *cand_ids, int32_t *cand_cnt, int M) {
     int m = blockIdx.x;
@@ -2860,29 +2901,27 @@ __global__ void k_m5_q2_candidates(const float *approx_logits, int32_t *cand_ids
     }
     __syncthreads();
 
-    float cutoff = s_best - 11.0f;
+    // Take every token within the margin. If that is more than 2048, narrow it: which tokens are left must not depend on which thread is
+    // first. At margin 0 (thousands of equal maxima) each thread takes at most 8, and 8 * 256 = 2048 always fit.
     int32_t *out = cand_ids + (size_t)m * 2048;
-    for (int i = tid; i < 262144; i += 256) {
-        if (row[i] >= cutoff) {
-            int pos = __nvvm_atom_add_gen_i(&s_cnt, 1);
-            if (pos < 2048) out[pos] = i;
-        }
-    }
-    __syncthreads();
-    // If > 2048 passed 11.0f margin, tighten to 7.0f so we never drop the true top-1!
-    if (s_cnt > 2048) {
-        if (tid == 0) s_cnt = 0;
-        __syncthreads();
-        cutoff = s_best - 7.0f;
-        for (int i = tid; i < 262144; i += 256) {
+    for (float margin = 11.0f;; margin = margin > 8.0f ? 7.0f : margin > 0.5f ? margin * 0.5f : 0.0f) {
+        float cutoff = s_best - margin;
+        int left = margin > 0.0f ? 1024 : 8;
+        for (int i = tid; i < 262144 && left > 0; i += 256) {
             if (row[i] >= cutoff) {
                 int pos = __nvvm_atom_add_gen_i(&s_cnt, 1);
                 if (pos < 2048) out[pos] = i;
+                --left;
             }
         }
         __syncthreads();
+        int n = s_cnt; // read by all threads before one of them clears it
+        __syncthreads();
+        if (n <= 2048) break;
+        if (tid == 0) s_cnt = 0;
+        __syncthreads();
     }
-    if (tid == 0) cand_cnt[m] = s_cnt < 2048 ? s_cnt : 2048;
+    if (tid == 0) cand_cnt[m] = s_cnt;
 }
 
 // 32-CTA-per-row parallel candidate rescore (`Grid = (32, M)`) + 32-way pick -> cuts Q2 LM Head from 5.2ms to 1.2ms!

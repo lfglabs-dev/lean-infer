@@ -31,6 +31,7 @@ enum {
     X(embed_streams,      "k_m5_embed_streams") \
     X(wide_write_read,    "k_m5_wide_write_read") \
     X(rmsnorm_q,          "k_m5_rmsnorm_q") \
+    X(moe_norm,           "k_m5_moe_norm") \
     X(layernorm_q,        "k_m5_layernorm_q") \
     X(mtp_concat_norm_q,  "k_m5_mtp_concat_norm_q") \
     X(clamped_relu2_q,    "k_m5_clamped_relu2_q") \
@@ -168,7 +169,7 @@ typedef struct {
     Dev d_moe_interm_f;           // F32[M5_CHUNK * 10, 4096]
     Dev d_moe_interm_q;           // E4M3[M5_CHUNK * 10, 4096]
     Dev d_moe_interm_s;           // UE8M0[M5_CHUNK * 10, 128]
-    Dev d_moe_lat_out;            // F32[M5_CHUNK, 768]
+    Dev d_moe_lat_out;            // I64[M5_CHUNK, 768], steps of 2^-32
     Dev d_moe_lat_norm;           // F32[M5_CHUNK, 768]
     Dev d_routed_out;             // F32[M5_CHUNK, 3072]
     // Final hidden, logits, Q2 screen & MTP workspace
@@ -186,8 +187,12 @@ typedef struct {
     Dev d_vit_p_in, d_vit_h, d_vit_norm, d_vit_qkv, d_vit_attn, d_vit_w13, d_vit_mid;
     Dev d_vit_rc, d_vit_midx, d_vit_merged, d_vit_win, d_vit_vis, d_vis_map;
 
-    // Pinned host staging
-    int32_t *h_tok;
+    // Pinned host staging. A copy may still wait for the stream when the next step is prepared, so steps take turns (m5_stage_next)
+#define M5_STAGES 4
+#define M5_STAGE_BYTES (M5_CHUNK * (4 + sizeof(M5SlotPosH)))
+    uint8_t *h_stage;             // M5_STAGES times tokens and positions
+    int      staged;              // how many of them may still be read
+    int32_t *h_tok;               // those of the step being prepared
     M5SlotPosH *h_pos;
     int32_t *h_out_tok;
     float   *h_out_prob;
@@ -382,10 +387,8 @@ static inline void m5_run_routed_moe(LinferMistral5 *r, void *st, const Lmn5Bloc
              M5A(r->d_moe_ptok), M5A(r->d_moe_pw), M5A(r->d_moe_lat_out), M5I(1));
     }
 
-    Dev zero = 0;
-    M5GO(st, rmsnorm_q, M, 1, 256,
-         M5A(r->d_moe_lat_out), M5A(zero), M5A(zero), M5A(B + bo->moe_lat_norm),
-         M5A(r->d_moe_lat_norm), M5A(zero), M5A(zero), M5I(LMN5_LATENT), M5FL(1e-5f), M5I(M));
+    M5GO(st, moe_norm, M, 1, 256,
+         M5A(r->d_moe_lat_out), M5A(B + bo->moe_lat_norm), M5A(r->d_moe_lat_norm), M5FL(1e-5f), M5I(M));
     m5_linear_bf16(r, st, B + bo->moe_up_bf16, r->d_moe_lat_norm, r->d_routed_out, LMN5_HIDDEN, LMN5_LATENT, M, 0);
 }
 
@@ -755,7 +758,7 @@ static inline int linfer_m5_close(LinferMistral5 *r) {
         if (r->ev_fork && r->cuEventDestroy_v2) r->cuEventDestroy_v2(r->ev_fork);
         if (r->ev_join && r->cuEventDestroy_v2) r->cuEventDestroy_v2(r->ev_join);
         if (r->mapped_host && r->cuMemFreeHost) r->cuMemFreeHost(r->mapped_host);
-        if (r->h_tok && r->cuMemFreeHost)       r->cuMemFreeHost(r->h_tok);
+        if (r->h_stage && r->cuMemFreeHost)     r->cuMemFreeHost(r->h_stage);
     }
     int rc = r->ctx ? r->cuCtxDestroy_v2(r->ctx) : 0;
     if (r->lib) dlclose(r->lib);
@@ -958,7 +961,7 @@ static inline int linfer_m5_open(LinferMistral5 **out, const char *model_path) {
     r->d_moe_interm_f= m5_alloc(r, (size_t)M5_CHUNK * LMN5_TOPK * LMN5_EXP_INTERM * 4);
     r->d_moe_interm_q= m5_alloc(r, (size_t)M5_CHUNK * LMN5_TOPK * LMN5_EXP_INTERM);
     r->d_moe_interm_s= m5_alloc(r, (size_t)M5_CHUNK * LMN5_TOPK * (LMN5_EXP_INTERM / 32));
-    r->d_moe_lat_out = m5_alloc(r, (size_t)M5_CHUNK * LMN5_LATENT * 4);
+    r->d_moe_lat_out = m5_alloc(r, (size_t)M5_CHUNK * LMN5_LATENT * 8);
     r->d_moe_lat_norm= m5_alloc(r, (size_t)M5_CHUNK * LMN5_LATENT * 4);
     r->d_routed_out  = m5_alloc(r, (size_t)M5_CHUNK * LMN5_HIDDEN * 4);
 
@@ -978,12 +981,11 @@ static inline int linfer_m5_open(LinferMistral5 **out, const char *model_path) {
     r->d_mtp_part_s  = m5_alloc(r, (size_t)M5_CHATS * M5_SHORT_PART * 4);
 
     void *h_stage = NULL;
-    size_t h_sz = M5_CHUNK * 4 + M5_CHUNK * sizeof(M5SlotPosH) + M5_CHUNK * 4 + M5_CHUNK * 4 + M5_CHUNK * 4;
+    size_t h_sz = M5_STAGES * M5_STAGE_BYTES + M5_CHUNK * 4 + M5_CHUNK * 4 + M5_CHUNK * 4;
     M5C(cuMemHostAlloc(&h_stage, h_sz, 0));
     if (!r->err[0] && h_stage) {
         uint8_t *p = (uint8_t *)h_stage;
-        r->h_tok      = (int32_t *)p; p += M5_CHUNK * 4;
-        r->h_pos      = (M5SlotPosH *)p; p += M5_CHUNK * sizeof(M5SlotPosH);
+        r->h_stage    = p; p += M5_STAGES * M5_STAGE_BYTES;
         r->h_out_tok  = (int32_t *)p; p += M5_CHUNK * 4;
         r->h_out_prob = (float *)p; p += M5_CHUNK * 4;
         r->h_alpha    = memset(p, 0, M5_CHUNK * 4);
@@ -1016,7 +1018,19 @@ static inline int m5_tokens_ok(LinferMistral5 *r, const int32_t *t, int n) {
     return 1;
 }
 
+// Point h_tok and h_pos at memory that no pending copy reads.
+static inline void m5_stage_next(LinferMistral5 *r) {
+    if (r->staged == M5_STAGES) {
+        M5C(cuStreamSynchronize(r->s));
+        r->staged = 0;
+    }
+    uint8_t *p = r->h_stage + (size_t)r->staged++ * M5_STAGE_BYTES;
+    r->h_tok = (int32_t *)p;
+    r->h_pos = (M5SlotPosH *)(p + M5_CHUNK * 4);
+}
+
 static inline void m5_stage_seq(LinferMistral5 *r, const int32_t *tok, int pos0, int M, int slot) {
+    m5_stage_next(r);
     memcpy(r->h_tok, tok, (size_t)M * 4);
     for (int i = 0; i < M; ++i) {
         r->h_pos[i].slot    = slot;
@@ -1500,6 +1514,7 @@ static inline void m5_shared_drafts(LinferMistral5 *r, int n, RAsk *a) {
     int who[M5_CHATS], m = 0, M_fill = 0, max_fill_seq = 0;
     float p_acc[M5_CHATS];
 
+    m5_stage_next(r);
     for (int i = 0; i < n; ++i) {
         int s = a[i].slot;
         const M5Chat *c = &r->chat[s];
@@ -1547,6 +1562,7 @@ static inline void m5_shared_drafts(LinferMistral5 *r, int n, RAsk *a) {
 
     while (m > 0 && !r->err[0]) {
         int max_dseq = 0;
+        m5_stage_next(r);
         for (int j = 0; j < m; ++j) {
             const RAsk *q = &a[who[j]];
             int s = q->slot;
@@ -1627,6 +1643,7 @@ static inline int linfer_m5_shared(LinferMistral5 *r, int n, RAsk *a) {
 
     int M = 0, max_seq = 0;
     float row[M5_CHATS * M5_STEP];
+    m5_stage_next(r);
     for (int i = 0; i < n; ++i) {
         int s = a[i].slot;
         M5Chat *c = &r->chat[s];

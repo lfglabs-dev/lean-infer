@@ -3,6 +3,8 @@
 # `gpu` as first argument also runs the write kernel on a GB10 (a few MB of memory, no model).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# A sum of floats that several blocks add to depends on which comes first, and then the same request can get another answer
+if grep -nE '(atom|red)\.[a-z.]*add[a-z0-9.]*\.(f|bf)[0-9]|__nvvm_atom_[a-z_]*add[a-z_]*_[fd]\b|atomic(Add|Sub)|__(sync|atomic)_[a-z_]*(add|sub)' cuda/mistral5_cuda.cu; then echo "floats added atomically in cuda/mistral5_cuda.cu" >&2; exit 1; fi
 tmp=$(mktemp -d ./build-cuda-mistral5.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 flags=(-std=gnu2x -g -Wall -Wextra -Werror -I.lake/build/cuda tests/cuda_mistral5.c -ldl -lm -pthread)

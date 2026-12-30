@@ -21,9 +21,18 @@ RDRIVER(X)
 static int ok_event(void *a, void *b) { (void)a; (void)b; return 0; }
 static int ok_wait(void *a, void *b, unsigned c) { (void)a; (void)b; (void)c; return 0; }
 static int broken, idle;
+/* copies read their source late: at the next wait it must still hold what it held when the copy was asked for */
+static struct { const uint8_t *from; uint8_t *was; size_t n; } copy[64];
+static int copies;
+static int settle(void *s) {
+    (void)s;
+    for (int i = 0; i < copies; ++i) { CHECK(!memcmp(copy[i].from, copy[i].was, copy[i].n)); free(copy[i].was); }
+    copies = 0; return 0;
+}
 static int upload(Dev to, const void *from, size_t n, void *s) {
     (void)s;
     if (broken && to == r->d_alpha) return 1;
+    CHECK(copies < 64 && (copy[copies].was = malloc(n))); memcpy(copy[copies].was, from, n); copy[copies].from = from; copy[copies++].n = n;
     if (to >= r->d_alpha && to < r->d_alpha + sizeof device) memcpy((char *)device + (to - r->d_alpha), from, n);
     return 0;
 }
@@ -61,7 +70,7 @@ static void between(void *arg) { (void)arg; const int M = rows; step(1, (int[]){
 
 /* steer_record.c: the last row of the last chunk, shared plus routed update, at the place of its layer. Device memory reads as
    f(address, number of the write), because the layers share their buffers, and only while no kernel is running. */
-static int wait_idle(void *s) { (void)s; idle = 1; return 0; }
+static int wait_idle(void *s) { idle = 1; return settle(s); }
 static float at(Dev a, int write) { return (float)((a / 4 + (Dev)write * 7919) % 1000003); }
 static int download(void *to, Dev from, size_t n) { CHECK(idle); for (size_t i = 0; i < n / 4; ++i) ((float *)to)[i] = at(from + i * 4, sr.seen); return broken; }
 static void recorder(const int32_t *prompt) {
@@ -102,14 +111,15 @@ static int host(void) {
     RDRIVER(X)
 #undef X
     r->cuEventRecord = ok_event; r->cuStreamWaitEvent = ok_wait;
-    r->cuMemcpyHtoDAsync_v2 = upload; r->cuLaunchKernel = launch; r->cuGraphLaunch = replay; r->cuGraphInstantiateWithFlags = instantiate;
+    r->cuMemcpyHtoDAsync_v2 = upload; r->cuLaunchKernel = launch; r->cuStreamSynchronize = settle; r->cuGraphLaunch = replay; r->cuGraphInstantiateWithFlags = instantiate;
     for (int i = 0; i < M5K_COUNT; ++i) r->k[i] = (char *)r + i + 1;
     r->G = 1ull << 40; r->d_alpha = 1ull << 41; r->d_streams = 1ull << 42; r->maxpos = MAXPOS; r->chats = 8; r->num_slots_alloc = 9; r->par_cn_width = 4;
     r->score_rows_cap = 64;
-    r->hist = calloc(MAXPOS + M5_STEP, 4); r->h_tok = calloc(M5_CHUNK, 4); r->h_pos = calloc(M5_CHUNK, sizeof *r->h_pos);
+    r->hist = calloc(MAXPOS + M5_STEP, 4); r->h_stage = calloc(M5_STAGES, M5_STAGE_BYTES);
     r->h_out_tok = calloc(M5_CHUNK, 4); r->h_alpha = calloc(M5_CHUNK, 4); r->h_out_prob = malloc(M5_CHUNK * 4); int32_t *prompt = calloc(MAXPOS, 4), next[M5_STEP];
-    CHECK(r->hist && r->h_tok && r->h_pos && r->h_out_tok && r->h_alpha && r->h_out_prob && prompt);
+    CHECK(r->hist && r->h_stage && r->h_out_tok && r->h_alpha && r->h_out_prob && prompt);
     for (int i = 0; i < M5_CHUNK; ++i) r->h_out_prob[i] = 0.9f;
+    for (int i = 0; i < MAXPOS; ++i) prompt[i] = i; /* all different, for settle */
 
     /* strengths outside [0, 1] never reach the kernel */
     const float in[] = { 0.f, -0.f, 0.25f, 1.f, 1.5f, -3.f, INFINITY, -INFINITY, NAN }, out[] = { 0.f, 0.f, 0.25f, 1.f, 1.f, 0.f, 1.f, 0.f, 0.f };
@@ -124,7 +134,7 @@ static int host(void) {
         expect(2, alpha[c]); CHECK(!linfer_m5_verify(r, prompt, 2, next, NULL) && !linfer_m5_accept(r, 2));
         r->mtpos = r->hpos;
         CHECK(!linfer_m5_move(r, c));
-        for (int k = 0; k < 6; ++k) step(c + 1, slot, alpha, 1 + k % 3);
+        for (int k = 0; k < 6; ++k) step(c + 1, slot, alpha, 3 - k / 2); /* width 1 ends drafting */
         const int back[2] = { c, 0 }; const float ab[2] = { alpha[c], alpha[0] }; /* another order, fewer chats */
         step(c ? 2 : 1, back, ab, 2);
     }
@@ -150,7 +160,10 @@ static int host(void) {
             CHECK(!linfer_m5_verify(r, prompt, 1, next, logits) && !linfer_m5_accept(r, 1));
         }
     }
-    r->between = NULL; recorder(prompt);
+    /* chunks that follow each other without a wait, with drafter and without */
+    r->between = NULL; opened = 1.f;
+    for (int k = 0; k < 2; ++k) { expect(M5_CHUNK, opened); CHECK(!linfer_m5_prefill(r, prompt, MAXPOS, k, bits(opened), next)); }
+    recorder(prompt);
     /* a failed upload ends the session: no step runs with strengths the kernels did not get, neither a fresh nor a captured one */
     waiting = 0.f; expect(1, 1.f); CHECK(!linfer_m5_prefill(r, prompt, 1, 0, bits(1.f), next));
     expect(2, 1.f); for (int i = 0; i < 2; ++i) CHECK(!linfer_m5_verify(r, prompt, 2, next, NULL) && !linfer_m5_accept(r, 2)); /* captured */
@@ -173,6 +186,68 @@ static Dev room(size_t n) { Dev d = m5_alloc(r, n); CHECK(!r->err[0]); return d;
 static Dev fill(size_t n) { float *h = malloc(n * 4); CHECK(h); for (size_t i = 0; i < n; ++i) h[i] = rnd(); Dev d = room(n * 4); CHECK(!r->cuMemcpyHtoD_v2(d, h, n * 4)); free(h); return d; }
 static void unit(Dev d) { float h[LMN5_HIDDEN], s = 0; CHECK(!r->cuMemcpyDtoH_v2(h, d, sizeof h)); for (int i = 0; i < LMN5_HIDDEN; ++i) s += h[i] * h[i]; s = sqrtf(s); for (int i = 0; i < LMN5_HIDDEN; ++i) h[i] /= s; CHECK(!r->cuMemcpyHtoD_v2(d, h, sizeof h)); }
 
+#define P(x) &(Dev){ x }
+#define RUN(name, block, x, y, ...) do { CHECK(!r->cuModuleGetFunction(&r->k[M5K_##name], r->mod, "k_m5_" #name)); m5_launch(r, r->s, M5K_##name, x, y, block, (void *[]){ __VA_ARGS__ }); \
+        CHECK(!r->err[0] && !r->cuStreamSynchronize(r->s)); } while (0)
+static int rising(const void *a, const void *b) { return *(const int32_t *)a - *(const int32_t *)b; }
+/* tokens near the best one: all of them if they fit, else a smaller margin, and always the same ones */
+static void shortlist(void) {
+    enum { V = 262144, MAX = 2048 };
+    static float row[V]; static int32_t first[MAX], ids[MAX]; int32_t n, n0 = 0;
+    Dev d = room(sizeof row), out = room(sizeof ids), cnt = room(4);
+    const struct { int near; float below; int want; } of[] = { { 1500, 10.f, 1501 }, { 9000, 10.f, 1 }, { 9000, 3.f, 1 }, { 9000, 0.f, MAX } };
+    for (int k = 0; k < 4; ++k) {
+        for (int i = 0; i < V; ++i) row[i] = -50.f;
+        for (int i = 0; i < of[k].near; ++i) row[(i * 29 + 7) % V] = 20.f - of[k].below; /* 29 and V share no factor: all different */
+        row[V - 3] = 20.f;
+        CHECK(!r->cuMemcpyHtoD_v2(d, row, sizeof row));
+        for (int again = 0; again < 50; ++again) {
+            memset(ids, 0, sizeof ids);
+            RUN(q2_candidates, 256, 1, 1, P(d), P(out), P(cnt), &(int32_t){ 1 });
+            CHECK(!r->cuMemcpyDtoH_v2(&n, cnt, 4) && n > 0 && n <= MAX && !r->cuMemcpyDtoH_v2(ids, out, n * 4ull));
+            qsort(ids, n, 4, rising);
+            if (!again) { memcpy(first, ids, sizeof ids); n0 = n; }
+            CHECK(n == n0 && !memcmp(first, ids, sizeof ids));
+        }
+        CHECK(k == 3 ? n > 1000 : n == of[k].want);
+        for (int i = 0; i < n; ++i) CHECK(row[ids[i]] >= 20.f - 11.f && (!i || ids[i] > ids[i - 1]));
+        CHECK(k == 3 || ids[n - 1] == V - 3);
+    }
+}
+/* ten experts add to each of four tokens; a value that is no number or too large must show in the result */
+static void sums(void) {
+    enum { T = 4 };
+    static uint8_t w[2048 * 768], sc[128 * 768]; static float in[T * 4096], got[T * 768]; static const int64_t none[T * 768];
+    for (size_t i = 0; i < sizeof w; ++i) w[i] = (uint8_t)(i * 37 % 251);
+    memset(sc, 120, sizeof sc);
+    for (int i = 0; i < T * 4096; ++i) in[i] = i % 7 ? 0.f : fabsf(rnd());
+    Dev dw = room(sizeof w), ds = room(sizeof sc), di = room(sizeof in), zero = room(4), four = room(4), tok = room(16), pw = room(16), sum = room(sizeof none), out = room(sizeof got);
+    CHECK(!r->cuMemcpyHtoD_v2(dw, w, sizeof w) && !r->cuMemcpyHtoD_v2(ds, sc, sizeof sc) && !r->cuMemcpyHtoD_v2(di, in, sizeof in));
+    CHECK(!r->cuMemcpyHtoD_v2(zero, &(int32_t){ 0 }, 4) && !r->cuMemcpyHtoD_v2(four, &(int32_t){ T }, 4) && !r->cuMemcpyHtoD_v2(tok, (int32_t[]){ 0, 1, 2, 3 }, 16));
+    float one[768]; for (int i = 0; i < 768; ++i) one[i] = 1.f;
+    Dev gain = room(sizeof one), good = room(16); CHECK(!r->cuMemcpyHtoD_v2(gain, one, sizeof one));
+    /* 1 to 10 experts with a bad weight (8 blocks each add to every sum), the others with ordinary ones of either sign */
+    CHECK(!r->cuMemcpyHtoD_v2(pw, (float[]){ NAN, -INFINITY, -1e30f, 0.1f }, 16));
+    for (int bad = 1; bad <= LMN5_TOPK; ++bad) for (int sign = -1; sign < 2; sign += 2) {
+        CHECK(!r->cuMemcpyHtoD_v2(sum, none, sizeof none) && !r->cuMemcpyHtoD_v2(good, (float[]){ sign, sign * 100.f, sign * .5f, sign }, 16));
+        for (int e = 0; e < LMN5_TOPK; ++e) RUN(moe_w2_sparse, 192, 8, 1, P(dw), P(ds), P(di), P(zero), P(zero), P(four), P(tok), P(e < bad ? pw : good), P(sum));
+        RUN(moe_norm, 256, T, 1, P(sum), P(gain), P(out), &(float){ 1e-5f }, &(int32_t){ T });
+        CHECK(!r->cuMemcpyDtoH_v2(got, out, sizeof got));
+        for (int i = 0; i < T * 768; ++i) CHECK(i < 3 * 768 ? isnan(got[i]) : isfinite(got[i]));
+    }
+    /* the bounds themselves: 128 values, given as sums of integers */
+    const int64_t B = 1ll << 55, v = (1ll << 47) - (1 << 23); /* the largest float below 2^15 */
+    CHECK(128 * v < 1ll << 54 && B - 127 * v > 1ll << 54 && (INT64_MAX - 128 * B) > 0);
+    int64_t edge[768]; for (int i = 0; i < 768; ++i) edge[i] = i % 2 ? 128 * v : -128 * v;
+    for (int k = 0; k < 3; ++k) {
+        if (k) edge[5] = k == 1 ? B - 127 * v : 128 * B;
+        CHECK(!r->cuMemcpyHtoD_v2(sum, edge, sizeof edge));
+        RUN(moe_norm, 256, 1, 1, P(sum), P(gain), P(out), &(float){ 1e-5f }, &(int32_t){ 1 });
+        CHECK(!r->cuMemcpyDtoH_v2(got, out, sizeof edge / 2));
+        for (int i = 0; i < 768; ++i) CHECK(k ? isnan(got[i]) : isfinite(got[i]));
+    }
+}
+
 static int gpu(void) {
     enum { H = LMN5_HIDDEN, ROWS = 24, S = 3 * H * 4, Q = H + H / 32 };
     int dev; r = calloc(1, sizeof *r); CHECK(r && (r->lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL)));
@@ -186,7 +261,6 @@ static int gpu(void) {
     float a[ROWS]; for (int m = 0; m < ROWS; ++m) a[m] = (float)(m % 3) / 2; /* 0, 0.5 and 1 side by side */
     Dev al = room(sizeof a), one = room(4), st[3], f[3], q[3]; CHECK(!r->cuMemcpyHtoD_v2(al, a, sizeof a));
     for (int i = 0; i < 3; ++i) { st[i] = room(ROWS * S); f[i] = room(ROWS * H * 4); q[i] = room(ROWS * Q); CHECK(!r->cuMemcpyDtoDAsync_v2(st[i], base, ROWS * S, r->s)); }
-#define P(x) &(Dev){ x }
 #define GO(i, m, n, dir, str) do { m5_launch(r, r->s, M5K_wide_write_read, n, 1, 256, (void *[]){ P(st[i] + (m) * (uint64_t)S), P(up + (m) * 4ull * H), P(extra + (m) * 4ull * H), &w, &ret, P(dir), P(str), \
         &rd, &nw, P(f[i] + (m) * 4ull * H), P(q[i] + (m) * (uint64_t)H), P(q[i] + (uint64_t)ROWS * H + (m) * (uint64_t)(H / 32)), &zero, &zero, &zero, &zero, &zero, &(int32_t){ 1 }, &(int32_t){ n } }); \
         CHECK(!r->err[0] && !r->cuStreamSynchronize(r->s)); } while (0)
@@ -199,6 +273,7 @@ static int gpu(void) {
         const int s = memcmp(h[0] + m * S, h[2] + m * S, S), o = memcmp(h[0] + ROWS * S + m * H * 4, h[2] + ROWS * S + m * H * 4, H * 4);
         CHECK(a[m] == 0.f ? !s && !o : s && o);
     }
+    shortlist(); sums();
     puts("rows of mixed strength equal single rows, strength 0 equals no steering");
     return 0;
 }
