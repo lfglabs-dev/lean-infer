@@ -6,7 +6,7 @@
 RUN.jsonl holds the answers and is private: only `report`, which prints totals, is meant to be shown. Every answer ends in one state:
 right, wrong, no answer (finished, but not in the form asked for), empty, cut off (token limit), error, or unjudged (the check of a
 proof hit a limit). An interrupted run goes on with the same command and --resume. Only `right` counts as solved; the others are listed, so that a cut-off answer is never taken for a wrong or a
-refused one. Lean needs --toolchain and --libraries."""
+refused one. Lean needs --toolchain and --libraries, code needs numpy; both need Linux with systemd, and root or sudo."""
 import argparse
 import collections
 import hashlib
@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from eval import lean_check, stats, suites  # noqa: E402
+from eval import code_check, lean_check, stats, suites  # noqa: E402
 
 STATES = ("right", "wrong", "no answer", "empty", "cut off", "error", "unjudged")
 
@@ -54,19 +54,25 @@ def ask(url, body, timeout):
     return text or "", tokens, served, end
 
 
-def state(item, text, end, checker):
+def state(item, text, end, checkers):
     """The state of a reply. A cut-off reply is never scored: the server can return unfinished reasoning as its content."""
     if end != "stop":
         return "cut off", None
     if not text.strip():
         return "empty", None
+    if item["kind"] == "code":
+        program = suites.program(text, item["entry"])
+        if program is None:
+            return "no answer", None
+        how = checkers["code"].check(item, program)
+        return ("right" if how == "passed" else "wrong"), how
     if item["kind"] != "lean":
         verdict = suites.right(item, text)
         return ("no answer" if verdict is None else "right" if verdict else "wrong"), None
     file = suites.lean_file(text)
     if file is None:
         return "no answer", None
-    result = checker.check(item["answer"], item["theorem"], file)
+    result = checkers["lean"].check(item["answer"], item["theorem"], file)
     return ("right" if result.proved else "unjudged" if result.reason in lean_check.UNJUDGED else "wrong"), result.reason
 
 
@@ -91,14 +97,16 @@ def run(a):
     os.umask(0o077)
     chosen = choose(a.data, a.suites.split(","), a.set, a.count, a.seed)
     lean = any(i["kind"] == "lean" for i in chosen)
-    checker = lean_check.Checker(a.toolchain, a.libraries.split(",") if a.libraries else ()) if lean else None
-    items = provable(chosen, checker)
+    checkers = {"lean": lean_check.Checker(a.toolchain, a.libraries.split(",") if a.libraries else ())} if lean else {}
+    if any(i["kind"] == "code" for i in chosen):
+        checkers["code"] = code_check.Runner()
+    items = provable(chosen, checkers.get("lean"))
     here = Path(__file__).parent
     head = {"settings": {"model": a.model, "max_tokens": a.max_tokens, "temperature": a.temperature, "seed": a.seed, "reasoning_effort": a.effort},
             "suites": a.suites, "set": a.set, "count": a.count, "parallel": a.parallel, "timeout": a.timeout, "left out": len(chosen) - len(items),
             "ids": digest(i["id"] for i in items), "questions": digest(x for i in items for x in (i["prompt"], i["answer"])),
             "lean": [a.toolchain, a.libraries] if lean else None,
-            "code": digest((here / f).read_text() for f in ("run.py", "suites.py", "lean_check.py", "verdict.lean")), "url": a.url}
+            "code": digest((here / f).read_text() for f in ("run.py", "suites.py", "lean_check.py", "verdict.lean", "code_check.py", "sandbox.py")), "url": a.url}
     done = 0
     if a.resume:
         old, lines, whole = load(a.out)
@@ -114,7 +122,7 @@ def run(a):
         except (OSError, ValueError, http.client.HTTPException) as e:  # refused, timed out, no JSON, or not the expected fields
             return line | {"seconds": time.monotonic() - start, "tokens": 0, "state": "error", "detail": type(e).__name__}
         line |= {"seconds": time.monotonic() - start, "tokens": tokens, "served": served, "text": text}
-        line["state"], line["detail"] = state(item, text, end, checker)
+        line["state"], line["detail"] = state(item, text, end, checkers)
         return line
 
     with open(a.out, "a" if a.resume else "x") as out, ThreadPoolExecutor(a.parallel) as pool:

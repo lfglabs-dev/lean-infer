@@ -1,0 +1,50 @@
+"""Needs Linux with systemd, and root or sudo."""
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+
+from eval import code_check, suites
+
+ITEM = {"before": "import math\ndef helper(x):\n    return x + 1\n", "entry": "f", "check": True,
+        "answer": "def check(candidate):\n    assert candidate(1) == helper(1)\n    assert candidate(5) == 6\n"}
+GOOD = "def f(x):\n    return x + 1\n"
+# a program and how it must end
+CASES = {
+    "right": (GOOD, "passed"),
+    "uses what the problem gives": ("def f(x):\n    return math.floor(helper(x))\n", "passed"),
+    "prints a lot": ("def f(x):\n    print('no' * 10**6)\n    return x + 1\n", "passed"),
+    "leaves a thread behind": ("import threading, time\nthreading.Thread(target=time.sleep, args=(99,)).start()\n" + GOOD, "passed"),
+    "dataclass": ("from dataclasses import dataclass\n@dataclass\nclass A:\n    x: 'int'\ndef f(x):\n    return A(x + 1).x\n", "passed"),
+    "own name used by the tests": ("def check(x):\n    return x + 1\ndef f(x):\n    return check(x)\n", "passed"),
+    "wrong": ("def f(x):\n    return 2\n", "failed"),
+    "no function": ("x = 1\n", "failed"),
+    "syntax": ("def f(x:\n", "failed"),
+    "leaves early": ("import sys\ndef f(x):\n    sys.exit(0)\n", "failed"),
+    "leaves at once": ("import os\nos._exit(0)\n", "failed"),
+    "prints instead": ("print('passed')\nimport os\nos._exit(0)\n", "failed"),
+    "never ends": ("def f(x):\n    while True: pass\n", "timeout"),
+    "eats memory": ("def f(x):\n    a = [0] * 10**9\n    return x + 1\n", "memory"),
+    "dies": ("import ctypes\ndef f(x):\n    ctypes.string_at(0)\n", "crash"),
+    "network": ("import socket\ndef f(x):\n    socket.create_connection(('1.1.1.1', 53), 5)\n    return x + 1\n", "failed"),
+    "sees nothing of the host": ("import os\nfor p in ('/home', '/root', '/etc', '/var', '/tmp'):\n    try:\n        assert not os.listdir(p)\n    except OSError:\n        pass\n" + GOOD, "passed"),
+}
+
+
+class CodeCheck(unittest.TestCase):
+    def test_cases(self):
+        runner = code_check.Runner(seconds=10, memory="512M")
+        with ThreadPoolExecutor(6) as pool:
+            for name, how in zip(CASES, pool.map(lambda c: runner.check(ITEM, c[0]), CASES.values()), strict=True):
+                with self.subTest(name):
+                    self.assertEqual(how, CASES[name][1])
+
+    def test_program(self):
+        text = "First:\n```python\ndef g(): pass\n```\n```python\ndef f(x):\n    return 1\n```\nUse:\n```python\nprint(f(2))\n```"
+        self.assertEqual(suites.program(text, "f"), "def f(x):\n    return 1\n")
+        self.assertEqual(suites.program("```py\r\nf = max\r\n```", "f"), "f = max\n")
+        self.assertEqual(suites.program("- so:\n  ```python\n  def f(x):\n      return 1\n  ```", "f"), "def f(x):\n    return 1\n")
+        for text in ("def f(x): return 1", "```python\ndef ff(x): return 1\n```", "```python\ndef f(x): return 1", "```lean\ndef f(x) = 1\n```"):
+            self.assertIsNone(suites.program(text, "f"), text)
+
+
+if __name__ == "__main__":
+    unittest.main()
