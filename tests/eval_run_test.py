@@ -20,7 +20,7 @@ class Rules(unittest.TestCase):
                            ("1,234", [1.234, 1234]), ("1.234", [1.234, 1234]), ("1,234.50", [1234.5]), ("1.234,567", [1234.567]), ("5 km/h", [5]), (".5", [0.5]),
                            ("18\\text{ dollars}", [18]), ("\\text{18}", [18]), ("18 mètres", [18]), ("18 m³", [18]), ("£18", [18]), ("USD 18", [18]), ("1/2", [0.5]),
                            ("\\frac{1}{2}", [0.5]), ("x = 18", [18]), ("\\$1{,}200", [1.2, 1200]), ("3 to 4", []), ("", []), ("x", []), ("1.2.3", []), ("1, 2, 3", []),
-                           ("12 3", []), ("1,234,56", []), ("18\\text{ or }20", []), ("5 million", []), ("5 dollars and 5 cents", []), ("1/0", [])):
+                           ("12 3", []), ("1,234,56", []), ("18\\text{ or }20", []), ("5 million", []), ("5 Million", []), ("50\\text{ pour cent}", [50]), ("18\\text{ m}^2", [18]), ("5 dollars and 5 cents", []), ("1/0", [])):
             self.assertEqual(sorted(map(float, suites.readings(text))), want, text)
 
     def test_boxed(self):
@@ -34,20 +34,26 @@ class Rules(unittest.TestCase):
         for a, b in (("\\frac{1}{2}", "\\dfrac12"), ("\\frac{1}{2}", "0.5"), ("90^\\circ", "90"), ("x=5", "5"), ("\\text{Evelyn}", "Evelyn"), ("+5", "5"),
                      ("\\left( 3, \\frac{\\pi}{2} \\right)", "\\bigl(3,\\frac{\\pi}{2}\\bigr)"), ("10,080", "10080"), ("-\\frac{1}{2}", "\\frac{-1}{2}"), ("1,234.5", "1234.5"),
                      ("\\frac{270}7\\text{ degrees}", "\\frac{270}{7}^\\circ"), ("\\sqrt 2", "\\sqrt{2}"), ("1, \\quad 2", "2,1"), ("\\{2, 1\\}", "\\{1,2\\}"),
-                     ("x \\in [1,2]", "[1,2]"), ("5\\text{ cm}^2", "5"), ("10\\%", "10")):
+                     ("x \\in [1,2]", "[1,2]"), ("x = 1, -2", "1,-2"), ("x = 1, x = -2", "-2, 1"), ("x = 58,500", "58,500"), ("x^{2}", "x^2"), ("4210_{5}", "4210_5"),
+                     ("\\frac{-\\sqrt{3}}{2}", "-\\frac{\\sqrt{3}}{2}"), ("East", "\\text{east}"), ("5\\text{ cm}^2", "5"), ("10\\%", "10")):
             self.assertIs(r("math", a, b), True, (a, b))
             self.assertIs(r("math", b, a), True, (b, a))
         for a, b in (("\\frac{1}{2}", "\\frac{1}{3}"), ("(1,2)", "(2,1)"), ("5", "-5"), ("1,2", "12"), ("a \\rightarrow b", "a \\leftarrow b"), ("y = 2x", "x = 2x"),
-                     ("[1,2]", "(1,2)"), ("x^2", "x^3"), ("\\sqrt[3]{2}", "\\sqrt{2}")):
+                     ("[1,2]", "(1,2)"), ("x^2", "x^3"), ("\\frac{-1+x}{2}", "-\\frac{1+x}{2}"), ("2\\frac{-1}{2}", "2-\\frac{1}{2}"),
+                     ("\\frac{-1\\pm x}{2}", "-\\frac{1\\pm x}{2}"), ("x = 1, y = 2", "1, 2"), ("AB", "ab"), ("\\sqrt[3]{2}", "\\sqrt{2}")):
             self.assertIs(r("math", a, b), False, (a, b))
         for text in ("B", "(B)", "\\text{B}", "b", "B.", "B) Blue", "(B) Blue", "B - Blue", "\\mathbf{B}", "Option B", "B: x", "\\textbf{(B) }5", "Réponse B"):
             self.assertIs(r("choice", "B", text), True, text)
         self.assertIs(r("choice", "B", "C. Blue"), False)
-        for text in ("Blue", "A.D. 1066", "A dog", "K", ""):
+        for text in ("Blue", "A.D. 1066", "A dog", "K", "(B) or (C)", "A, B", "A. or B.", ""):
             self.assertIsNone(r("choice", "A", text), text)
         self.assertIsNone(r("math", "5", ""))
         self.assertIsNone(suites.right({"kind": "choice", "answer": "B"}, "B"))
-        self.assertIs(r("number", "1234", "1.234"), True)
+        for answer, text, want in (("1234", "1.234", True), ("1,234", "1,234", True), ("10", "10,000", False), ("10", "10.000", False), ("10,000", "10", False),
+                                   ("10,000", "10.000", True), ("-10,000", "-10,000", True), ("1.234", "1,234", True)):
+            self.assertIs(r("number", answer, text), want, (answer, text))
+        for kind in ("number", "math", "choice"):
+            self.assertIsNone(r(kind, "5", "9" * 5000))  # more digits than Python reads
         self.assertIs(r("number", "125", "0,125"), False)
 
     def test_lean(self):

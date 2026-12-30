@@ -128,16 +128,16 @@ def unwrap(text):
 
 def readings(text):
     """The values of a number as people write it, with a currency or unit; empty if it is not exactly one number. `1,234` and `1.234` have
-    two readings, the English and the French one, because models mix them; `0,125` and `1,23` have one."""
+    two readings, the English and the French one, because models mix them; `0,125` and `1,23` have one. `right` picks one of them."""
     text = re.sub(r"\\[,;:! ]|~|[\u202f\xa0]", " ", unwrap(text)).replace("−", "-").replace("{,}", ",")
     text = re.sub(WRAP + r"\{([^{}]*)\}", r" \1 ", text)
     text = re.sub(r"\s+", " ", text).strip()
-    text = re.sub(r"^[a-zA-Z] ?= ?", "", text)
+    text = re.sub(r"(?<=[a-zA-Z]) ?\^ ?(?:[23]|\{ ?[23] ?\})$", "", re.sub(r"^[a-zA-Z] ?= ?", "", text))  # `x =`, and the square of a unit
     m = re.fullmatch(r"([-+]?) ?(?:\\?[$€£]|(?:USD|EUR|GBP) )? ?([-+]?)(?:(" + NUMBER + r")|\\[dt]?frac ?\{ ?(-?\d+) ?\}\{ ?(\d+) ?\}|(\d+) ?/ ?(\d+))([^\d]*)", text)
     if not m or (m[1] and m[2]):
         return set()
     unit = m[8].strip()
-    if re.search(r"[-+*=<>(){}\[\],;:^_]|\b(?:hundred|thousand|[mb]illions?|cents?|mille|milliards?|dozens?|or|and|ou|et|to|à)\b", re.sub(r"\^ ?(?:\{ ?\\circ ?\}|\\circ)", "", unit)) \
+    if re.search(r"[-+*=<>(){}\[\],;:^_]|\b(?:hundred|thousand|[mb]illions?|cents?|mille|milliards?|dozens?|or|and|ou|et|to|à)\b", re.sub(r"\^ ?(?:\{ ?\\circ ?\}|\\circ)|^pour cent$", "", unit), re.I) \
             and unit not in ("cent", "cents"):
         return set()
     sign = -1 if "-" in (m[1], m[2]) else 1
@@ -193,7 +193,11 @@ def latex(text):
     text = re.sub(r"(?<=[\d}]) *" + WRAP + r"\{[^{}\d]*\}(?: ?\^ ?\{?[23]\}?)?$", "", text.strip())  # a unit after a value
     text = arguments(arguments(re.sub(WRAP + r"\{([^{}]*)\}", r"\1", text), "\\frac", 2), "\\sqrt", 0 if "\\sqrt[" in text else 1)
     text = re.sub(r"\s+", "", text).rstrip(".")
-    text = re.sub(r"\\frac\{-([^{}]*)\}", r"-\\frac{\1}", text).removeprefix("+")
+    text = re.sub(r"([_^])\{([0-9a-zA-Z])\}", r"\1\2", text).removeprefix("+")
+    # The sign of a fraction goes in front of it, if its top is one term and nothing before it would be multiplied.
+    text = re.sub(r"(?<![^(\[{,=])\\frac\{-((?:(?!\\pm|\\mp)[^{}+-]|\{[^{}]*\})+)\}", r"-\\frac{\1}", text)
+    if re.fullmatch(r"[A-Z]?[a-z]{2,}", text):
+        return text.lower()  # a word
     text = re.sub(r"^(-?)\\frac\{(\d+)\}\{(\d+)\}$", r"\1\2/\3", text)
     if re.fullmatch(r"-?\d+/0*[1-9]\d*", text) or re.fullmatch(r"-?[1-9]\d{0,2}(,\d{3})+(\.\d+)?|-?\d*\.?\d+", text):
         return str(Fraction(text.replace(",", "")))
@@ -204,28 +208,41 @@ def latex(text):
     return text
 
 
+def unnamed(text):
+    """The name in `x = 5`, `x = 1, x = 2`, `x = 1, 2` or `x \\in [1,2]`, and the text without it."""
+    name = re.compile(r"\s*([a-zA-Z])\s*(?:=|\\in(?![a-zA-Z]))")
+    parts = pieces(unwrap(text))
+    first = name.match(parts[0])
+    if not first or any(m and m[1] != first[1] for m in map(name.match, parts)):
+        return None, text
+    return first[1], ",".join(name.sub("", x, count=1) if name.match(x) else x for x in parts)
+
+
 def same(a, b):
-    a, b = latex(a), latex(b)
-    named = re.compile(r"[a-zA-Z](?:=|\\in)")
-    if bool(named.match(a)) != bool(named.match(b)):  # `x = 5` for 5, but not `y = 2x` for `x = 2x`
-        a, b = (latex(named.sub("", x, count=1)) for x in (a, b))
-    return a == b
+    (name_a, value_a), (name_b, value_b) = unnamed(a), unnamed(b)
+    if name_a and name_b and name_a != name_b:  # `x = 5` for 5, but not `y = 2x` for `x = 2x`
+        return False
+    return latex(value_a) == latex(value_b)
 
 
 def letter(text):
     text = re.sub(r"^(?:option|answer|réponse|choix)\s*:?\s*", "", unwrap(re.sub("^" + WRAP + r"\{([^{}]*)\}", r"\1", unwrap(text))), flags=re.I)
     m = re.fullmatch(r"\(?([A-Ja-j])[).:]?", text) or re.fullmatch(r"(?:\(([A-J])\)|([A-J])\)|([A-J])[.:](?=\s)|([A-J])\s*[-–—](?=\s)).+", text, re.S)
-    return next(x for x in m.groups() if x).upper() if m else None
+    if not m or re.match(r"(?:\([A-J]\)|[A-J][).:]?)\s*(?:or|and|ou|et|,|/|&)\s*\(?[A-J](?![a-zA-Z])", text):
+        return None  # also for two letters, as in `(B) or (C)`
+    return next(x for x in m.groups() if x).upper()
 
 
 def right(item, text):
     """Whether a finished answer is right; None if it does not contain an answer in the form asked for. Not for Lean."""
     got = boxed(text)
-    if not got:
+    if not got or len(got) > 1000:  # the longest right answer has 53 characters, and Python refuses to read very long numbers
         return None
     if item["kind"] == "number":
-        values = readings(got)
-        return bool(values & readings(item["answer"])) if values else None
+        want, values = Fraction(item["answer"].replace(",", "")), readings(got)
+        if want.denominator == 1 and values:
+            values = {max(values, key=abs)}  # 10,000 and 10.000 are ten thousand, never 10
+        return want in values if values else None
     if item["kind"] == "choice":
         return None if letter(got) is None else letter(got) == item["answer"]
     return same(got, item["answer"])
