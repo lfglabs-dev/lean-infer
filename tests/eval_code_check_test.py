@@ -31,7 +31,8 @@ CASES = {
     "dies": ("import ctypes\ndef f(x):\n    ctypes.string_at(0)\n", "crash"),
     "network": ("import socket\ndef f(x):\n    socket.create_connection(('1.1.1.1', 53), 5)\n    return x + 1\n", "failed"),
     "sees nothing of the host": ("import os\nassert not os.path.exists('/home')\nassert os.listdir('/var') == ['tmp']\n"
-                                 "assert not any(map(os.listdir, ('/root', '/etc', '/tmp', '/var/tmp')))\n" + GOOD, "passed"),
+                                 "assert not any(map(os.listdir, ('/root', '/etc', '/tmp', '/var/tmp')))\n"
+                                 "assert not os.access('/sys/fs/cgroup', os.R_OK) and not os.path.exists('/sys/fs/cgroup/system.slice')\n" + GOOD, "passed"),
 }
 
 

@@ -28,6 +28,7 @@ FILES = {
                  "c2c2d56311f1f363"),
     "humaneval_plus": ("evalplus/humanevalplus", "d32357cf319e50e9c8d8dab5ea876c72b0fd321b", "test.jsonl", "908377f1daf28dcb"),
     "mbpp_plus": ("evalplus/mbppplus", "b2d74c91837c3f2a20c1299ae98133cbe7cfa077", "data/test-00000-of-00001-d5781c9c51e02795.parquet", "dc20030b3788fccf"),
+    "ifeval": ("google/IFEval", "966cd89545d6b6acfd7638bc708b98261ca58e84", "ifeval_input_data.jsonl", "6a85310ca8ce15ef"),
 }
 
 # Rows left out: tests that fail for the published solution (32 is a mistake in the test, 260 compares the last digit of a float), and
@@ -106,6 +107,9 @@ def items(folder, name):
         elif name == "humaneval_plus":
             item |= {"group": r["prompt"], "kind": "code", "prompt": f"Complete the function. {CODE}\n\n```python\n{r['prompt'].rstrip()}\n```",
                      "answer": r["test"], "before": r["prompt"] + "\n    pass\n", "entry": r["entry_point"], "check": True}
+        elif name == "ifeval":
+            rules = [(n, {a: b for a, b in k.items() if b is not None}) for n, k in zip(r["instruction_id_list"], r["kwargs"], strict=True)]
+            item |= {"group": r["prompt"], "kind": "rules", "prompt": r["prompt"], "answer": json.dumps(rules), "rules": rules}
         elif name == "mbpp_plus":
             entry = re.search(r"\bassertion\((\w+)\(\*inp\)", r["test"])[1]
             item |= {"group": r["prompt"], "kind": "code", "answer": r["test"], "before": "", "entry": entry, "check": False,

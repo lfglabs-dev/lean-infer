@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from eval import code_check, lean_check, stats, suites  # noqa: E402
+from eval import code_check, ifeval, lean_check, stats, suites  # noqa: E402
 
 STATES = ("right", "wrong", "no answer", "empty", "cut off", "error", "unjudged")
 
@@ -60,6 +60,9 @@ def state(item, text, end, checkers):
         return "cut off", None
     if not text.strip():
         return "empty", None
+    if item["kind"] == "rules":
+        kept = ifeval.followed(text, item["rules"])
+        return ("right" if all(kept) else "wrong"), f"{sum(kept)} of {len(kept)}"
     if item["kind"] == "code":
         program = suites.program(text, item["entry"])
         if program is None:
@@ -102,13 +105,16 @@ def run(a):
         checkers["code"] = code_check.Runner()
         if not checkers["code"].ready():
             raise SystemExit("the code tests need numpy, installed system-wide")
+    if any(i["kind"] == "rules" for i in chosen):
+        ifeval.followed("One. Two.", [(n, {"relation": "at least", "num_sentences": 2, "language": "en"}) for n in
+                                      ("length_constraints:number_sentences", "language:response_language")])  # stops here if nltk's data or langdetect is missing
     items = provable(chosen, checkers.get("lean"))
     here = Path(__file__).parent
     head = {"settings": {"model": a.model, "max_tokens": a.max_tokens, "temperature": a.temperature, "seed": a.seed, "reasoning_effort": a.effort},
             "suites": a.suites, "set": a.set, "count": a.count, "parallel": a.parallel, "timeout": a.timeout, "left out": len(chosen) - len(items),
             "ids": digest(i["id"] for i in items), "questions": digest(x for i in items for x in (i["prompt"], i["answer"])),
             "lean": [a.toolchain, a.libraries] if lean else None,
-            "code": digest((here / f).read_text() for f in ("run.py", "suites.py", "lean_check.py", "verdict.lean", "code_check.py", "sandbox.py")), "url": a.url}
+            "code": digest((here / f).read_text() for f in ("run.py", "suites.py", "lean_check.py", "verdict.lean", "code_check.py", "sandbox.py", "ifeval.py")), "url": a.url}
     done = 0
     if a.resume:
         old, lines, whole = load(a.out)
