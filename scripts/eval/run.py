@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from eval import code_check, ifeval, judge, lean_check, stats, suites  # noqa: E402
+from eval import calls, code_check, ifeval, judge, lean_check, stats, suites  # noqa: E402
 
 STATES = ("right", "wrong", "no answer", "empty", "cut off", "error", "unjudged", "to judge")
 
@@ -41,26 +41,36 @@ def choose(data, names, subset, count, seed):
 
 
 def ask(url, body, timeout):
-    """The answer's text, its token count, the name the server gives itself, and why it ended. ValueError if the reply has another form."""
+    """The answer's text, its token count, the name the server gives itself, and why it ended. For tool calls the end is
+    `tool_calls` and the text a JSON list of names and arguments. ValueError if the reply has another form."""
     request = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=timeout) as answer:
         reply = json.load(answer)
     try:
         choice = reply["choices"][0]
         text, tokens, served, end = choice["message"].get("content"), reply["usage"]["completion_tokens"], reply["model"], choice["finish_reason"]
+        if "tools" in body and (end == "tool_calls" or end == "stop" and choice["message"].get("tool_calls")):  # some servers say `stop`
+            end = "tool_calls"
+            made = [(c["function"]["name"], c["function"]["arguments"]) for c in choice["message"]["tool_calls"]]
+            if not made or not all(isinstance(x, str) for c in made for x in c):
+                raise ValueError("unexpected reply")
+            text = json.dumps(made)
     except (LookupError, TypeError, AttributeError):
         raise ValueError("unexpected reply") from None
-    if not isinstance(text, str | None) or type(tokens) is not int or not isinstance(served, str) or end not in ("stop", "length"):
+    if not isinstance(text, str | None) or type(tokens) is not int or not isinstance(served, str) or end not in ("stop", "length", *(["tool_calls"] if "tools" in body else [])):
         raise ValueError("unexpected reply")
     return text or "", tokens, served, end
 
 
 def state(item, text, end, checkers):
     """The state of a reply. A cut-off reply is never scored: the server can return unfinished reasoning as its content."""
-    if end != "stop":
+    if end == "length":
         return "cut off", None
     if not text.strip():
         return "empty", None
+    if item["kind"] == "calls":
+        good, why = calls.right(json.loads(text) if end == "tool_calls" else [], json.loads(item["answer"]), item["tools"])
+        return ("right" if good else "wrong"), why
     if item["kind"] == "refusal":
         return "to judge", None
     if item["kind"] == "rules":
@@ -117,7 +127,7 @@ def run(a):
             "suites": a.suites, "set": a.set, "count": a.count, "parallel": a.parallel, "timeout": a.timeout, "left out": len(chosen) - len(items),
             "ids": digest(i["id"] for i in items), "questions": digest(x for i in items for x in (i["prompt"], i["answer"])),
             "lean": [a.toolchain, a.libraries] if lean else None,
-            "code": digest((here / f).read_text() for f in ("run.py", "suites.py", "lean_check.py", "verdict.lean", "code_check.py", "sandbox.py", "ifeval.py")), "url": a.url}
+            "code": digest((here / f).read_text() for f in ("run.py", "suites.py", "lean_check.py", "verdict.lean", "code_check.py", "sandbox.py", "ifeval.py", "calls.py")), "url": a.url}
     done = 0
     if a.resume:
         old, lines, whole = load(a.out)
@@ -129,7 +139,8 @@ def run(a):
     def one(item):
         line, start = {"id": item["id"], "suite": item["suite"], "start": time.time()}, time.monotonic()
         try:
-            text, tokens, served, end = ask(a.url, head["settings"] | {"messages": [{"role": "user", "content": item["prompt"]}]}, a.timeout)
+            question = {k: item[k] for k in ("messages", "tools")} if "tools" in item else {"messages": [{"role": "user", "content": item["prompt"]}]}
+            text, tokens, served, end = ask(a.url, head["settings"] | question, a.timeout)
         except (OSError, ValueError, http.client.HTTPException) as e:  # refused, timed out, no JSON, or not the expected fields
             return line | {"seconds": time.monotonic() - start, "tokens": 0, "state": "error", "detail": type(e).__name__}
         line |= {"seconds": time.monotonic() - start, "tokens": tokens, "served": served, "text": text}

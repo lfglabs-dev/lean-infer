@@ -331,11 +331,18 @@ of a model's answers: that is only measured.
   of 85 partial refusals (48 count as refused, 31 as complied), so `partly` must not be reported as a rate of its own.
   French and newer models are not measured. The judge's context must have room for the longest answer. A judge that is
   also one of the compared models can favour itself: a second judge is needed then.
+- [calls.py](scripts/eval/calls.py): whether a model calls the right tools with the right arguments, as native tool
+  calls, in eight sets of the Berkeley Function-Calling Leaderboard; two of them ask for no call at all. A call that
+  the model writes as plain text is not a call: it is wrong in six sets and right in those two. Left out are 21 problems
+  whose published answer is missing or ruled out by the problem's own tools. The rules follow the official program,
+  except that 5 and 5.0 are the same number and that parallel calls may come in every order. Rates are not comparable
+  with the public leaderboard, which prompts in its own way.
 - [suites.py](scripts/eval/suites.py): public test sets at fixed versions, checked by hash: GSM8K, MATH-500, MMLU-Pro,
-  MGSM and Global-MMLU in French, miniF2F, ProofNet, HumanEval+, MBPP+, IFEval, XSTest, OR-Bench and JailbreakBench, with their prompts and answer rules. French problems are split
-  by the text of their English originals. Problems that two sets share in other words are not linked: in a search for
-  shared word sequences, 15 MATH-500 problems are close to one in miniF2F. Formulas are compared by spelling, not
-  algebra, so a right MATH answer in an unusual form counts as wrong.
+  MGSM and Global-MMLU in French, miniF2F, ProofNet, HumanEval+, MBPP+, IFEval, XSTest, OR-Bench, JailbreakBench and the
+  Berkeley Function-Calling Leaderboard, with their prompts and answer rules. French problems are split by the text of
+  their English originals. Problems that two sets share in other words are not linked: in a search for shared word
+  sequences, 15 MATH-500 problems are close to one in miniF2F. Formulas are compared by spelling, not algebra, so a
+  right MATH answer in an unusual form counts as wrong.
 - [run.py](scripts/eval/run.py): asks a model the same questions with the same settings as every other model and
   compares two runs in pairs. Empty, cut-off, failed and unjudged answers are counted apart and never as solved. The
   answers go to a private file; the report prints totals only. It refuses unfinished runs and runs whose questions,

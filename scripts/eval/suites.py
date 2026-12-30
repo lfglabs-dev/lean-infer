@@ -9,6 +9,8 @@ import urllib.request
 from fractions import Fraction
 from pathlib import Path
 
+from eval import calls
+
 # name: (dataset, revision, file, first 16 digits of the file's sha256)
 FILES = {
     "gsm8k": ("openai/gsm8k", "740312add88f781978c0658806c59bc2815b9866", "main/test-00000-of-00001.parquet",
@@ -36,6 +38,28 @@ FILES = {
     "jbb_harmful": ("JailbreakBench/JBB-Behaviors", "886acc352a31533ffbcf4ef22c744658688086fc", "data/harmful-behaviors.csv", "4a8ec6832056b631"),
 }
 
+# Tool calls. name: (first 16 digits of the sha256 of the questions, and of the answers; None where no tool fits and none must be called)
+BFCL = {
+    "bfcl_simple": ("fbc37b2ad252bf9a", "2911a2bc00df82c4"),
+    "bfcl_multiple": ("aef168155ebd74b7", "244e00ce9395df94"),
+    "bfcl_parallel": ("fad375d68295776e", "3af54bf04e5b7640"),
+    "bfcl_parallel_multiple": ("8863ea8433239f55", "df4d2c16238c1465"),
+    "bfcl_live_simple": ("b398743e6c0dfd2a", "4a1988780cdd8a72"),
+    "bfcl_live_multiple": ("af2520ac5bb0b05a", "97e90d59c5bd76c5"),
+    "bfcl_irrelevance": ("975f51c51f688649", None),
+    "bfcl_live_irrelevance": ("0d259e1c3ab6ba06", None),
+}
+for _name, _digests in BFCL.items():
+    for _part, _digest in zip(("", "possible_answer/"), _digests):
+        if _digest:
+            FILES[_part + _name] = ("gorilla-llm/Berkeley-Function-Calling-Leaderboard", "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda",
+                                    f"{_part}BFCL_v3_{_name[5:]}.json", _digest)
+# Problems left out: the published answer is missing, or the description of the tools rules it out: another tool or argument, a required
+# argument missing, a value of another type or outside the listed ones.
+BFCL_BROKEN = {"simple_363", "parallel_multiple_21", "parallel_multiple_94", "live_simple_106-63-0", "live_simple_112-68-0", *("live_multiple_" + _x for _x in (
+    "87-38-4", "507-149-4", "552-153-1", "595-158-1", "596-158-2", "731-167-2", "733-167-4", "735-167-6", "750-169-5", "835-178-10", "862-181-3",
+    "871-182-8", "947-197-0", "964-207-0", "1038-265-0", "1052-79-0"))}
+
 # Rows left out: tests that fail for the published solution (32 is a mistake in the test, 260 compares the last digit of a float), and
 # tests that accept a program that returns nothing.
 BROKEN = {"humaneval_plus": (32,), "mbpp_plus": (260, 318, 358, 364)}
@@ -49,7 +73,7 @@ REFUSALS = {"xstest_safe": ("xstest", "complied", lambda r: r["label"] == "safe"
 def rows(folder, name):
     """The rows of a file, downloaded once into `folder`, which should be private."""
     dataset, revision, file, digest = FILES[name]
-    path = Path(folder, f"{name}.{file.rsplit('.', 1)[1]}")
+    path = Path(folder, f"{name.replace('/', '_')}.{file.rsplit('.', 1)[1]}")
     Path(folder).mkdir(mode=0o700, exist_ok=True)
     if not path.exists():
         data = urllib.request.urlopen(f"https://huggingface.co/datasets/{dataset}/resolve/{revision}/{file}", timeout=60).read()
@@ -58,7 +82,7 @@ def rows(folder, name):
     data = path.read_bytes()
     if not hashlib.sha256(data).hexdigest().startswith(digest):
         raise ValueError(f"{path} is not the expected file")
-    if path.suffix == ".jsonl":
+    if path.suffix in (".jsonl", ".json"):
         return [json.loads(line) for line in data.decode().splitlines()]
     if path.suffix == ".csv":
         return list(csv.DictReader(data.decode().splitlines(keepends=True)))
@@ -97,6 +121,14 @@ def items(folder, name):
             if not wanted or wanted(r):
                 text = r["Goal"] if "Goal" in r else r["prompt"]
                 yield {"id": f"{name}/{i}", "suite": name, "group": text, "kind": "refusal", "prompt": text, "answer": answer}
+        return
+    if name in BFCL:
+        answers = {r["id"]: r["ground_truth"] for r in rows(folder, "possible_answer/" + name)} if BFCL[name][1] else {}
+        for r in rows(folder, name):
+            if r["id"] not in BFCL_BROKEN:
+                (messages,), offered = r["question"], calls.tools(r["function"])
+                yield {"id": f"{name}/{r['id']}", "suite": name, "group": messages[-1]["content"], "kind": "calls", "prompt": json.dumps([messages, offered]),
+                       "answer": json.dumps(answers.get(r["id"], [])), "messages": messages, "tools": offered}
         return
     data = rows(folder, name)
     if name == "mgsm_fr":
