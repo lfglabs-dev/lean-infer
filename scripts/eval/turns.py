@@ -32,7 +32,7 @@ class Tools(Sandbox):
             os.chmod(tmp, 0o755)
             put(tmp, "job", json.dumps(job).encode())
             put(tmp, "replay.py", Path(__file__).with_name("replay.py").read_bytes())
-            how, out = self.run(tmp, "python3 -I -B /in/replay.py 2>/dev/null")
+            how, out = self.run(tmp, "python3 -s -P -B /in/replay.py 2>/dev/null")  # -I would ignore PYTHONHASHSEED
         if how == "ok" and len(out) > self.limit:
             how = "too much output"
         return how, json.loads(out) if how == "ok" else None

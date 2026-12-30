@@ -23,6 +23,9 @@ class Shop:
     def shout(self):
         return "a" * (5 << 20)
 
+    def order(self):
+        return "".join({"a", "b", "c", "d", "e", "f"})
+
     def wait(self):
         while True:
             pass
@@ -75,6 +78,7 @@ class Turns(unittest.TestCase):
         self.assertEqual((how, said[:4]), ("ok", ['{"left": 1}', "1", "Error during execution: name 'nothing' is not defined",
                                                   "Error during execution: the arguments are not a JSON object"]))
         self.assertTrue(all(x.startswith("Error during execution: ") for x in said[4:]) and len(said) == 7, said)
+        self.assertEqual(len({self.tools.replay(ITEM, [[call("order")]], 1)[1][0] for _ in range(4)}), 1)  # each replay gives the same text
         self.assertEqual(self.tools.replay(ITEM, [[call("wait")]], 1), ("timeout", None))
         self.assertEqual(self.tools.replay(ITEM, [[call("shout")] * 2], 2), ("too much output", None))  # more than is read, less than a file may have
 
