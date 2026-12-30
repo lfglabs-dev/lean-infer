@@ -88,6 +88,10 @@ class SteerFit(unittest.TestCase):
         self.assertFalse(steer_fit.fit(x, labels, 0, 1, 2)[0][2].any())  # behind the last block
         limit = sorted(r["t_in_sample"] for r in records)[2]
         self.assertEqual([r["active"] for r in steer_fit.fit(x, labels, 0, 2, 2, limit)[1]], [r["t_in_sample"] >= limit for r in records])
+        for bad in (np.nan, np.inf):
+            y = x.copy()
+            y[0, 0, 0, 0] = bad
+            self.assertRaises(ValueError, steer_fit.fit, y, labels, 1, 2, 2)
         with self.assertRaises(ValueError):
             steer_fit.fit(x, labels[:-1] + ["ancor"], 1, 2, 2)
         with self.assertRaises(ValueError):

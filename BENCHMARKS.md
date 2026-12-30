@@ -311,3 +311,10 @@ of a model's answers: that is only measured.
   needs Linux with systemd, and root or sudo. An answer whose check hits a limit or crashes, or that uses the `module`
   header, gets a reason of its own, because that does not show that the proof is wrong. Forged compiled files are part
   of the tests, but a file made to corrupt the memory of the process that reads it is not ruled out.
+- [suites.py](scripts/eval/suites.py): public test sets at fixed versions, checked by hash: GSM8K, MATH-500, MMLU-Pro,
+  MGSM and Global-MMLU in French, miniF2F and ProofNet, with their prompts and answer rules. A translated problem is
+  always in the same split as its original. Formulas are compared by spelling, not algebra, so a right MATH answer in
+  an unusual form counts as wrong.
+- [run.py](scripts/eval/run.py): asks a model the same questions with the same settings as every other model and
+  compares two runs in pairs. Empty, cut-off, failed and unjudged answers are counted apart and never as solved. The
+  answers go to a private file; the report prints totals only.
