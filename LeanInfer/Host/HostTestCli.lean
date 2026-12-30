@@ -416,6 +416,19 @@ def tokenizerChecks : IO (Array Bool) := do
     results := results.push (← check "real Qwen4 248k tiktoken.model 36-token golden sequence" (
       qtok.idToBytes.size == 248320 && got == expected))
 
+  -- Mistral reads tools and arguments as Python's `json.dumps(…, ensure_ascii=False)` writes them, whatever the client sent.
+  let wantTool := "{\"type\": \"function\", \"function\": {\"name\": \"m\", \"description\": \"d'été 😀\\n\\\"/\\u0001\", " ++
+    "\"parameters\": {\"b\": [1.5, true, {}], \"a\": \"x,y:z\"}}}"
+  results := results.push (← check "Mistral tools and arguments: spacing, field order, characters, defaults" (
+    mistralToolJson ("{\"function\":{\"strict\":true,\"parameters\":{\"b\":[1.5,true,{ }],\n\"a\":\"x,y:z\"}," ++
+      "\"description\":\"d'\\u00e9t\\u00e9 \\ud83d\\ude00\\n\\\"\\/\\u0001\",\"name\":\"m\"},\"type\":\"function\"}") == wantTool &&
+    mistralToolJson wantTool == wantTool &&
+    ["{\"function\":{\"name\":\"m\"}}", "{\"function\":{\"name\":\"m\",\"description\":null,\"parameters\":null}}"].all (mistralToolJson · ==
+      "{\"type\": \"function\", \"function\": {\"name\": \"m\", \"description\": \"\", \"parameters\": {}}}") &&
+    mistralToolJson "{\"type\":\"other\"}" == "{\"type\": \"other\"}" &&
+    pyJson " {\"a\":[ ] , \"b\":null}" == "{\"a\": [], \"b\": null}" &&
+    ["", "{", "{\"a\":1} x", "not json", "{\"a\":\"\\x\"}"].all fun t => pyJson t == t))
+
   -- Synthetic Tekken v15 JSON + min_p + [THINK]/[MODEL_SETTINGS]/[TOOL_CALLS]...[ARGS] wire checks
   let synthTekkenJson :=
     "{\"config\":{\"default_num_special_tokens\":40,\"default_vocab_size\":45,\"version\":\"v15\"}," ++

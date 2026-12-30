@@ -1057,6 +1057,201 @@ private def normalizeTekkenEffort? (effort : String) : Option String :=
   else if effort == "max" || effort == "xhigh" then some "max"
   else some "high"
 
+private def skipWsChars : List Char → List Char
+  | ' ' :: cs | '\n' :: cs | '\r' :: cs | '\t' :: cs => skipWsChars cs
+  | cs => cs
+
+private def hexDigitVal? (c : Char) : Option Nat :=
+  if '0' ≤ c && c ≤ '9' then some (c.toNat - '0'.toNat)
+  else if 'a' ≤ c && c ≤ 'f' then some (c.toNat - 'a'.toNat + 10)
+  else if 'A' ≤ c && c ≤ 'F' then some (c.toNat - 'A'.toNat + 10)
+  else none
+
+private def parseHex4? : List Char → Option (Nat × List Char)
+  | c0 :: c1 :: c2 :: c3 :: rest =>
+    match hexDigitVal? c0, hexDigitVal? c1, hexDigitVal? c2, hexDigitVal? c3 with
+    | some v0, some v1, some v2, some v3 =>
+      some ((v0 * 4096) + (v1 * 256) + (v2 * 16) + v3, rest)
+    | _, _, _, _ => none
+  | _ => none
+
+private def parseJsonStringBodyGo : Nat → List Char → List Char → Option (String × List Char)
+  | 0, _, _ => none
+  | _ + 1, [], _ => none
+  | _ + 1, '\"' :: rest, acc => some (String.ofList acc.reverse, rest)
+  | fuel + 1, '\\' :: '\"' :: rest, acc => parseJsonStringBodyGo fuel rest ('\"' :: acc)
+  | fuel + 1, '\\' :: '\\' :: rest, acc => parseJsonStringBodyGo fuel rest ('\\' :: acc)
+  | fuel + 1, '\\' :: '/' :: rest, acc => parseJsonStringBodyGo fuel rest ('/' :: acc)
+  | fuel + 1, '\\' :: 'b' :: rest, acc => parseJsonStringBodyGo fuel rest ('\x08' :: acc)
+  | fuel + 1, '\\' :: 'f' :: rest, acc => parseJsonStringBodyGo fuel rest ('\x0c' :: acc)
+  | fuel + 1, '\\' :: 'n' :: rest, acc => parseJsonStringBodyGo fuel rest ('\n' :: acc)
+  | fuel + 1, '\\' :: 'r' :: rest, acc => parseJsonStringBodyGo fuel rest ('\r' :: acc)
+  | fuel + 1, '\\' :: 't' :: rest, acc => parseJsonStringBodyGo fuel rest ('\t' :: acc)
+  | fuel + 1, '\\' :: 'u' :: rest, acc =>
+    match parseHex4? rest with
+    | none => none
+    | some (hi, rest1) =>
+      if 0xD800 ≤ hi && hi ≤ 0xDBFF then
+        match rest1 with
+        | '\\' :: 'u' :: rest2 =>
+          match parseHex4? rest2 with
+          | some (lo, rest3) =>
+            if 0xDC00 ≤ lo && lo ≤ 0xDFFF then
+              let cp := 0x10000 + ((hi - 0xD800) * 1024) + (lo - 0xDC00)
+              parseJsonStringBodyGo fuel rest3 (Char.ofNat cp :: acc)
+            else
+              parseJsonStringBodyGo fuel rest1 ('\uFFFD' :: acc)
+          | none => none
+        | _ => parseJsonStringBodyGo fuel rest1 ('\uFFFD' :: acc)
+      else if 0xDC00 ≤ hi && hi ≤ 0xDFFF then
+        parseJsonStringBodyGo fuel rest1 ('\uFFFD' :: acc)
+      else
+        parseJsonStringBodyGo fuel rest1 (Char.ofNat hi :: acc)
+  | _ + 1, '\\' :: _ :: _, _ => none
+  | fuel + 1, c :: rest, acc => parseJsonStringBodyGo fuel rest (c :: acc)
+
+private def parseJsonStringBody (cs : List Char) (acc : List Char) : Option (String × List Char) :=
+  parseJsonStringBodyGo (cs.length + 1) cs acc
+
+/-- Skip one arbitrary JSON value (`string`, `object`, `array`, `number`, `bool`, `null`) respecting quotes & escapes. -/
+private def skipJsonValue (input : List Char) : Option (List Char) := Id.run do
+  let cs0 := skipWsChars input
+  match cs0 with
+  | [] => return none
+  | '\"' :: strRest =>
+    return (parseJsonStringBody strRest []).map (·.2)
+  | '{' :: objRest =>
+    let mut cs := objRest
+    let mut depth : Nat := 1
+    let mut inStr := false
+    let mut esc := false
+    while depth > 0 do
+      match cs with
+      | [] => return none
+      | c :: tail =>
+        cs := tail
+        if inStr then
+          if esc then esc := false
+          else if c == '\\' then esc := true
+          else if c == '\"' then inStr := false
+        else
+          if c == '\"' then inStr := true
+          else if c == '{' then depth := depth + 1
+          else if c == '}' then depth := depth - 1
+    return some cs
+  | '[' :: arrRest =>
+    let mut cs := arrRest
+    let mut depth : Nat := 1
+    let mut inStr := false
+    let mut esc := false
+    while depth > 0 do
+      match cs with
+      | [] => return none
+      | c :: tail =>
+        cs := tail
+        if inStr then
+          if esc then esc := false
+          else if c == '\\' then esc := true
+          else if c == '\"' then inStr := false
+        else
+          if c == '\"' then inStr := true
+          else if c == '[' then depth := depth + 1
+          else if c == ']' then depth := depth - 1
+    return some cs
+  | _ =>
+    let mut cs := cs0
+    let mut consumed := false
+    let mut stop := false
+    while !stop do
+      match cs with
+      | [] => stop := true
+      | c :: tail =>
+        if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\n' || c == '\r' || c == '\t' then
+          stop := true
+        else
+          consumed := true
+          cs := tail
+    return if consumed then some cs else none
+
+/-- Capture the exact raw JSON slice of one JSON value (`object`, `array`, `string`, `primitive`). -/
+private def takeJsonValueRaw (input : List Char) : Option (String × List Char) := do
+  let cs0 := skipWsChars input
+  let rest ← skipJsonValue cs0
+  let taken := cs0.length - rest.length
+  return (String.ofList (cs0.take taken), rest)
+
+/-- Quote a string the way Python's `json.dumps(…, ensure_ascii=False)` does. -/
+private def pyJsonQuote (s : String) : String := Id.run do
+  let mut out := "\""
+  for c in s.toList do
+    if c == '\"' then out := out ++ "\\\""
+    else if c == '\\' then out := out ++ "\\\\"
+    else if c == '\n' then out := out ++ "\\n"
+    else if c == '\r' then out := out ++ "\\r"
+    else if c == '\t' then out := out ++ "\\t"
+    else if c == '\x08' then out := out ++ "\\b"
+    else if c == '\x0c' then out := out ++ "\\f"
+    else if c.toNat < 32 then
+      out := out ++ "\\u00" ++ (if c.toNat < 16 then "0" else "1") ++ String.singleton (Nat.digitChar (c.toNat % 16))
+    else out := out.push c
+  return out.push '\"'
+
+/-- Rewrite one JSON value the way Python's `json.dumps(…, ensure_ascii=False)` writes it: `", "` and
+    `": "` between parts, no other space outside strings, and characters instead of `\uXXXX`.
+    Numbers keep their spelling. Text that is not one JSON value is returned as it is. -/
+def pyJson (raw : String) : String := Id.run do
+  let mut cs := skipWsChars raw.toList
+  match skipJsonValue cs with
+  | some rest => if !(skipWsChars rest).isEmpty then return raw
+  | none => return raw
+  let mut out := ""
+  let mut fuel := cs.length + 1
+  while fuel > 0 do
+    fuel := fuel - 1
+    match skipWsChars cs with
+    | [] => return out
+    | '\"' :: body =>
+      let some (s, rest) := parseJsonStringBody body [] | return raw
+      out := out ++ pyJsonQuote s
+      cs := rest
+    | ',' :: rest => out := out ++ ", "; cs := rest
+    | ':' :: rest => out := out ++ ": "; cs := rest
+    | c :: rest => out := out.push c; cs := rest
+  return out
+
+/-- Fields of one JSON object with their raw values, last one first. -/
+private def jsonFields (raw : String) : Option (List (String × String)) := Id.run do
+  let '{' :: rest := skipWsChars raw.toList | return none
+  let mut cs := skipWsChars rest
+  if let '}' :: _ := cs then return some []
+  let mut out : List (String × String) := []
+  let mut fuel := cs.length + 1
+  while fuel > 0 do
+    fuel := fuel - 1
+    let '\"' :: keyBody := skipWsChars cs | return none
+    let some (key, afterKey) := parseJsonStringBody keyBody [] | return none
+    let ':' :: valStart := skipWsChars afterKey | return none
+    let some (val, afterVal) := takeJsonValueRaw valStart | return none
+    out := (key, val) :: out
+    match skipWsChars afterVal with
+    | ',' :: more => cs := more
+    | '}' :: _ => return some out
+    | _ => return none
+  return none
+
+/-- One tool as Mistral's `InstructTokenizerV15` writes it: type, name, description and parameters, in
+    this order and nothing else. A tool of another shape keeps its fields. -/
+def mistralToolJson (raw : String) : String := Id.run do
+  let some f := (jsonFields raw).bind (·.lookup "function") | return pyJson raw
+  let some fields := jsonFields f | return pyJson raw
+  let some name := fields.lookup "name" | return pyJson raw
+  let get (key dflt : String) : String :=
+    match fields.lookup key with
+    | some v => if v == "null" then dflt else pyJson v
+    | none => dflt
+  return "{\"type\": \"function\", \"function\": {\"name\": " ++ pyJson name ++ ", \"description\": " ++
+    get "description" "\"\"" ++ ", \"parameters\": " ++ get "parameters" "{}" ++ "}}"
+
 /-- Mistral Tekken `v15` `InstructTokenizerV15` chat encoder (`<s>`, `[SYSTEM_PROMPT]`, first-user
     `[AVAILABLE_TOOLS]` + `[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]` + `[INST]`,
     assistant `[THINK]...[/THINK]` + `[TOOL_CALLS]name[ARGS]{...}` + `</s>`, tool `[TOOL_RESULTS]...[/TOOL_RESULTS]`). -/
@@ -1078,7 +1273,7 @@ def encodeTekkenChatMessagesFull (tok : Qwen4Tokenizer) (messages : List ChatMes
         seenFirstUser := true
         if !toolsJson.isEmpty then
           out := out.push tekkenAvailToolsOId
-          let toolsArrJson := "[" ++ String.intercalate ", " toolsJson ++ "]"
+          let toolsArrJson := "[" ++ String.intercalate ", " (toolsJson.map mistralToolJson) ++ "]"
           out := out ++ encodeSegment tok toolsArrJson false
           out := out.push tekkenAvailToolsCId
         if let some eff := normalizeTekkenEffort? reasoningEffort then
@@ -1105,7 +1300,7 @@ def encodeTekkenChatMessagesFull (tok : Qwen4Tokenizer) (messages : List ChatMes
           out := out.push tekkenToolCallsId
           out := out ++ encodeSegment tok fnName false
           out := out.push tekkenArgsId
-          let cleanArgs := if argsJson.trimAscii.toString.isEmpty then "{}" else argsJson.trimAscii.toString
+          let cleanArgs := if argsJson.trimAscii.toString.isEmpty then "{}" else pyJson argsJson.trimAscii.toString
           out := out ++ encodeSegment tok cleanArgs false
       out := out.push tekkenEosId
   return out
@@ -1237,129 +1432,6 @@ def splitCompleteUtf8Prefix (buf : ByteArray) : ByteArray × ByteArray := Id.run
     return (buf, ByteArray.empty)
   else
     return (buf.extract 0 checkIdx, buf.extract checkIdx n)
-
-private def skipWsChars : List Char → List Char
-  | ' ' :: cs | '\n' :: cs | '\r' :: cs | '\t' :: cs => skipWsChars cs
-  | cs => cs
-
-private def hexDigitVal? (c : Char) : Option Nat :=
-  if '0' ≤ c && c ≤ '9' then some (c.toNat - '0'.toNat)
-  else if 'a' ≤ c && c ≤ 'f' then some (c.toNat - 'a'.toNat + 10)
-  else if 'A' ≤ c && c ≤ 'F' then some (c.toNat - 'A'.toNat + 10)
-  else none
-
-private def parseHex4? : List Char → Option (Nat × List Char)
-  | c0 :: c1 :: c2 :: c3 :: rest =>
-    match hexDigitVal? c0, hexDigitVal? c1, hexDigitVal? c2, hexDigitVal? c3 with
-    | some v0, some v1, some v2, some v3 =>
-      some ((v0 * 4096) + (v1 * 256) + (v2 * 16) + v3, rest)
-    | _, _, _, _ => none
-  | _ => none
-
-private def parseJsonStringBodyGo : Nat → List Char → List Char → Option (String × List Char)
-  | 0, _, _ => none
-  | _ + 1, [], _ => none
-  | _ + 1, '\"' :: rest, acc => some (String.ofList acc.reverse, rest)
-  | fuel + 1, '\\' :: '\"' :: rest, acc => parseJsonStringBodyGo fuel rest ('\"' :: acc)
-  | fuel + 1, '\\' :: '\\' :: rest, acc => parseJsonStringBodyGo fuel rest ('\\' :: acc)
-  | fuel + 1, '\\' :: '/' :: rest, acc => parseJsonStringBodyGo fuel rest ('/' :: acc)
-  | fuel + 1, '\\' :: 'b' :: rest, acc => parseJsonStringBodyGo fuel rest ('\x08' :: acc)
-  | fuel + 1, '\\' :: 'f' :: rest, acc => parseJsonStringBodyGo fuel rest ('\x0c' :: acc)
-  | fuel + 1, '\\' :: 'n' :: rest, acc => parseJsonStringBodyGo fuel rest ('\n' :: acc)
-  | fuel + 1, '\\' :: 'r' :: rest, acc => parseJsonStringBodyGo fuel rest ('\r' :: acc)
-  | fuel + 1, '\\' :: 't' :: rest, acc => parseJsonStringBodyGo fuel rest ('\t' :: acc)
-  | fuel + 1, '\\' :: 'u' :: rest, acc =>
-    match parseHex4? rest with
-    | none => none
-    | some (hi, rest1) =>
-      if 0xD800 ≤ hi && hi ≤ 0xDBFF then
-        match rest1 with
-        | '\\' :: 'u' :: rest2 =>
-          match parseHex4? rest2 with
-          | some (lo, rest3) =>
-            if 0xDC00 ≤ lo && lo ≤ 0xDFFF then
-              let cp := 0x10000 + ((hi - 0xD800) * 1024) + (lo - 0xDC00)
-              parseJsonStringBodyGo fuel rest3 (Char.ofNat cp :: acc)
-            else
-              parseJsonStringBodyGo fuel rest1 ('\uFFFD' :: acc)
-          | none => none
-        | _ => parseJsonStringBodyGo fuel rest1 ('\uFFFD' :: acc)
-      else if 0xDC00 ≤ hi && hi ≤ 0xDFFF then
-        parseJsonStringBodyGo fuel rest1 ('\uFFFD' :: acc)
-      else
-        parseJsonStringBodyGo fuel rest1 (Char.ofNat hi :: acc)
-  | _ + 1, '\\' :: _ :: _, _ => none
-  | fuel + 1, c :: rest, acc => parseJsonStringBodyGo fuel rest (c :: acc)
-
-private def parseJsonStringBody (cs : List Char) (acc : List Char) : Option (String × List Char) :=
-  parseJsonStringBodyGo (cs.length + 1) cs acc
-
-/-- Skip one arbitrary JSON value (`string`, `object`, `array`, `number`, `bool`, `null`) respecting quotes & escapes. -/
-private def skipJsonValue (input : List Char) : Option (List Char) := Id.run do
-  let cs0 := skipWsChars input
-  match cs0 with
-  | [] => return none
-  | '\"' :: strRest =>
-    return (parseJsonStringBody strRest []).map (·.2)
-  | '{' :: objRest =>
-    let mut cs := objRest
-    let mut depth : Nat := 1
-    let mut inStr := false
-    let mut esc := false
-    while depth > 0 do
-      match cs with
-      | [] => return none
-      | c :: tail =>
-        cs := tail
-        if inStr then
-          if esc then esc := false
-          else if c == '\\' then esc := true
-          else if c == '\"' then inStr := false
-        else
-          if c == '\"' then inStr := true
-          else if c == '{' then depth := depth + 1
-          else if c == '}' then depth := depth - 1
-    return some cs
-  | '[' :: arrRest =>
-    let mut cs := arrRest
-    let mut depth : Nat := 1
-    let mut inStr := false
-    let mut esc := false
-    while depth > 0 do
-      match cs with
-      | [] => return none
-      | c :: tail =>
-        cs := tail
-        if inStr then
-          if esc then esc := false
-          else if c == '\\' then esc := true
-          else if c == '\"' then inStr := false
-        else
-          if c == '\"' then inStr := true
-          else if c == '[' then depth := depth + 1
-          else if c == ']' then depth := depth - 1
-    return some cs
-  | _ =>
-    let mut cs := cs0
-    let mut consumed := false
-    let mut stop := false
-    while !stop do
-      match cs with
-      | [] => stop := true
-      | c :: tail =>
-        if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\n' || c == '\r' || c == '\t' then
-          stop := true
-        else
-          consumed := true
-          cs := tail
-    return if consumed then some cs else none
-
-/-- Capture the exact raw JSON slice of one JSON value (`object`, `array`, `string`, `primitive`). -/
-private def takeJsonValueRaw (input : List Char) : Option (String × List Char) := do
-  let cs0 := skipWsChars input
-  let rest ← skipJsonValue cs0
-  let taken := cs0.length - rest.length
-  return (String.ofList (cs0.take taken), rest)
 
 private def parseImageUrlSubObj (input : List Char) : Option (String × List Char) := Id.run do
   match skipWsChars input with
