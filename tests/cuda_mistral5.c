@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include "../cuda/share.h"
 #include "../cuda/mistral5_cuda.h"
+#define STEER_RECORD_TEST
+#include "../scripts/eval/steer_record.c"
 
 static LinferMistral5 *r;
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s [%s]\n", __FILE__, __LINE__, #x, r ? r->err : ""); exit(1); } } while (0)
@@ -18,7 +20,7 @@ RDRIVER(X)
 #undef X
 static int ok_event(void *a, void *b) { (void)a; (void)b; return 0; }
 static int ok_wait(void *a, void *b, unsigned c) { (void)a; (void)b; (void)c; return 0; }
-static int broken;
+static int broken, idle;
 static int upload(Dev to, const void *from, size_t n, void *s) {
     (void)s;
     if (broken && to == r->d_alpha) return 1;
@@ -28,7 +30,11 @@ static int upload(Dev to, const void *from, size_t n, void *s) {
 static int launch(void *k, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned f, unsigned g, void *s, void **args, void **x) {
     (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)s; (void)x;
     if (k == r->k[M5K_wide_write_read] && *(int32_t *)args[17]) { CHECK(*(Dev *)args[6] == r->d_alpha); same(*(int32_t *)args[18]); }
+    idle = 0;
     return 0;
+}
+static int any(void *k, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned f, unsigned g, void *s, void **args, void **x) {
+    (void)k; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)s; (void)args; (void)x; idle = 0; return 0;
 }
 static int replay(void *exec, void *s) { /* a captured step reads the strengths of this launch; drafting has none */
     (void)s; const int kind = r->graphs[(char *)exec - (char *)r].kind;
@@ -52,6 +58,42 @@ static void step(int n, const int *slot, const float *alpha, int width) {
 }
 static float opened, waiting;
 static void between(void *arg) { (void)arg; const int M = rows; step(1, (int[]){ 0 }, &waiting, 3); expect(M, opened); ++inner; }
+
+/* steer_record.c: the last row of the last chunk, shared plus routed update, at the place of its layer. Device memory reads as
+   f(address, number of the write), because the layers share their buffers, and only while no kernel is running. */
+static int wait_idle(void *s) { (void)s; idle = 1; return 0; }
+static float at(Dev a, int write) { return (float)((a / 4 + (Dev)write * 7919) % 1000003); }
+static int download(void *to, Dev from, size_t n) { CHECK(idle); for (size_t i = 0; i < n / 4; ++i) ((float *)to)[i] = at(from + i * 4, sr.seen); return broken; }
+static void recorder(const int32_t *prompt) {
+    int32_t t[4];
+    CHECK(sr_line("5 6 7\n", t, 4) == 3 && t[2] == 7 && sr_line("\n", t, 4) == 0 && sr_line("1 2 3 4 5", t, 4) == -1);
+    CHECK(sr_line("5 x", t, 4) == -1 && sr_line("5,6", t, 4) == -1 && sr_line("-1", t, 4) == -1 && sr_line("99999999", t, 4) == -1);
+    CHECK(sr_line("-0", t, 4) == -1 && sr_line("+5", t, 4) == -1 && sr_line("\t5", t, 4) == -1 && sr_line("99999999999999999999", t, 4) == -1);
+    r->cuMemcpyDtoH_v2 = download; r->cuStreamSynchronize = wait_idle; r->hdr.off_refusal_dirs = 1 << 20;
+    r->d_mix_out = 3ull << 41; r->d_shared_out = 5ull << 41; r->d_routed_out = 7ull << 41;
+    for (int b = 0; b < LMN5_NUM_BLOCKS; ++b) r->blks[b].ffn_kind = b % 3 == 0 ? LMN5_FFN_NONE : b % 3 == 1 ? LMN5_FFN_DENSE : LMN5_FFN_LATENT_MOE;
+    for (int k = 0; k < 2; ++k) {
+        const int n = k ? M5_CHUNK + 5 : 9; const Dev last = (k ? 4 : 8) * LMN5_HIDDEN * 4ull;
+        __typeof__(r->cuLaunchKernel) before = r->cuLaunchKernel;
+        expect(k ? M5_CHUNK : n, 0.f);
+        if (k) r->cuLaunchKernel = any; /* chunks of two sizes */
+        CHECK(!sr_record(r, prompt, n) && r->cuLaunchKernel != sr_launch);
+        r->cuLaunchKernel = before;
+        for (int b = 0, w = k * sr.seen / 2; b < LMN5_NUM_BLOCKS; ++b, ++w) { /* w: writes before this one, in both chunks */
+            for (int i = 0; i < LMN5_HIDDEN; ++i) CHECK(sr.out[b * 2][i] == at(r->d_mix_out + last + i * 4, w));
+            if (b % 3) ++w;
+            for (int i = 0; i < LMN5_HIDDEN; ++i)
+                CHECK(sr.out[b * 2 + 1][i] == (b % 3 ? at(r->d_shared_out + last + i * 4, w) : 0.f) + (b % 3 == 2 ? at(r->d_routed_out + last + i * 4, w) : 0.f));
+        }
+    }
+    broken = 1; expect(9, 0.f); CHECK(sr_record(r, prompt, 9) == EIO && r->cuLaunchKernel != sr_launch); broken = 0;
+    const struct { const char *text; size_t n; int want; } file[] = { { "1 2 3 4 5 6 7 8 9\n9 8 7 6 5 4 3 2 1\n", 36, 2 }, { "1 2 3 4 5 6 7 8 9\n\n", 19, -1 }, { "1 2\0bad\n", 8, -1 }, { "", 0, 0 } };
+    for (int k = 0; k < 4; ++k) {
+        FILE *in = tmpfile(), *out = tmpfile(); CHECK(in && out && fwrite(file[k].text, 1, file[k].n, in) == file[k].n); rewind(in);
+        CHECK(sr_all(r, in, out) == file[k].want && (file[k].want < 0 || ftell(out) == file[k].want * (long)sizeof sr.out)); fclose(in); fclose(out);
+    }
+    memset(r->blks, 0, sizeof r->blks);
+}
 
 static int host(void) {
     enum { MAXPOS = 3 * M5_CHUNK };
@@ -108,6 +150,7 @@ static int host(void) {
             CHECK(!linfer_m5_verify(r, prompt, 1, next, logits) && !linfer_m5_accept(r, 1));
         }
     }
+    r->between = NULL; recorder(prompt);
     /* a failed upload ends the session: no step runs with strengths the kernels did not get, neither a fresh nor a captured one */
     waiting = 0.f; expect(1, 1.f); CHECK(!linfer_m5_prefill(r, prompt, 1, 0, bits(1.f), next));
     expect(2, 1.f); for (int i = 0; i < 2; ++i) CHECK(!linfer_m5_verify(r, prompt, 2, next, NULL) && !linfer_m5_accept(r, 2)); /* captured */

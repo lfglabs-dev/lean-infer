@@ -1,0 +1,98 @@
+import unittest
+
+import numpy as np
+
+from eval import steer_fit
+
+
+class SteerFit(unittest.TestCase):
+    def setUp(self):
+        self.rng = np.random.default_rng(5)
+
+    def groups(self, shift, pairs=20, width=400):
+        """Noise with some strong common directions; `shift` separates target from contrast along the first axis."""
+        common = self.rng.standard_normal((4, width)) * 5
+        common[:, 0] = 0
+        t, c, a = (self.rng.standard_normal((pairs, 4)) @ common + self.rng.standard_normal((pairs, width)) for _ in range(3))
+        t[:, 0] += shift
+        return t, c, a
+
+    def test_direction(self):
+        t, c, a = self.groups(30)
+        u = steer_fit.direction(t, c, a, 4)
+        self.assertAlmostEqual(np.linalg.norm(u), 1)
+        self.assertGreater(abs(u[0]), 0.95)  # 30 against noise of length sqrt(400 * 2 / 20): 0.978 expected
+        keep = np.vstack([c, a])
+        basis = np.linalg.svd(keep - keep.mean(axis=0), full_matrices=False)[2][:4]
+        self.assertLess(np.abs(basis @ u).max(), 1e-10)
+        self.assertIsNone(steer_fit.direction(t, c * 0, a, 4))
+
+    def test_constant(self):
+        """Directions in which the other prompts do not differ at all are not removed."""
+        for value in (1.0, 0.1, float(np.float32(0.3))):  # the mean of twenty times 0.1 is not exactly 0.1
+            c = np.full((20, 50), value)
+            for axis in (0, 10):
+                t = c.copy()
+                t[:, axis] += 10
+                np.testing.assert_allclose(steer_fit.direction(t, c, c, 4), np.eye(50)[axis], atol=1e-12)
+            np.testing.assert_allclose(steer_fit.direction(c + 10, c, c, 4), np.full(50, 50**-0.5), atol=1e-12)
+            self.assertIsNone(steer_fit.direction(c, c, c, 4))
+            t = c.copy()
+            t[:, 0] += 10
+            t[:, 1] += np.linspace(0, 1, 20)
+            np.testing.assert_allclose(steer_fit.permutation([(t, c, c)], 4, 1)[0], steer_fit.held_out(t, c, c, 4), rtol=1e-6)
+
+    def test_permutation(self):
+        """Noise is significant as often as promised, where a table of Student's distribution would say far more often; a shift is found."""
+        single, table = [], []
+        for i in range(60):
+            real, median, each = steer_fit.permutation([self.groups(0, width=100)], 4, 39, seed=i)
+            self.assertAlmostEqual(median, each[0])
+            single.append(each[0] <= 0.05), table.append(real[0] >= 1.729)
+        self.assertLess(sum(single), 9)  # 3 expected, 9 or more in 1 of 350 cases
+        self.assertGreater(sum(table), sum(single))
+        parts = [self.groups(0), self.groups(30), self.groups(0)]
+        real, _, each = steer_fit.permutation(parts, 4, 99)
+        np.testing.assert_allclose(real, [steer_fit.held_out(*p, 4) for p in parts], rtol=1e-6)
+        self.assertEqual(each[1], 0.01)
+        self.assertGreater(min(each[0], each[2]), 0.05)
+        many = steer_fit.permutation([self.groups(0, width=100) for _ in range(10)], 4, 99, workers=2)[2]
+        self.assertGreater(np.mean(many), 0.7)  # corrected for ten tests; without that the mean is 0.5
+
+    def test_noise(self):
+        """The in-sample statistic calls noise significant, the held-out one does not."""
+        seen, unseen = [], []
+        for _ in range(30):
+            t, c, a = self.groups(0)
+            seen.append(steer_fit.in_sample(t, c, steer_fit.direction(t, c, a, 4)))
+            unseen.append(steer_fit.held_out(t, c, a, 4))
+        self.assertGreater(min(seen), 5)
+        self.assertLess(np.mean(np.array(unseen) >= 2), 0.15)
+        self.assertGreater(steer_fit.held_out(*self.groups(30), 4), 10)
+
+    def test_table(self):
+        old, steer_fit.SHAPE = steer_fit.SHAPE, (3, 2, 50)
+        self.addCleanup(setattr, steer_fit, "SHAPE", old)
+        x = self.rng.standard_normal((12, 3, 2, 50)).astype(np.float32)
+        x[:, 1, 1] = 0  # a block without the second sublayer
+        labels = ["target"] * 4 + ["contrast"] * 4 + ["anchor"] * 4
+        table, records = steer_fit.fit(x, labels, 1, 2, 2)
+        self.assertEqual([(r["block"], r["slot"]) for r in records], [(0, 0), (0, 1), (1, 0), (2, 0), (2, 1)])
+        for r in records:
+            self.assertAlmostEqual(float(np.linalg.norm(table[r["block"], r["slot"]])), float(r["active"]), places=5)
+        self.assertFalse(table[0].any() or table[1, 1].any())
+        for r in records:
+            if r["active"]:
+                want = steer_fit.direction(*(x[i:i + 4, r["block"], r["slot"]].astype(float) for i in (0, 4, 8)), 2)
+                np.testing.assert_allclose(table[r["block"], r["slot"]], want, atol=1e-6)
+        self.assertFalse(steer_fit.fit(x, labels, 0, 1, 2)[0][2].any())  # behind the last block
+        limit = sorted(r["t_in_sample"] for r in records)[2]
+        self.assertEqual([r["active"] for r in steer_fit.fit(x, labels, 0, 2, 2, limit)[1]], [r["t_in_sample"] >= limit for r in records])
+        with self.assertRaises(ValueError):
+            steer_fit.fit(x, labels[:-1] + ["ancor"], 1, 2, 2)
+        with self.assertRaises(ValueError):
+            steer_fit.fit(x, ["target"] * 5 + ["contrast"] * 3 + ["anchor"] * 4, 1, 2, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
