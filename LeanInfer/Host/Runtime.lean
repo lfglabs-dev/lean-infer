@@ -570,6 +570,44 @@ private def residentRope (d : Qwen4RuntimeDims) : ByteArray := Id.run do
       out := push (push out a.cos) a.sin
   return out
 
+/-- Lightweight startup check for `--lazy-load`: validates environment flags and verifies `modelPath`
+    (and optional `engramPath?`) exist with valid `O_DIRECT` page alignment and header magic while
+    retaining `0 B` of resident weights. -/
+def validateModelPaths (modelPath : String) (engramPath? : Option String := none) : IO Unit := do
+  let resident ← residentRequested
+  let fd ← odirectOpen modelPath
+  try
+    let fsz := (← odirectSize fd).toNat
+    if fsz < 4096 then
+      throw (IO.userError s!"Qwen4Runtime: {modelPath} ({fsz} B) smaller than 4096 B page")
+    let hdrPage ← odirectPread fd 0 (4096 : USize)
+    let m0 := readU32LE hdrPage 0
+    if m0 == 0x354E4D4C then
+      if !resident then
+        throw (IO.userError "Mistral 5 Nano (.lmn5) requires LINFER_RESIDENT=cuda")
+    else if m0 != linferMagicLo || (readU32LE hdrPage 4) != linferMagicHi then
+      throw (IO.userError "Qwen4Runtime: bad .linfer magic")
+  finally
+    odirectClose fd
+  if let some ep := engramPath? then
+    let efd ← odirectOpen ep
+    try
+      let esz := (← odirectSize efd).toNat
+      if esz < 4096 || esz % 4096 != 0 then
+        throw (IO.userError s!"Qwen4Runtime: invalid Engram shard size {esz} at {ep}")
+    finally
+      odirectClose efd
+  else if resident then
+    -- Check if .linfer (not .lmn5) requires --engram on resident engines
+    let fd2 ← odirectOpen modelPath
+    let isLmn5 ← try
+      let hdr ← odirectPread fd2 0 (4096 : USize)
+      pure ((readU32LE hdr 0) == 0x354E4D4C)
+    finally
+      odirectClose fd2
+    if !isLmn5 then
+      throw (IO.userError "a resident engine requires --engram")
+
 /-- Open a `.linfer` v2 model. A PLE layer requires its matching `HQ_PAGE` Engram shard. -/
 def openModel (modelPath : String) (engramPath? : Option String := none)
     (cdspH64 : UInt64 := 0) (pagedMoe : Bool := false)
@@ -704,12 +742,13 @@ def openModel (modelPath : String) (engramPath? : Option String := none)
     let hasMtp := (tmap.get? "mtp.fc_hid").isSome && (tmap.get? "mtp.l.ahc.norm").isSome
 
     let mut smalls : Array (String × Array Float × ByteArray) := #[]
-    for t in manifest.tensors do
-      let tag := quantFormatToTag t.fmt
-      if (tag == 5 || tag == 6) && t.rows * t.cols ≤ 65536 &&
-         !(t.name.endsWith ".gate") && !(t.name.endsWith ".iqk") then
-        let pair ← readParamBytesAndFloats manifest tmap openedBanks t.name
-        smalls := smalls.push (t.name, pair.1, pair.2)
+    unless resident do
+      for t in manifest.tensors do
+        let tag := quantFormatToTag t.fmt
+        if (tag == 5 || tag == 6) && t.rows * t.cols ≤ 65536 &&
+           !(t.name.endsWith ".gate") && !(t.name.endsWith ".iqk") then
+          let pair ← readParamBytesAndFloats manifest tmap openedBanks t.name
+          smalls := smalls.push (t.name, pair.1, pair.2)
 
     if resident then
       let some path := engramPath? | throw (IO.userError "a resident engine requires --engram")

@@ -56,7 +56,7 @@ typedef struct LinferVulkan {
     VkCommandBuffer cb; VkDeviceSize indirect; int curw; const VLayer *curl; VProg prog[VPROGS], tmp; int nprog; long dispatches, submits;
     VTensor *t; int nt, mfd, efd, next_tensor, next_split, load_failed; VBuf W[VPIECES], S, Hb, E[VBANKS]; uint64_t wused[VPIECES]; float *hf; uint32_t *hi; uint8_t *pages; uint64_t emb; int emb_had;
     VPager io; uint64_t mult[3], vs[16], vo[16], erow[VCHUNK][16];
-    VLayer l[VLAYERS + 1]; VHyper fin, mix; VMat head, pk, pv, fce, fch; uint32_t pnk, pnq, pnc, pcw, nemb, nhid;
+    VLayer l[VLAYERS + 1]; int xb_max, xb_mix; VHyper fin, mix; VMat head, pk, pv, fce, fch; uint32_t pnk, pnq, pnc, pcw, nemb, nhid;
     uint32_t hy, nr, dn, up, inj, bufA, bufZ, b32a, b32b, br, att, exg, exo, shg, shu, sho, shw, lg, gv, kp, vp, qnm, knm, plecv, mhy, emb1, embp, qn4, qs, qpl, qr, qe, qsh, qo, qh, hnrm, hbest, hwin, hthr, hlist, hargs; struct { uint32_t nr, qn, dn, qs, up, qp; } g[2]; // floats in S; g: router path of a guess
     uint32_t h_emb, h_memb, h_ple, h_rl, h_sel, h_wt, h_out, h_trig, h_gl; uint64_t sused, hused;                                                                          // floats in Hb
     int32_t hist[VMAXPOS]; int len, verified, pbase, npend, hpos, hoff, hcount, chain, mtpos; // as in cuda/resident.h
@@ -274,11 +274,12 @@ static inline int v_place(LinferVulkan *r) {
 }
 static inline uint32_t v_take(uint64_t *used, uint64_t n) { uint64_t at = *used; *used += (n + 63) & ~63ull; return (uint32_t)at; }
 static inline int v_layers(LinferVulkan *r) { // every shape the kernels rely on is checked here
+    r->xb_max = 2; r->xb_mix = 0;
     for (int l = 0; l <= VLAYERS && !r->err[0]; ++l) {
         VLayer *y = r->l + l; char b[32]; uint64_t n = 0; if (l < VLAYERS) snprintf(b, sizeof b, "b.%d", l); else strcpy(b, "mtp.l");
         y->a = v_hyper(r, b, ".ahc", 1); y->m = v_hyper(r, b, ".mhc", 1); y->gate = v_mat(r, b, ".moe.gate", 8, VNE, VH); y->shw = v_mat(r, b, ".moe.sh_w", 8, 1, VH);
         y->shg = v_mat(r, b, ".moe.sh_g", 4, VEI, VH); y->shu = v_mat(r, b, ".moe.sh_u", 4, VEI, VH); y->shd = v_mat(r, b, ".moe.sh_d", 4, VH, VEI); y->xb = v_width(r, b, ".moe.exp_gu", 0, 2, 3); y->gu = v_expert(r, b, ".moe.exp_gu", y->xb, 2 * VEI, VH); y->ex = v_expert(r, b, ".moe.exp_dn", y->xb, VH, VEI);
-        if (!r->err[0] && l < VLAYERS && y->xb != r->l[0].xb) v_fail(r, "layer %d: experts at %d bits, layer 0 at %d", l, y->xb, r->l[0].xb);
+        if (!r->err[0] && l < VLAYERS) { if (y->xb > r->xb_max) r->xb_max = y->xb; if (l && y->xb != r->l[0].xb) r->xb_mix = 1; }
         if ((y->sa = l == VLAYERS || v_find(r, b, ".sa.q"))) {
             y->q = v_mat(r, b, ".sa.q", 4, VHW, VH); y->k = v_mat(r, b, ".sa.k", 4, 512, VH); y->v = v_mat(r, b, ".sa.v", 4, 512, VH); y->o = v_mat(r, b, ".sa.o", 4, VH, 4096); y->qn = v_vec(r, b, ".sa.qn", 256); y->kn = v_vec(r, b, ".sa.kn", 256);
             y->K = v_take(&n, VMAXPOS * 512); y->V = v_take(&n, VMAXPOS * 512);
@@ -320,13 +321,13 @@ static inline void v_unplane(const uint8_t *tile, uint8_t *out) { // HQ8 bit pla
 }
 static inline uint32_t v_gu(int bits) { return 512u * (512 * (uint32_t)bits + 128); } // bytes of one expert's gate and up; down is half of it
 static inline uint32_t v_xsize(int bits) { return v_gu(bits) / 2 * 3; }
-// Slots for a cache of `mib` MiB. Experts of the drafter with another width than the backbone's get VDRAFTX slots of their own in the last buffer.
+// Slots for a cache of `mib` MiB. When routed expert widths vary across layers or differ in the drafter, VDRAFTX slots are reserved for the drafter in the last buffer.
 static inline void v_slots(const LinferVulkan *r, int mib, int *slots, int *extra) {
-    const uint32_t a = v_xsize(r->l[0].xb), b = v_xsize(r->l[VLAYERS].xb); *extra = a == b ? 0 : VDRAFTX;
+    const uint32_t a = v_xsize(r->xb_max), b = v_xsize(r->l[VLAYERS].xb); *extra = (r->xb_mix || a != b) ? VDRAFTX : 0;
     const uint64_t n = (((uint64_t)mib << 20) - (uint64_t)*extra * b) / a, top = (uint64_t)(VBANKS - !!*extra) * (VBANK / a); *slots = (int)(n < top ? n : top);
 }
 static inline uint8_t *v_slot(const LinferVulkan *r, int s, uint32_t *sel) { // address of a slot; sel: buffer and offset in 8-byte units
-    const int own = s >= r->io.nslot; const uint32_t n = v_xsize(r->l[own ? VLAYERS : 0].xb), per = VBANK / n, i = (uint32_t)(own ? s - r->io.nslot : s);
+    const int own = s >= r->io.nslot; const uint32_t n = v_xsize(own ? r->l[VLAYERS].xb : r->xb_max), per = VBANK / n, i = (uint32_t)(own ? s - r->io.nslot : s);
     sel[0] = own ? VBANKS - 1 : i / per; const uint64_t at = (uint64_t)(own ? i : i % per) * n; sel[1] = (uint32_t)(at / 8); return r->E[sel[0]].p + at;
 }
 // Split tile of an 8-bit matrix: high nibbles (2048 bytes), scales (128), per row the norm of the dropped nibbles in units of 60/255,
@@ -368,7 +369,7 @@ static inline void *v_loader(void *p) { // several threads share next_tensor and
 static inline int v_buffers(LinferVulkan *r) { // allocate, bind; the experts' slots come last
     r->S = v_buffer(r, r->sused * 4, 0); r->Hb = v_buffer(r, r->hused * 4, 1); for (int l = 0; l <= VLAYERS && !r->err[0]; ++l) { VLayer *y = r->l + l; y->st = v_buffer(r, y->st.n, 0); v_bind(r, y->set, 0, 0, y->st); v_bind(r, y->set, 1, 0, y->st); if (y->st.p) memset(y->st.p, 0, y->st.n); }
     for (int c = 0; c < VPIECES && !r->err[0]; ++c) if (r->wused[c]) r->W[c] = v_buffer(r, r->wused[c], 0);
-    const uint32_t xn = v_xsize(r->l[0].xb); const int per = VBANK / xn;
+    const uint32_t xn = v_xsize(r->xb_max); const int per = VBANK / xn;
     for (int c = 0; c < VBANKS && !r->err[0]; ++c) { const int k = r->io.nslot - c * per; r->E[c] = k > 0 ? v_buffer(r, (uint64_t)(k > per ? per : k) * xn, 0) : c == VBANKS - 1 && r->io.extra ? v_buffer(r, (uint64_t)r->io.extra * v_xsize(r->l[VLAYERS].xb), 0) : r->E[0]; }
     if (r->err[0]) return EIO;
     memset(r->S.p, 0, r->S.n); memset(r->Hb.p, 0, r->Hb.n); r->hf = (float *)(void *)r->Hb.p; r->hi = (uint32_t *)(void *)r->Hb.p;

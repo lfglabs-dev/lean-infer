@@ -58,11 +58,14 @@ def defaultCdspUri : String :=
 
 def usage : String :=
   "Usage: linfer-serve [--host H] [--port N] [--mtp-width W] [--parallel N] [--prefix-entries N] [--max-requests N] " ++
-  "[--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH] [--engram PATH] " ++
+  "[--cdsp | --cdsp-uri URI] [--tokenizer PATH] [--model PATH] [--engram PATH] [--served-model-name NAME] " ++
+  "[--lazy-load] [--idle-unload-sec N] " ++
   "[--asr-model PATH] [--ocr-model PATH [--vit-model PATH] [--lora-adapter PATH]] [--tei-model PATH] " ++
   "[--paged-moe | --page-expert-banks] [--preload-limit-mib N [--expert-cache-mib N]] " ++
   "[--op-profile NEW_FILE] [--ppl-eval TEXT_PATH [--ppl-max-tokens N] [--ppl-window N] [--ppl-trace NEW_DIR]] " ++
   "[--tune-out RECEIPTS.json [--tune-tokens N] [--tune-prompt TEXT_PATH]] [--self-check]\n" ++
+  "--lazy-load binds host:port immediately with 0 MiB model RAM and opens --model on the first completion request.\n" ++
+  "--idle-unload-sec N closes the resident model session after N idle seconds (0 active requests), freeing GPU/cache RAM.\n" ++
   "--page-expert-banks requires --preload-limit-mib N (recommended >= 2048 MiB on Razr so bank 0 + bank 1 lm_head [1935 MiB] stay resident).\n" ++
   "When --cdsp is active without --preload-limit-mib or --paged-moe, defaults to 2048 MiB.\n" ++
   "--parallel N (1 to 64) decodes up to N completions together; needs LINFER_RESIDENT=cuda and about 200 MB of GPU memory each.\n" ++
@@ -187,6 +190,18 @@ def main (args : List String) : IO UInt32 := do
     | .ok (some h) => pure h
     | .ok none => pure "127.0.0.1"
     | .error msg => IO.eprintln msg; return 1
+  let explicitServedModel? ← match optStringArg args "--served-model-name" with
+    | .ok v => pure v
+    | .error msg => IO.eprintln msg; return 1
+  let lazyFlag := "--lazy-load"
+  if args.count lazyFlag > 1 || args.any (·.startsWith (lazyFlag ++ "=")) then
+    IO.eprintln "[linfer-serve] use --lazy-load once without a value"; return 1
+  let lazyLoad := args.contains lazyFlag
+  let idleFlag := "--idle-unload-sec"
+  if args.count idleFlag > 1 || args.any (·.startsWith (idleFlag ++ "=")) then
+    IO.eprintln "[linfer-serve] use --idle-unload-sec N once"; return 1
+  let idleUnloadSec ← match argNat? args idleFlag 0 with
+    | .ok n => pure n | .error msg => IO.eprintln msg; return 1
   let port ← match argNat? args "--port" 8090 with
     | .ok n => pure n | .error msg => IO.eprintln msg; return 1
   let width ← match argNat? args "--mtp-width" 8 with
@@ -221,6 +236,9 @@ def main (args : List String) : IO UInt32 := do
     IO.eprintln "[linfer-serve] --parallel requires --model, --asr-model, --ocr-model, or --tei-model and excludes --max-requests, --ppl-eval and --tune-out"; return 1
   if (pplPath?.isSome || tuneOut?.isSome) && modelPath?.isNone then
     IO.eprintln "[linfer-serve] --ppl-eval / --tune-out requires --model"; return 1
+  if (lazyLoad || idleUnloadSec > 0) && (modelPath?.isNone || pplPath?.isSome || tuneOut?.isSome) then
+    IO.eprintln "[linfer-serve] --lazy-load / --idle-unload-sec requires --model and excludes --ppl-eval and --tune-out"
+    return 1
 
   let profileFlag := "--op-profile"
   let profilePath? ← match optStringArg args profileFlag with
@@ -228,6 +246,9 @@ def main (args : List String) : IO UInt32 := do
     | .error msg => IO.eprintln msg; return 1
   if args.count profileFlag > 1 || args.any (·.startsWith (profileFlag ++ "=")) then
     IO.eprintln "[linfer-serve] use --op-profile NEW_FILE once"; return 1
+  if (lazyLoad || idleUnloadSec > 0) && profilePath?.isSome then
+    IO.eprintln "[linfer-serve] --op-profile excludes --lazy-load and --idle-unload-sec"
+    return 1
   let profile? ← match profilePath? with
     | none => pure none
     | some path =>
@@ -247,6 +268,19 @@ def main (args : List String) : IO UInt32 := do
       catch e => IO.eprintln s!"[linfer-serve] failed to load tokenizer '{p}': {e}"; return 1
     | none => pure none
 
+  let servedModelName? : Option String :=
+    match explicitServedModel? with
+    | some name => some name
+    | none =>
+      match modelPath? with
+      | some mp =>
+        if !tok?.any (·.isTekken) && (mp.toLower.splitOn "heretic").length > 1 then
+          some serveHereticModelId
+        else none
+      | none => none
+
+  let powerHook? ← IO.getEnv "LINFER_ACTIVE_POWER_HOOK"
+
   let (cdspHandle?, probe?) ← match cdspUri with
     | some uri => openAndProbeCdsp uri modelPath?.isSome
     | none => pure (none, none)
@@ -255,14 +289,35 @@ def main (args : List String) : IO UInt32 := do
     if tuneOut?.isSome && cdspUri.isSome && cdspHandle?.isNone then
       IO.eprintln "[linfer-serve] cannot tune requested CDSP backend without a successful probe"
       return 1
-    let rt? ← match modelPath? with
-      | none => pure none
+    let useManagedLifecycle := lazyLoad || idleUnloadSec > 0
+    let (rt?, lazyCtrl?) ← match modelPath? with
+      | none => pure (none, none)
       | some mp =>
         let h64 := match cdspHandle? with | some h => h.h64 | none => 0
-        IO.println s!"[linfer-serve] loading model={mp} engram={engramPath?.getD "none"} paged_moe={pagedMoe} cdsp_h64={h64}"
-        let rt ← Qwen4Runtime.openModel mp engramPath? h64 pagedMoe preloadLimitMiB cacheMiB pageExpertBanks
-        IO.println s!"[linfer-serve] loaded layers={rt.dims.numLayers} hidden={rt.dims.hiddenDim} vocab={rt.dims.vocabSize} mtp={rt.hasMtp}"
-        pure (some { rt with profile? })
+        let openFn : Unit → IO Qwen4Runtime := fun () => do
+          IO.println s!"[linfer-serve] loading model={mp} engram={engramPath?.getD "none"} paged_moe={pagedMoe} cdsp_h64={h64}"
+          let rt ← Qwen4Runtime.openModel mp engramPath? h64 pagedMoe preloadLimitMiB cacheMiB pageExpertBanks
+          if parallel > 1 then
+            if !rt.resident then
+              rt.close
+              throw (IO.userError "[linfer-serve] --parallel requires LINFER_RESIDENT=cuda")
+            residentChats parallel.toUInt32
+          IO.println s!"[linfer-serve] loaded layers={rt.dims.numLayers} hidden={rt.dims.hiddenDim} vocab={rt.dims.vocabSize} mtp={rt.hasMtp}"
+          return { rt with profile? }
+        if useManagedLifecycle then
+          if lazyLoad then
+            Qwen4Runtime.validateModelPaths mp engramPath?
+            let ctrl ← LazyRuntimeController.createUnloaded idleUnloadSec powerHook? openFn
+            IO.println s!"[linfer-serve] lazy-load armed model={mp} idle_unload_sec={idleUnloadSec} (0 MiB resident)"
+            pure (none, some ctrl)
+          else
+            runPowerHook powerHook? "active"
+            let rt0 ← openFn ()
+            let ctrl ← LazyRuntimeController.createLoaded rt0 idleUnloadSec powerHook? openFn
+            pure (none, some ctrl)
+        else
+          let rt0 ← openFn ()
+          pure (some rt0, none)
 
     let asrReady ← match asrModelPath? with
       | none => pure false
@@ -327,13 +382,25 @@ def main (args : List String) : IO UInt32 := do
           IO.eprintln s!"[linfer-serve] tune-out wrote {outJsonPath} but no run passed safety gate"
           return 1
 
-      if parallel > 1 && rt?.isSome then
-        if !(rt?.any (·.resident)) then
-          IO.eprintln "[linfer-serve] --parallel requires LINFER_RESIDENT=cuda"; return 1
-        residentChats parallel.toUInt32
-      IO.println s!"[linfer-serve] {host}:{port} model={serveModelId} mtp_width={width} model_ready={rt?.isSome || asrReady || ocrReady || teiReady} asr_ready={asrReady} ocr_ready={ocrReady} tei_ready={teiReady}"
-      let bound ← serveBound host port.toUInt16
-        { prefixEntries := entries, mtpWidth := width, cdspProbe := probe?, tokenizer := tok?, runtime := rt?, asrReady := asrReady, ocrReady := ocrReady, teiReady := teiReady, parallel := parallel } maxReq
+      let cfg : ServerConfig := {
+        prefixEntries := entries
+        mtpWidth := width
+        cdspProbe := probe?
+        tokenizer := tok?
+        runtime := rt?
+        lazyRuntime? := lazyCtrl?
+        servedModelName? := servedModelName?
+        asrReady := asrReady
+        ocrReady := ocrReady
+        teiReady := teiReady
+        parallel := parallel
+      }
+      let (lazyLoaded, _) ← match lazyCtrl? with
+        | some ctrl => ctrl.peekHealthState
+        | none => pure (false, "idle")
+      let initReady := rt?.isSome || lazyLoaded || asrReady || ocrReady || teiReady
+      IO.println s!"[linfer-serve] {host}:{port} model={activeModelIdFor cfg} mtp_width={width} lazy={lazyLoad} idle_unload_sec={idleUnloadSec} model_ready={initReady} asr_ready={asrReady} ocr_ready={ocrReady} tei_ready={teiReady}"
+      let bound ← serveBound host port.toUInt16 cfg maxReq
       IO.println s!"[linfer-serve] served on {bound}"
       saveProfile
       return 0
@@ -344,6 +411,8 @@ def main (args : List String) : IO UInt32 := do
         try ocrClose 0 catch _ => pure ()
       if asrReady then
         try asrClose 0 catch _ => pure ()
+      if let some ctrl := lazyCtrl? then
+        try ctrl.shutdown catch _ => pure ()
       if let some rt := rt? then
         rt.close
   catch e =>

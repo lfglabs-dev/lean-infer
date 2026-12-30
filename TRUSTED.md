@@ -367,11 +367,11 @@ before any launch. Lean decides which drafts are accepted. See
 ## Optional resident Vulkan session
 
 `vulkan/resident.comp`, 309 lines, fnv1a64=0x4cdaf1084577c2c0
-`vulkan/resident.h`, 689 lines, fnv1a64=0x162a109b3fb65cf4
+`vulkan/resident.h`, 690 lines, fnv1a64=0x7c45d41acdf53c92
 `vulkan/pager.h`, 152 lines, fnv1a64=0xe945275f0f065395
 `vulkan/guard.h`, 80 lines, fnv1a64=0xc212826ae0db5db0
 `vulkan/embed.py`, 55 lines, fnv1a64=0xf058e200bfa809fe
-`tests/vulkan_resident.c`, 321 lines, fnv1a64=0xdb2b8159b35b0109
+`tests/vulkan_resident.c`, 327 lines, fnv1a64=0xb665dc3101b425f8
 `tests/vulkan_head.c`, 82 lines, fnv1a64=0x390b13ef344e9423
 
 Excluded unless `LINFER_ENABLE_VULKAN` is defined, and idle unless

@@ -25,11 +25,17 @@ open LeanSys.Posix
 
 def serveModelId : String := "qwen4-35b-a3b-linfer"
 
+def serveHereticModelId : String := "qwen4-35b-a3b-heretic-v3"
+
 def serveAliases : List String :=
-  [ "qwen4-35b-a3b"
-  , "qwen4-35b-a3b-engram"
-  , "qwen4-35b-a3b-heretic-v3"
+  [ "qwen4-35b-a3b-heretic-v3"
+  , "heretic-v3"
   , "qwen4-35b-a3b-uncensored-heretic-v3"
+  , "qwen4-35b-a3b-linfer"
+  , "qwen4-35b-a3b-tri"
+  , "qwen4-35b-a3b"
+  , "qwen4-35b-a3b-engram"
+  , "ternary-bonsai-2.5-27b"
   , "qwen3.8-flash-next" ]
 
 def serveMistralModelId : String := "mistral-5-nano"
@@ -125,6 +131,153 @@ def natListJson (xs : List Nat) : String :=
 def modelObject (id : String) : String :=
   "{\"id\":\"" ++ jsonEscape id ++ "\",\"object\":\"model\",\"owned_by\":\"lean-infer\"}"
 
+/-- State machine for `--lazy-load` and `--idle-unload-sec` resident model lifecycle. -/
+inductive LazySlotState where
+  | unloaded
+  | loading
+  | unloading
+  | loaded (rt : Qwen4Runtime) (activeReqs : Nat) (lastIdleMs : Nat)
+
+private inductive LazyAcquireStep where
+  | claimLoad
+  | waitBusy
+  | ready (rt : Qwen4Runtime)
+
+/-- Thread-safe controller managing on-demand model wake, active-request reference counting,
+    optional `LINFER_ACTIVE_POWER_HOOK` transitions, and idle resident memory release. -/
+structure LazyRuntimeController where
+  slotRef       : IO.Ref LazySlotState
+  idleUnloadSec : Nat := 0
+  openRuntime   : Unit → IO Qwen4Runtime
+  powerHook?    : Option String := none
+
+/-- Run optional `LINFER_ACTIVE_POWER_HOOK <mode>` (`"active"` on wake, `"idle"` on unload).
+    Prefers `/system/bin/sh` on bare Android hosts where `/bin/sh` is absent. -/
+def runPowerHook (hook? : Option String) (mode : String) : IO Unit := do
+  let some raw := hook? | return
+  let cmd := raw.trimAscii.toString
+  if cmd.isEmpty then return
+  let shPath ← if ← System.FilePath.mk "/system/bin/sh" |>.pathExists then
+    pure "/system/bin/sh"
+  else
+    pure "/bin/sh"
+  try
+    discard <| IO.Process.output { cmd := shPath, args := #["-c", cmd ++ " " ++ mode] }
+  catch e =>
+    IO.eprintln s!"[linfer-serve] WARNING: power hook ({mode}) failed: {e}"
+
+namespace LazyRuntimeController
+
+def createUnloaded (idleUnloadSec : Nat) (powerHook? : Option String)
+    (openRuntime : Unit → IO Qwen4Runtime) : IO LazyRuntimeController := do
+  let slotRef ← IO.mkRef LazySlotState.unloaded
+  return { slotRef, idleUnloadSec, openRuntime, powerHook? }
+
+def createLoaded (rt : Qwen4Runtime) (idleUnloadSec : Nat) (powerHook? : Option String)
+    (openRuntime : Unit → IO Qwen4Runtime) : IO LazyRuntimeController := do
+  let now ← IO.monoMsNow
+  let slotRef ← IO.mkRef (LazySlotState.loaded rt 0 now)
+  return { slotRef, idleUnloadSec, openRuntime, powerHook? }
+
+/-- Non-blocking health inspection: `(isLoaded, stateLabel)` without waking or resetting idle timers. -/
+def peekHealthState (ctrl : LazyRuntimeController) : IO (Bool × String) := do
+  match ← ctrl.slotRef.get with
+  | .unloaded | .unloading => return (false, "idle")
+  | .loading => return (false, "loading")
+  | .loaded _ _ _ => return (true, "ready")
+
+private def releaseOne (ctrl : LazyRuntimeController) : IO Unit := do
+  let now ← IO.monoMsNow
+  ctrl.slotRef.modify fun st =>
+    match st with
+    | .loaded rt n _ => .loaded rt (n - 1) now
+    | other => other
+
+/-- Acquire the live `Qwen4Runtime` (waking it transparently if `.unloaded`), execute `k`, and
+    decrement the active reference count on completion or exception. -/
+partial def withAcquiredRuntime {α : Type} (ctrl : LazyRuntimeController)
+    (k : Qwen4Runtime → IO α) : IO α := do
+  let step ← ctrl.slotRef.modifyGet fun st =>
+    match st with
+    | .unloaded => (LazyAcquireStep.claimLoad, .loading)
+    | .loading | .unloading => (LazyAcquireStep.waitBusy, st)
+    | .loaded rt n lastMs => (LazyAcquireStep.ready rt, .loaded rt (n + 1) lastMs)
+  match step with
+  | .waitBusy =>
+    IO.sleep 10
+    ctrl.withAcquiredRuntime k
+  | .ready rt =>
+    try
+      k rt
+    finally
+      ctrl.releaseOne
+  | .claimLoad =>
+    runPowerHook ctrl.powerHook? "active"
+    let rt ← try
+      ctrl.openRuntime ()
+    catch e =>
+      ctrl.slotRef.set .unloaded
+      runPowerHook ctrl.powerHook? "idle"
+      throw e
+    let now ← IO.monoMsNow
+    ctrl.slotRef.set (.loaded rt 1 now)
+    try
+      k rt
+    finally
+      ctrl.releaseOne
+
+/-- Release the resident runtime if `idleUnloadSec > 0`, zero requests are active, and at least
+    `idleUnloadSec * 1000` milliseconds have elapsed since the last completed request. -/
+def maybeUnloadIdle (ctrl : LazyRuntimeController) : IO Bool := do
+  if ctrl.idleUnloadSec == 0 then return false
+  let now ← IO.monoMsNow
+  let thresholdMs := ctrl.idleUnloadSec * 1000
+  let victim? ← ctrl.slotRef.modifyGet fun st =>
+    match st with
+    | .loaded rt 0 lastMs =>
+      if now - lastMs ≥ thresholdMs then
+        (some rt, .unloading)
+      else
+        (none, st)
+    | _ => (none, st)
+  match victim? with
+  | none => return false
+  | some rt =>
+    try
+      let prev ← readLiveTelemetry
+      rt.close
+      telemetrySet 0 0 prev.tokensGenerated.toUInt32
+    finally
+      ctrl.slotRef.set .unloaded
+      runPowerHook ctrl.powerHook? "idle"
+    IO.println s!"[linfer-serve] idle-unload released resident model after {ctrl.idleUnloadSec}s idle"
+    return true
+
+/-- Cleanly tear down any currently loaded runtime when the server exits. -/
+partial def shutdown (ctrl : LazyRuntimeController) : IO Unit := do
+  let st ← ctrl.slotRef.get
+  match st with
+  | .loading | .unloading =>
+    IO.sleep 10
+    ctrl.shutdown
+  | .unloaded => pure ()
+  | .loaded _ _ _ =>
+    let victim? ← ctrl.slotRef.modifyGet fun cur =>
+      match cur with
+      | .loaded rt _ _ => (some rt, .unloaded)
+      | other => (none, other)
+    if let some rt := victim? then
+      rt.close
+      runPowerHook ctrl.powerHook? "idle"
+
+end LazyRuntimeController
+
+/-- Mobile battery and thermal snapshot read from `LINFER_VULKAN_GUARD` or sysfs (`GET /health`). -/
+structure MobileThermalTelemetry where
+  battTenths?    : Option Nat := none
+  thermalStatus? : Option Nat := none
+  deriving Repr, Inhabited
+
 /-- Static server description. `cdspProbe`, `tokenizer`, and `runtime` default to `none`. -/
 structure ServerConfig where
   prefixEntries : Nat
@@ -132,6 +285,8 @@ structure ServerConfig where
   cdspProbe : Option CdspProbeReceipt := none
   tokenizer : Option Qwen4Tokenizer := none
   runtime : Option Qwen4Runtime := none
+  lazyRuntime? : Option LazyRuntimeController := none
+  servedModelName? : Option String := none
   asrReady : Bool := false
   ocrReady : Bool := false
   teiReady : Bool := false
@@ -146,16 +301,88 @@ def cdspReady (r : CdspProbeReceipt) : Bool :=
 private def formatTenthsJson (tenths : Nat) : String :=
   toString (tenths / 10) ++ "." ++ toString (tenths % 10)
 
+private def parseTempTenthsToken? (tok : String) : Option Nat := Id.run do
+  let s := tok.trimAscii.toString
+  if s.isEmpty then return none
+  match s.splitOn "." with
+  | [whole] =>
+    let some n := whole.toNat? | return none
+    if n == 0 then return none
+    -- Sysfs millidegrees (34200 -> 342), tenths (342 -> 342), or whole degrees (34 -> 340)
+    if n ≥ 1000 then return some (n / 100)
+    else if n > 120 then return some n
+    else return some (n * 10)
+  | [whole, frac] =>
+    let some w := whole.toNat? | return none
+    let d0 : Nat := match frac.toList with
+      | c :: _ => if '0' ≤ c && c ≤ '9' then c.toNat - '0'.toNat else 0
+      | [] => 0
+    return some (w * 10 + d0)
+  | _ => return none
+
+/-- Read live battery temperature (`batt_c`) and Android thermal status (`0..6`) from
+    `LINFER_VULKAN_GUARD` (`"<status> [temp_c]"`) and/or `LINFER_BATTERY_TEMP_PATH` /
+    `/sys/class/power_supply/battery/temp` without spawning subprocesses. -/
+def readMobileThermalTelemetry : IO MobileThermalTelemetry := do
+  let mut status? : Option Nat := none
+  let mut batt? : Option Nat := none
+  if let some guardPath ← IO.getEnv "LINFER_VULKAN_GUARD" then
+    let gp := guardPath.trimAscii.toString
+    if !gp.isEmpty && gp != "off" then
+      try
+        let raw ← IO.FS.readFile gp
+        let toks := (raw.replace "\n" " " |>.replace "\t" " " |>.replace "\r" " ").splitOn " "
+          |>.filter (!·.isEmpty)
+        match toks with
+        | stStr :: rest =>
+          if let some st := stStr.toNat? then
+            if st ≤ 9 then status? := some st
+          if let tStr :: _ := rest then
+            batt? := parseTempTenthsToken? tStr
+        | [] => pure ()
+      catch _ => pure ()
+  if batt?.isNone then
+    let sysfsPath ← match ← IO.getEnv "LINFER_BATTERY_TEMP_PATH" with
+      | some p => pure p.trimAscii.toString
+      | none => pure "/sys/class/power_supply/battery/temp"
+    if !sysfsPath.isEmpty && sysfsPath != "off" then
+      try
+        if ← System.FilePath.mk sysfsPath |>.pathExists then
+          let raw ← IO.FS.readFile sysfsPath
+          batt? := parseTempTenthsToken? raw
+      catch _ => pure ()
+  return { battTenths? := batt?, thermalStatus? := status? }
+
+def classifyThermalTier (mob : MobileThermalTelemetry) (modelActive : Bool) : Option String :=
+  if mob.battTenths?.isNone && mob.thermalStatus?.isNone then none
+  else
+    let st := mob.thermalStatus?.getD 0
+    let bt := mob.battTenths?.getD 0
+    if st ≥ 3 || bt ≥ 450 then some "guard"
+    else if !modelActive then some "eco"
+    else if st == 0 && (bt == 0 || bt < 400) then some "burst"
+    else some "cruise"
+
 def isMistralServeConfig (cfg : ServerConfig) : Bool :=
   cfg.tokenizer.any (·.isTekken) || cfg.runtime.any (·.dims.vocabSize == 262144)
 
+private def dedupStrings (xs : List String) : List String :=
+  xs.foldl (fun acc x => if acc.contains x then acc else acc ++ [x]) []
+
 def activeModelIdFor (cfg : ServerConfig) : String :=
-  if isMistralServeConfig cfg then serveMistralModelId else serveModelId
+  match cfg.servedModelName? with
+  | some name => if name.isEmpty then serveModelId else name
+  | none => if isMistralServeConfig cfg then serveMistralModelId else serveModelId
 
 def activeAliasesFor (cfg : ServerConfig) : List String :=
-  if isMistralServeConfig cfg then serveMistralAliases else serveAliases
+  let mid := activeModelIdFor cfg
+  let pool :=
+    if isMistralServeConfig cfg then serveMistralModelId :: serveMistralAliases
+    else serveModelId :: serveAliases
+  (dedupStrings pool).filter (· != mid)
 
-def healthJsonWithTelemetry (cfg : ServerConfig) (tl : LiveTelemetry) : String :=
+def healthJsonWithMobile (cfg : ServerConfig) (tl : LiveTelemetry)
+    (mob : MobileThermalTelemetry := {}) (modelReadyOverride? : Option Bool := none) : String :=
   let mid := activeModelIdFor cfg
   let aliases := joinComma ((activeAliasesFor cfg).map fun a => "\"" ++ jsonEscape a ++ "\"")
   let ready := match cfg.cdspProbe with
@@ -167,6 +394,15 @@ def healthJsonWithTelemetry (cfg : ServerConfig) (tl : LiveTelemetry) : String :
   let vtcm := match cfg.cdspProbe with
     | some r => if r.vtcmOk == 1 then 8 else 0
     | none => 0
+  let modelReady := match modelReadyOverride? with
+    | some b => b
+    | none => cfg.runtime.isSome || cfg.asrReady || cfg.ocrReady || cfg.teiReady
+  let battField := match mob.battTenths? with
+    | some bt => ",\"batt_c\":" ++ formatTenthsJson bt
+    | none => ""
+  let tierField := match classifyThermalTier mob (modelReady && tl.state == "ready") with
+    | some tier => ",\"thermal_tier\":\"" ++ jsonEscape tier ++ "\""
+    | none => ""
   "{\"status\":\"ok\",\"model\":\"" ++ mid ++ "\",\"aliases\":[" ++ aliases ++
     "],\"backend\":\"lean-infer\",\"mtp_max_width\":" ++ toString mtpMaxTreeNodes ++
     ",\"prefix_cache_entries\":" ++ toString cfg.prefixEntries ++
@@ -174,15 +410,19 @@ def healthJsonWithTelemetry (cfg : ServerConfig) (tl : LiveTelemetry) : String :
     ",\"hvx_units\":" ++ toString hvx ++
     ",\"vtcm_mb\":" ++ toString vtcm ++
     ",\"tokenizer_ready\":" ++ (if cfg.tokenizer.isSome then "true" else "false") ++
-    ",\"model_ready\":" ++ (if cfg.runtime.isSome || cfg.asrReady || cfg.ocrReady || cfg.teiReady then "true" else "false") ++
+    ",\"model_ready\":" ++ (if modelReady then "true" else "false") ++
     ",\"asr_ready\":" ++ (if cfg.asrReady then "true" else "false") ++
     ",\"ocr_ready\":" ++ (if cfg.ocrReady then "true" else "false") ++
     ",\"tei_ready\":" ++ (if cfg.teiReady then "true" else "false") ++
     (if cfg.teiReady then ",\"model_id\":\"tomaarsen/Qwen3-Reranker-0.6B-seq-cls\",\"device\":\"cuda\"" else "") ++
+    battField ++ tierField ++
     ",\"state\":\"" ++ jsonEscape tl.state ++
     "\",\"phase\":\"" ++ jsonEscape tl.phase ++
     "\",\"tok_s\":" ++ formatTenthsJson tl.tokPerSecTenths ++
     ",\"tokens_generated\":" ++ toString tl.tokensGenerated ++ "}"
+
+def healthJsonWithTelemetry (cfg : ServerConfig) (tl : LiveTelemetry) : String :=
+  healthJsonWithMobile cfg tl {} none
 
 def healthJson (cfg : ServerConfig) : String :=
   healthJsonWithTelemetry cfg {}
@@ -380,8 +620,21 @@ def resolveImagesBlob (urls : List String) : IO ByteArray := do
 
 def maxServeBodyBytes : Nat := 67108864 -- 64 MiB (multimodal base64 images, 64k+ tool contexts, audio uploads)
 
-def completionTextJson (text : String) : String :=
-  "{\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion\",\"model\":\"" ++ serveModelId ++
+/-- Resolve the response `"model"` field: echoes a valid requested alias (`qwen4-35b-a3b-heretic-v3`,
+    `qwen4-35b-a3b-linfer`, `heretic-v3`, `qwen4-35b-a3b-tri`, `ternary-bonsai-2.5-27b`, etc.) when
+    present in `body`, otherwise defaults to `activeModelIdFor cfg`. -/
+def responseModelIdFor (cfg : ServerConfig) (body : String) : String :=
+  let mid := activeModelIdFor cfg
+  let allowed := mid :: activeAliasesFor cfg
+  let compact := stripJsonWs body
+  match compact.splitOn "\"model\":\"" with
+  | _ :: rest :: _ =>
+    let reqModel := (rest.takeWhile fun c => c != '"' && c != '\\').toString
+    if allowed.contains reqModel then reqModel else mid
+  | _ => mid
+
+def completionTextJson (text : String) (modelId : String := serveModelId) : String :=
+  "{\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion\",\"model\":\"" ++ jsonEscape modelId ++
     "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" ++
     jsonEscape text ++ "\"},\"finish_reason\":\"stop\"}]}"
 
@@ -396,7 +649,7 @@ private def formatToolCallsJson (tcs : List (String × String)) : String := Id.r
   return "[" ++ joinComma items.toList ++ "]"
 
 def completionParsedWithStatsJson (parsed : ParsedAssistantResponse) (st : Qwen4Runtime.RuntimeGenStats)
-    (maxNewTokens : Nat) : String :=
+    (maxNewTokens : Nat) (modelId : String := serveModelId) : String :=
   let preMs := max st.prefillMs 1
   let decTenths := Qwen4Runtime.decodeRateTenths st.emittedTokens st.decodeMs
   let preTenths := (st.promptTokens * 10000) / preMs
@@ -412,7 +665,7 @@ def completionParsedWithStatsJson (parsed : ParsedAssistantResponse) (st : Qwen4
   let contentField :=
     if hasTools && parsed.content.isEmpty then "\"content\":null"
     else "\"content\":\"" ++ jsonEscape parsed.content ++ "\""
-  "{\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion\",\"model\":\"" ++ serveModelId ++
+  "{\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion\",\"model\":\"" ++ jsonEscape modelId ++
     "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\"," ++ contentField ++
     reasoningField ++ toolsField ++ "},\"finish_reason\":\"" ++ finishReason ++ "\"}]," ++
     "\"usage\":{\"prompt_tokens\":" ++ toString st.promptTokens ++
@@ -426,55 +679,56 @@ def completionParsedWithStatsJson (parsed : ParsedAssistantResponse) (st : Qwen4
     ",\"mtp_drafted\":" ++ toString st.mtpDrafted ++
     ",\"mtp_accepted\":" ++ toString st.mtpAccepted ++ "}}"
 
-def completionTextWithStatsJson (text : String) (st : Qwen4Runtime.RuntimeGenStats) : String :=
-  completionParsedWithStatsJson { content := text } st (st.emittedTokens + 1)
+def completionTextWithStatsJson (text : String) (st : Qwen4Runtime.RuntimeGenStats)
+    (modelId : String := serveModelId) : String :=
+  completionParsedWithStatsJson { content := text } st (st.emittedTokens + 1) modelId
 
-def completionJson (tokens : List Nat) : String :=
-  completionTextJson (natListJson tokens)
+def completionJson (tokens : List Nat) (modelId : String := serveModelId) : String :=
+  completionTextJson (natListJson tokens) modelId
 
-def sseTextChunk (piece : String) (finish : Bool) : String :=
+def sseTextChunk (piece : String) (finish : Bool) (modelId : String := serveModelId) : String :=
   let finishField := if finish then ",\"finish_reason\":\"stop\"" else ""
   "data: {\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++
-    serveModelId ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" ++
+    jsonEscape modelId ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" ++
     jsonEscape piece ++ "\"}" ++ finishField ++ "}]}\n\n"
 
-def sseReasoningChunk (piece : String) : String :=
+def sseReasoningChunk (piece : String) (modelId : String := serveModelId) : String :=
   "data: {\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++
-    serveModelId ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"" ++
+    jsonEscape modelId ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"" ++
     jsonEscape piece ++ "\"},\"finish_reason\":null}]}\n\n"
 
-def sseRoleChunk : String :=
+def sseRoleChunk (modelId : String := serveModelId) : String :=
   "data: {\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++
-    serveModelId ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n"
+    jsonEscape modelId ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n"
 
-def sseToolCallChunk (idx : Nat) (fnName argsJson : String) : String :=
+def sseToolCallChunk (idx : Nat) (fnName argsJson : String) (modelId : String := serveModelId) : String :=
   "data: {\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++
-    serveModelId ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" ++
+    jsonEscape modelId ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" ++
     toString idx ++ ",\"id\":\"call_" ++ toString idx ++
     "\",\"type\":\"function\",\"function\":{\"name\":\"" ++ jsonEscape fnName ++
     "\",\"arguments\":\"" ++ jsonEscape argsJson ++ "\"}}]},\"finish_reason\":null}]}\n\n"
 
-def sseFinishChunk (reason : String) : String :=
+def sseFinishChunk (reason : String) (modelId : String := serveModelId) : String :=
   "data: {\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++
-    serveModelId ++ "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" ++
+    jsonEscape modelId ++ "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" ++
     jsonEscape reason ++ "\"}]}\n\n"
 
-def sseUsageChunk (st : Qwen4Runtime.RuntimeGenStats) : String :=
+def sseUsageChunk (st : Qwen4Runtime.RuntimeGenStats) (modelId : String := serveModelId) : String :=
   "data: {\"id\":\"chatcmpl-linfer\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++
-    serveModelId ++ "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" ++ toString st.promptTokens ++
+    jsonEscape modelId ++ "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" ++ toString st.promptTokens ++
     ",\"completion_tokens\":" ++ toString st.emittedTokens ++
     ",\"total_tokens\":" ++ toString (st.promptTokens + st.emittedTokens) ++ "}}\n\n"
 
-def sseChunk (tokens : List Nat) (finish : Bool) : String :=
-  sseTextChunk (natListJson tokens) finish
+def sseChunk (tokens : List Nat) (finish : Bool) (modelId : String := serveModelId) : String :=
+  sseTextChunk (natListJson tokens) finish modelId
 
 /-- SSE body: one chunk per emitted token, then the stop chunk, then `[DONE]`. -/
-def sseBody (tokens : List Nat) : String :=
-  (tokens.map fun t => sseChunk [t] false).foldl (· ++ ·) "" ++
-    sseChunk [] true ++
+def sseBody (tokens : List Nat) (modelId : String := serveModelId) : String :=
+  (tokens.map fun t => sseChunk [t] false modelId).foldl (· ++ ·) "" ++
+    sseChunk [] true modelId ++
     "data: [DONE]\n\n"
 
-def sseDecodedBody (tok : Qwen4Tokenizer) (tokens : List Nat) : String := Id.run do
+def sseDecodedBody (tok : Qwen4Tokenizer) (tokens : List Nat) (modelId : String := serveModelId) : String := Id.run do
   let valid := truncateAtStopToken tok tokens
   let mut pending := ByteArray.empty
   let mut chunks := ""
@@ -488,12 +742,12 @@ def sseDecodedBody (tok : Qwen4Tokenizer) (tokens : List Nat) : String := Id.run
         if !ready.isEmpty then
           let piece := String.fromUTF8Lossy ready
           if !piece.isEmpty then
-            chunks := chunks ++ sseTextChunk piece false
+            chunks := chunks ++ sseTextChunk piece false modelId
   if !pending.isEmpty then
     let tail := String.fromUTF8Lossy pending
     if !tail.isEmpty then
-      chunks := chunks ++ sseTextChunk tail false
-  return chunks ++ sseTextChunk "" true ++ "data: [DONE]\n\n"
+      chunks := chunks ++ sseTextChunk tail false modelId
+  return chunks ++ sseTextChunk "" true modelId ++ "data: [DONE]\n\n"
 
 /-- Decode up to `count` loopback tokens seeded from `promptIds`, halting early on Qwen4 stop tokens. -/
 def decodeTokensSeeded (promptIds : Array UInt32) (width count : Nat)
@@ -1311,8 +1565,21 @@ private def runTeiEmbeddingsHttp (state : ServeState) (req : HttpRequest) (isTei
 def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := do
   let body := req.bodySlice.toStringLossy
   if req.method == "GET" && req.path == "/health" then
+    if let some ctrl := state.lazyRuntime? then
+      discard <| ctrl.maybeUnloadIdle
     let tl ← readLiveTelemetry
-    return HttpResponse.json 200 (healthJsonWithTelemetry state tl)
+    let mob ← readMobileThermalTelemetry
+    let (lazyLoaded, lazyState) ← match state.lazyRuntime? with
+      | some ctrl => ctrl.peekHealthState
+      | none => pure (false, tl.state)
+    let effReady := state.runtime.isSome || lazyLoaded || state.asrReady || state.ocrReady || state.teiReady
+    let effState := if state.lazyRuntime?.isSome then lazyState else tl.state
+    let effPhase :=
+      if effState == "loading" then "loading"
+      else if !effReady && state.lazyRuntime?.isSome then "idle"
+      else tl.phase
+    let effTl : LiveTelemetry := { tl with state := effState, phase := effPhase }
+    return HttpResponse.json 200 (healthJsonWithMobile state effTl mob (some effReady))
   if req.method == "GET" && req.path == "/v1/models" then
     return HttpResponse.json 200 (modelsJsonFor state)
   if req.method == "GET" && req.path == "/info" then
@@ -1336,8 +1603,8 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
     let trimmed := body.trimAscii.toString
     if trimmed.isEmpty || !trimmed.startsWith "{" || !trimmed.endsWith "}" then
       return HttpResponse.json 400 (errorJson "malformed body")
-    match state.runtime with
-    | some rt =>
+    let respModelId := responseModelIdFor state body
+    let runWithRt (rt : Qwen4Runtime) : IO HttpResponse := do
       let effort := jsonReasoningEffort body
       let isTek := state.tokenizer.any (·.isTekken)
       let thinkPrefilled := !isTek && effort != "off"
@@ -1358,16 +1625,23 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
       match state.tokenizer with
       | some tok =>
         if jsonStreamFlag body then
-          return { status := 200, contentType := "text/event-stream", body := sseDecodedBody tok tokens |>.toUTF8 }
+          return { status := 200, contentType := "text/event-stream", body := sseDecodedBody tok tokens respModelId |>.toUTF8 }
         else
           let parsed := parseAssistantResponseTokens tok tokens thinkPrefilled
-          return HttpResponse.json 200 (completionParsedWithStatsJson parsed stats maxNew)
+          return HttpResponse.json 200 (completionParsedWithStatsJson parsed stats maxNew respModelId)
       | none =>
         if jsonStreamFlag body then
-          return { status := 200, contentType := "text/event-stream", body := sseBody tokens |>.toUTF8 }
+          return { status := 200, contentType := "text/event-stream", body := sseBody tokens respModelId |>.toUTF8 }
         else
-          return HttpResponse.json 200 (completionTextWithStatsJson (natListJson tokens) stats)
-    | none =>
+          return HttpResponse.json 200 (completionTextWithStatsJson (natListJson tokens) stats respModelId)
+    match state.runtime, state.lazyRuntime? with
+    | some rt, _ => return (← runWithRt rt)
+    | none, some ctrl =>
+      try
+        return (← ctrl.withAcquiredRuntime runWithRt)
+      catch e =>
+        return HttpResponse.json 503 (errorJson (toString e))
+    | none, none =>
       if state.ocrReady then
         let (_, urls, _) := parseChatRequestFullJson body
         match urls with
@@ -1378,7 +1652,7 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
             let rawPkt ← ocrRun imgBytes maxNew.toUInt32 1024 "" 0
             let pkt := decodeOcrPacket rawPkt
             if jsonStreamFlag body then
-              let sse := sseRoleChunk ++ sseTextChunk pkt.text false ++ sseFinishChunk "stop" ++ "data: [DONE]\n\n"
+              let sse := sseRoleChunk "lighton-ocr-3-4b" ++ sseTextChunk pkt.text false "lighton-ocr-3-4b" ++ sseFinishChunk "stop" "lighton-ocr-3-4b" ++ "data: [DONE]\n\n"
               return { status := 200, contentType := "text/event-stream", body := sse.toUTF8 }
             else
               return HttpResponse.json 200 (formatOcrChatCompletionJson pkt)
@@ -1390,18 +1664,18 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
       | none =>
         let tokens := decodeTokens state.mtpWidth (requestedTokens body)
         if jsonStreamFlag body then
-          return { status := 200, contentType := "text/event-stream", body := sseBody tokens |>.toUTF8 }
+          return { status := 200, contentType := "text/event-stream", body := sseBody tokens respModelId |>.toUTF8 }
         else
-          return HttpResponse.json 200 (completionJson tokens)
+          return HttpResponse.json 200 (completionJson tokens respModelId)
       | some tok =>
         let (msgs, _, tools) := parseChatRequestFullJson body
         let promptIds := encodeChatMessagesFull tok msgs true (jsonReasoningEffort body) tools
         let tokens := decodeTokensSeeded promptIds state.mtpWidth (requestedTokens body) (some tok)
         if jsonStreamFlag body then
-          return { status := 200, contentType := "text/event-stream", body := sseDecodedBody tok tokens |>.toUTF8 }
+          return { status := 200, contentType := "text/event-stream", body := sseDecodedBody tok tokens respModelId |>.toUTF8 }
         else
           let text := decodeIds tok (tokens.toArray.map (·.toUInt32)) true
-          return HttpResponse.json 200 (completionTextJson text)
+          return HttpResponse.json 200 (completionTextJson text respModelId)
   if req.path == "/health" || req.path == "/v1/models" || req.path == "/info" ||
      req.path == "/v1/chat/completions" || req.path == "/v1/audio/transcriptions" ||
      req.path == "/v1/ocr" || req.path == "/v1/lora/reload" ||
@@ -1570,6 +1844,7 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
     let resp := HttpResponse.json 400 (errorJson "malformed body")
     discard <| writeAll clientFd resp.toWireBytes false
     return
+  let respModelId := responseModelIdFor state body
   let effort := jsonReasoningEffort body
   let isTek := state.tokenizer.any (·.isTekken)
   let thinkPrefilled := !isTek && effort != "off"
@@ -1594,7 +1869,7 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
     "Cache-Control: no-cache\r\n" ++
     "X-Accel-Buffering: no\r\n" ++
     "Connection: close\r\n\r\n" ++
-    sseRoleChunk
+    sseRoleChunk respModelId
   match ← writeAll clientFd sseHead.toUTF8 false with
   | .error _ => return
   | .ok _ => pure ()
@@ -1604,7 +1879,7 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
     | none =>
       let mut wire := ""
       for t in stepToks do
-        wire := wire ++ sseChunk [t] false
+        wire := wire ++ sseChunk [t] false respModelId
       if !wire.isEmpty then
         discard <| writeAll clientFd wire.toUTF8 false
     | some tok =>
@@ -1619,8 +1894,8 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
           let tail := String.fromUTF8Lossy c.pendingUtf8
           let chunk :=
             if tail.isEmpty then ""
-            else if c.inThink then sseReasoningChunk tail
-            else sseTextChunk tail false
+            else if c.inThink then sseReasoningChunk tail respModelId
+            else sseTextChunk tail false respModelId
           ({ c with pendingUtf8 := ByteArray.empty }, chunk)
       for tNat in stepToks do
         let tid := tNat.toUInt32
@@ -1636,13 +1911,13 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
               cur := { cur with pendingUtf8 := rem }
               if !ready.isEmpty then
                 let piece := String.fromUTF8Lossy ready
-                if !piece.isEmpty then wire := wire ++ sseReasoningChunk piece
+                if !piece.isEmpty then wire := wire ++ sseReasoningChunk piece respModelId
           else if cur.inToolCall then
             if tok.isTekken then
               if tid == tekkenToolCallsId then
                 let mut nextCount := cur.toolCount
                 for (fnName, argsJson) in parseMistralToolCallTokens tok cur.toolTokens do
-                  wire := wire ++ sseToolCallChunk nextCount fnName argsJson
+                  wire := wire ++ sseToolCallChunk nextCount fnName argsJson respModelId
                   nextCount := nextCount + 1
                 cur := { cur with toolTokens := #[], toolCount := nextCount }
               else
@@ -1650,7 +1925,7 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
             else if tid == qwen4ToolCallCId then
               let inner := decodeIds tok cur.toolTokens true
               if let some (fnName, argsJson) := parseQwen4ToolXmlBlock inner then
-                wire := wire ++ sseToolCallChunk cur.toolCount fnName argsJson
+                wire := wire ++ sseToolCallChunk cur.toolCount fnName argsJson respModelId
                 cur := { cur with inToolCall := false, toolTokens := #[], toolCount := cur.toolCount + 1 }
               else
                 cur := { cur with inToolCall := false, toolTokens := #[] }
@@ -1674,7 +1949,7 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
                 if cur.stripLeadNl && piece.startsWith "\n" then
                   piece := (piece.drop 1).toString
                 cur := { cur with stripLeadNl := false }
-                if !piece.isEmpty then wire := wire ++ sseTextChunk piece false
+                if !piece.isEmpty then wire := wire ++ sseTextChunk piece false respModelId
       curRef.set cur
       if !wire.isEmpty then
         discard <| writeAll clientFd wire.toUTF8 false
@@ -1685,23 +1960,23 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
     if !cur.pendingUtf8.isEmpty then
       let remTxt := String.fromUTF8Lossy cur.pendingUtf8
       if !remTxt.isEmpty then
-        tailWire := tailWire ++ (if cur.inThink then sseReasoningChunk remTxt else sseTextChunk remTxt false)
+        tailWire := tailWire ++ (if cur.inThink then sseReasoningChunk remTxt respModelId else sseTextChunk remTxt false respModelId)
     if tok? : state.tokenizer.any (·.isTekken) then
       let _ := tok?
       if cur.inToolCall && !cur.toolTokens.isEmpty then
         if let some tok := state.tokenizer then
           let mut nextCount := cur.toolCount
           for (fnName, argsJson) in parseMistralToolCallTokens tok cur.toolTokens do
-            tailWire := tailWire ++ sseToolCallChunk nextCount fnName argsJson
+            tailWire := tailWire ++ sseToolCallChunk nextCount fnName argsJson respModelId
             nextCount := nextCount + 1
           cur := { cur with toolTokens := #[], toolCount := nextCount, inToolCall := false }
     let finishReason :=
       if cur.toolCount > 0 then "tool_calls"
       else if stats.emittedTokens ≥ maxNew then "length"
       else "stop"
-    tailWire := tailWire ++ sseFinishChunk finishReason
+    tailWire := tailWire ++ sseFinishChunk finishReason respModelId
     if includeUsage then
-      tailWire := tailWire ++ sseUsageChunk stats
+      tailWire := tailWire ++ sseUsageChunk stats respModelId
     tailWire := tailWire ++ "data: [DONE]\n\n"
     discard <| writeAll clientFd tailWire.toUTF8 false
   catch e =>
@@ -1745,11 +2020,13 @@ private def handleAsrConnectionFd (clientFd : Fd) (state : ServeState) (req : Ht
 
 /-- Daemon accept loop: serves `GET /health` and `GET /v1/models` immediately on the accept thread
     while running at most `state.parallel` `POST` generations on dedicated background tasks,
-    with 64 MiB request support and incremental per-step SSE socket flushing. -/
+    with 64 MiB request support, incremental per-step SSE socket flushing, and `--idle-unload-sec` sweeps. -/
 private def serveDaemonConcurrent (listenFd : Fd) (state : ServeState) : IO Unit := do
   let mut active : Array (Task (Except IO.Error Unit)) := #[]
   try
     while true do
+      if let some ctrl := state.lazyRuntime? then
+        discard <| ctrl.maybeUnloadIdle
       match ← tcpAcceptPoll listenFd 1000 with
       | .ok clientFd =>
         match ← readLargeHttpRequestFromFd clientFd none with
@@ -1773,8 +2050,8 @@ private def serveDaemonConcurrent (listenFd : Fd) (state : ServeState) : IO Unit
                   handleAsrConnectionFd clientFd state req
                 else
                   let bodyStr := req.bodySlice.toStringLossy
-                  match state.runtime with
-                  | some rt =>
+                  match state.runtime, state.lazyRuntime? with
+                  | some rt, _ =>
                     if req.path == "/v1/chat/completions" && jsonStreamFlag bodyStr then
                       streamChatCompletionFd clientFd state rt bodyStr
                     else
@@ -1783,7 +2060,26 @@ private def serveDaemonConcurrent (listenFd : Fd) (state : ServeState) : IO Unit
                       catch e =>
                         pure (HttpResponse.json 500 (errorJson (toString e)))
                       discard <| writeAll clientFd resp.toWireBytes false
-                  | none =>
+                  | none, some ctrl =>
+                    if req.path == "/v1/chat/completions" && jsonStreamFlag bodyStr then
+                      let trimmed := bodyStr.trimAscii.toString
+                      if trimmed.isEmpty || !trimmed.startsWith "{" || !trimmed.endsWith "}" then
+                        let resp := HttpResponse.json 400 (errorJson "malformed body")
+                        discard <| writeAll clientFd resp.toWireBytes false
+                      else
+                        try
+                          ctrl.withAcquiredRuntime fun rt =>
+                            streamChatCompletionFd clientFd state rt bodyStr
+                        catch e =>
+                          let resp := HttpResponse.json 503 (errorJson (toString e))
+                          discard <| writeAll clientFd resp.toWireBytes false
+                    else
+                      let resp ← try
+                        dispatchServe state req
+                      catch e =>
+                        pure (HttpResponse.json 500 (errorJson (toString e)))
+                      discard <| writeAll clientFd resp.toWireBytes false
+                  | none, none =>
                     if state.ocrReady && req.path == "/v1/chat/completions" && jsonStreamFlag bodyStr then
                       let (_, urls, _) := parseChatRequestFullJson bodyStr
                       match urls with
