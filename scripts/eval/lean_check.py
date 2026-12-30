@@ -60,7 +60,7 @@ class Checker:
                  "PrivateMounts=yes", "ProtectSystem=strict", "ProtectProc=invisible", "ProcSubset=pid", "ProtectKernelTunables=yes",
                  "ProtectControlGroups=yes", "RestrictNamespaces=yes", "RestrictAddressFamilies=AF_UNIX", "RestrictSUIDSGID=yes",
                  "SystemCallArchitectures=native", "SystemCallFilter=~@privileged @mount @debug @keyring",
-                 "NoNewPrivileges=yes", "CapabilityBoundingSet=", "LimitCORE=0", f"LimitFSIZE={LIMIT + 1}", "TasksMax=256",
+                 "NoNewPrivileges=yes", "CapabilityBoundingSet=", "LimitCORE=0", "LimitMSGQUEUE=0", f"LimitFSIZE={LIMIT + 1}", "TasksMax=256",
                  f"MemoryMax={self.memory}", "MemorySwapMax=0", "OOMPolicy=kill", f"RuntimeMaxSec={self.seconds}",
                  f"RootDirectory={self.root.name}", "MountAPIVFS=yes", "TemporaryFileSystem=/work:size=512M,mode=1777",
                  "WorkingDirectory=/work", "BindReadOnlyPaths=/usr /lib -/lib64 /bin " + " ".join(binds)]

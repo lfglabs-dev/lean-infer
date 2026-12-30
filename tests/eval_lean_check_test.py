@@ -105,8 +105,8 @@ class LeanCheck(unittest.TestCase):
 
     def test_writable(self):
         """Whatever can be written is private memory, which the memory limit covers, never the disk."""
-        how, out = self.checker.run(self.checker.root.name, "for d in $(find / -xdev -type d 2>/dev/null | "
-                                     "head -2000) /tmp /var/tmp /run /dev /dev/shm /work /in /lean /proc /sys; do "
+        how, out = self.checker.run(self.checker.root.name, "for d in $(find / -maxdepth 3 -path /proc -prune -o -type d -writable -print "
+                                     "2>/dev/null) / /tmp /var/tmp /run /dev /dev/shm /in /lean /usr /proc /sys; do "
                                      "(: > $d/x) 2>/dev/null && echo $d $(stat -f -c %T $d); done; true")
         self.assertEqual(how, "ok")
         places = dict(line.split() for line in out.decode().splitlines())
