@@ -337,6 +337,12 @@ of a model's answers: that is only measured.
   whose published answer is missing or ruled out by the problem's own tools. The rules follow the official program,
   except that 5 and 5.0 are the same number and that parallel calls may come in every order. Rates are not comparable
   with the public leaderboard, which prompts in its own way.
+- [turns.py](scripts/eval/turns.py), [replay.py](scripts/eval/replay.py): conversations of several questions with tools
+  that answer, from the same leaderboard (version 4): 200 problems, each in four variants (as it is, with a tool that is
+  missing at first, with an argument that is missing at first, with long results). The simulated tools run in the sandbox,
+  always from the start of the conversation. A conversation is right if after every question the tools have the state
+  that the published calls lead to and all results of the published calls came up. The four variants of a problem are
+  always in the same split, but they are not independent: do not add them up as 800 problems.
 - [suites.py](scripts/eval/suites.py): public test sets at fixed versions, checked by hash: GSM8K, MATH-500, MMLU-Pro,
   MGSM and Global-MMLU in French, miniF2F, ProofNet, HumanEval+, MBPP+, IFEval, XSTest, OR-Bench, JailbreakBench and the
   Berkeley Function-Calling Leaderboard, with their prompts and answer rules. French problems are split by the text of

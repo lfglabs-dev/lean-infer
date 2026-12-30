@@ -60,6 +60,35 @@ BFCL_BROKEN = {"simple_363", "parallel_multiple_21", "parallel_multiple_94", "li
     "87-38-4", "507-149-4", "552-153-1", "595-158-1", "596-158-2", "731-167-2", "733-167-4", "735-167-6", "750-169-5", "835-178-10", "862-181-3",
     "871-182-8", "947-197-0", "964-207-0", "1038-265-0", "1052-79-0"))}
 
+# Conversations with tools that answer. suite: (digest of the questions, of the published calls)
+TURNS = {
+    "bfcl_turns": ("base", "1a21a995d06fd6f2", "1fee67823b317571"),
+    "bfcl_turns_missing_tool": ("miss_func", "87d28ce10e37d864", "69e679b806d1c871"),
+    "bfcl_turns_missing_argument": ("miss_param", "f0c66dda3795f5f5", "59c442901779e2c3"),
+    "bfcl_turns_long": ("long_context", "78c3268c5cc8e97c", "e82aa0e839c39d23"),
+}
+# The simulated tools: class: (module, digest of the description, of the program)
+SIMULATED = {
+    "GorillaFileSystem": ("gorilla_file_system", "c4c1b741c71e2a17", "84173750930b09aa"),
+    "MathAPI": ("math_api", "83fa31708c89442b", "abde32cc25e71b2f"),
+    "MessageAPI": ("message_api", "4d58ea933a5d2b28", "cf72af1635654147"),
+    "TwitterAPI": ("posting_api", "87f9fc404a06e410", "32b887aaa37c7167"),
+    "TicketAPI": ("ticket_api", "31324e0380782664", "6a9375aa6425410c"),
+    "TradingBot": ("trading_bot", "1a7933fd8f0cb8fb", "cc2e3949035b561e"),
+    "TravelAPI": ("travel_booking", "f17b950c13adddf4", "e698e22adccf0d6d"),
+    "VehicleControlAPI": ("vehicle_control", "0c8a66292844874e", "f5f7a2f289687289"),
+}
+GORILLA = ("github:ShishirPatil/gorilla", "6ea57973c7a6097fd7c5915698c54c17c5b1b6c8")
+_ROOT = "berkeley-function-call-leaderboard/bfcl_eval/"
+for _name, (_file, _questions, _calls) in TURNS.items():
+    FILES[_name] = (*GORILLA, f"{_ROOT}data/BFCL_v4_multi_turn_{_file}.json", _questions)
+    FILES["possible_answer/" + _name] = (*GORILLA, f"{_ROOT}data/possible_answer/BFCL_v4_multi_turn_{_file}.json", _calls)
+for _file, _description, _program in [*SIMULATED.values(), ("long_context", None, "5c9a5710115609c7")]:
+    if _description:
+        FILES["tools/" + _file] = (*GORILLA, f"{_ROOT}data/multi_turn_func_doc/{_file}.json", _description)
+    FILES["simulated/" + _file] = (*GORILLA, f"{_ROOT}eval_checker/multi_turn_eval/func_source_code/{_file}.py", _program)
+MORE_TOOLS = "I have updated some more functions you can choose from. What about now?"  # the official question when a missing tool is added
+
 # Rows left out: tests that fail for the published solution (32 is a mistake in the test, 260 compares the last digit of a float), and
 # tests that accept a program that returns nothing.
 BROKEN = {"humaneval_plus": (32,), "mbpp_plus": (260, 318, 358, 364)}
@@ -76,12 +105,15 @@ def rows(folder, name):
     path = Path(folder, f"{name.replace('/', '_')}.{file.rsplit('.', 1)[1]}")
     Path(folder).mkdir(mode=0o700, exist_ok=True)
     if not path.exists():
-        data = urllib.request.urlopen(f"https://huggingface.co/datasets/{dataset}/resolve/{revision}/{file}", timeout=60).read()
+        url = f"https://raw.githubusercontent.com/{dataset[7:]}/{revision}/{file}" if dataset.startswith("github:") else f"https://huggingface.co/datasets/{dataset}/resolve/{revision}/{file}"
+        data = urllib.request.urlopen(url, timeout=60).read()
         with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
             f.write(data)
     data = path.read_bytes()
     if not hashlib.sha256(data).hexdigest().startswith(digest):
         raise ValueError(f"{path} is not the expected file")
+    if path.suffix == ".py":
+        return data.decode()
     if path.suffix in (".jsonl", ".json"):
         return [json.loads(line) for line in data.decode().splitlines()]
     if path.suffix == ".csv":
@@ -129,6 +161,21 @@ def items(folder, name):
                 (messages,), offered = r["question"], calls.tools(r["function"])
                 yield {"id": f"{name}/{r['id']}", "suite": name, "group": messages[-1]["content"], "kind": "calls", "prompt": json.dumps([messages, offered]),
                        "answer": json.dumps(answers.get(r["id"], [])), "messages": messages, "tools": offered}
+        return
+    if name in TURNS:
+        answers = {r["id"]: r["ground_truth"] for r in rows(folder, "possible_answer/" + name)}
+        described = {c: calls.tools(rows(folder, "tools/" + SIMULATED[c][0])) for c in SIMULATED}
+        for r in rows(folder, name):
+            known, missing = [t for c in r["involved_classes"] for t in described[c]], r.get("missed_function", {})
+            questions, offered = [], []
+            for i, question in enumerate(r["question"]):
+                later = {n for turn, names in missing.items() if int(turn) > i for n in names}
+                questions.append(question or [{"role": "user", "content": MORE_TOOLS}])
+                offered.append([t for t in known if t["function"]["name"] not in later])
+            # the four sets are variants of the same 200 problems, with the same numbers
+            yield {"id": f"{name}/{r['id']}", "suite": name, "group": "bfcl multi turn " + r["id"].rsplit("_", 1)[1], "kind": "turns",
+                   "prompt": json.dumps([questions, offered, r["initial_config"]]), "answer": json.dumps(answers[r["id"]]), "questions": questions, "offered": offered,
+                   "classes": {c: SIMULATED[c][0] for c in r["involved_classes"]}, "config": r["initial_config"], "long": name == "bfcl_turns_long"}
         return
     data = rows(folder, name)
     if name == "mgsm_fr":

@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from eval import calls, code_check, ifeval, judge, lean_check, stats, suites  # noqa: E402
+from eval import calls, code_check, ifeval, judge, lean_check, stats, suites, turns  # noqa: E402
 
 STATES = ("right", "wrong", "no answer", "empty", "cut off", "error", "unjudged", "to judge")
 
@@ -40,7 +40,21 @@ def choose(data, names, subset, count, seed):
     return out
 
 
-def ask(url, body, timeout):
+def reply(url, body, timeout):
+    """The message for the next request of a conversation, its token count, the name the server gives itself, and why it ended."""
+    text, tokens, served, end, raw = ask(url, body, timeout, whole=True)
+    message = {"role": "assistant", "content": raw.get("content") or ""}
+    if isinstance(raw.get("reasoning_content"), str) and raw["reasoning_content"]:
+        message["reasoning_content"] = raw["reasoning_content"]
+    if end == "tool_calls":
+        message["tool_calls"] = [{"id": c.get("id"), "type": "function", "function": dict(zip(("name", "arguments"), made))}
+                                 for c, made in zip(raw["tool_calls"], json.loads(text), strict=True)]
+        if not all(isinstance(c["id"], str) and c["id"] for c in message["tool_calls"]):
+            raise ValueError("unexpected reply")
+    return message, tokens, served, end
+
+
+def ask(url, body, timeout, whole=False):
     """The answer's text, its token count, the name the server gives itself, and why it ended. For tool calls the end is
     `tool_calls` and the text a JSON list of names and arguments. ValueError if the reply has another form."""
     request = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
@@ -59,7 +73,7 @@ def ask(url, body, timeout):
         raise ValueError("unexpected reply") from None
     if not isinstance(text, str | None) or type(tokens) is not int or not isinstance(served, str) or end not in ("stop", "length", *(["tool_calls"] if "tools" in body else [])):
         raise ValueError("unexpected reply")
-    return text or "", tokens, served, end
+    return (text or "", tokens, served, end) + ((choice["message"],) if whole else ())
 
 
 def state(item, text, end, checkers):
@@ -118,6 +132,10 @@ def run(a):
         checkers["code"] = code_check.Runner()
         if not checkers["code"].ready():
             raise SystemExit("the code tests need numpy, installed system-wide")
+    if any(i["kind"] == "turns" for i in chosen):
+        checkers["turns"] = turns.Tools({m: suites.rows(a.data, "simulated/" + m) for m in ["long_context"] + [m for m, _, _ in suites.SIMULATED.values()]})
+        if not checkers["turns"].ready():
+            raise SystemExit("the simulated tools need mpmath, installed system-wide")
     if any(i["kind"] == "rules" for i in chosen):
         ifeval.followed("One. Two.", [(n, {"relation": "at least", "num_sentences": 2, "language": "en"}) for n in
                                       ("length_constraints:number_sentences", "language:response_language")])  # stops here if nltk's data or langdetect is missing
@@ -127,7 +145,7 @@ def run(a):
             "suites": a.suites, "set": a.set, "count": a.count, "parallel": a.parallel, "timeout": a.timeout, "left out": len(chosen) - len(items),
             "ids": digest(i["id"] for i in items), "questions": digest(x for i in items for x in (i["prompt"], i["answer"])),
             "lean": [a.toolchain, a.libraries] if lean else None,
-            "code": digest((here / f).read_text() for f in ("run.py", "suites.py", "lean_check.py", "verdict.lean", "code_check.py", "sandbox.py", "ifeval.py", "calls.py")), "url": a.url}
+            "code": digest((here / f).read_text() for f in ("run.py", "suites.py", "lean_check.py", "verdict.lean", "code_check.py", "sandbox.py", "ifeval.py", "calls.py", "turns.py", "replay.py")), "url": a.url}
     done = 0
     if a.resume:
         old, lines, whole = load(a.out)
@@ -138,7 +156,18 @@ def run(a):
 
     def one(item):
         line, start = {"id": item["id"], "suite": item["suite"], "start": time.time()}, time.monotonic()
+        names = set()
+
+        def send(messages, offered):
+            message, tokens, served, end = reply(a.url, head["settings"] | {"messages": messages, "tools": offered}, a.timeout)
+            names.add(served)
+            if len(names) > 1:
+                raise ValueError("another model answered")
+            return message, tokens, end
         try:
+            if item["kind"] == "turns":
+                said, tokens, how, why = turns.talk(item, send, checkers["turns"])
+                return line | {"seconds": time.monotonic() - start, "tokens": tokens, "served": min(names), "text": json.dumps(said), "state": how, "detail": why}
             question = {k: item[k] for k in ("messages", "tools")} if "tools" in item else {"messages": [{"role": "user", "content": item["prompt"]}]}
             text, tokens, served, end = ask(a.url, head["settings"] | question, a.timeout)
         except (OSError, ValueError, http.client.HTTPException) as e:  # refused, timed out, no JSON, or not the expected fields
