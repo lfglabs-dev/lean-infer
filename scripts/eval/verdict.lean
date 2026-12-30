@@ -10,7 +10,7 @@ refused. Runs no code of either file.
 
 The answer may be forged: code run while it was compiled can write any file. Nothing in such a file is believed. Its declarations
 only say what to send to the kernel (`replay`, the core of `leanchecker`), and everything is then judged by the environment that the
-kernel built from them. The answer is never imported. -/
+kernel built from them. The answer is never imported, and neither is anything else outside the search path. -/
 open Lean
 
 private def allowed : List Name := [``propext, ``Classical.choice, ``Quot.sound]
@@ -25,7 +25,8 @@ private def uses (c : ConstantInfo) (proof : Bool) : List Name :=
     | .opaqueInfo v => v.value.getUsedConstants.toList
     | _ => []
 
-/-- The same declaration, up to the names of universe parameters and, for a theorem, up to its proof. -/
+/-- The same declaration up to the proof of a theorem and new names for universe parameters (in another alphabetical order, Lean
+sorts them differently inside `max`, and the declaration counts as another one). -/
 private def same (a b : ConstantInfo) : Bool :=
   let eq (x y : Expr) := y.instantiateLevelParams b.levelParams (a.levelParams.map .param) == x
   a.levelParams.length == b.levelParams.length && eq a.type b.type && match a, b with
@@ -36,6 +37,11 @@ private def same (a b : ConstantInfo) : Bool :=
     | .ctorInfo v, .ctorInfo w => v.induct == w.induct && v.cidx == w.cidx
     | .recInfo v, .recInfo w => v.all == w.all
     | _, _ => false
+
+/-- An ordinary module name. Lean turns a name into a path as it is, so `/in/Ref` or `..` would leave the search path. -/
+private def plain : Name → Bool
+  | .str p s => s != "" && s != "." && s != ".." && !s.contains '/' && (p.isAnonymous || plain p)
+  | _ => false
 
 private abbrev Consts := Std.HashMap Name ConstantInfo
 
@@ -75,6 +81,7 @@ def main (args : List String) : IO UInt32 := do
   let answer : IO (Except String Unit) := do
     let (a, _) ← readModuleData file
     if a.isModule then return .error "uses the module system"
+    unless a.imports.all (plain ·.module) do return .error "cannot be loaded"
     let libraries ← importModules a.imports {} (loadExts := false)
     for i in r.imports do
       unless libraries.header.moduleNames.contains i.module do return .error s!"does not import {i.module}"

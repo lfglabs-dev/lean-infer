@@ -1,12 +1,14 @@
 """Checks Lean 4 proofs written by a model. The answer is untrusted code: elaborating it can run anything, so every step runs in
-a transient systemd unit with a throwaway user, no network, no view of the host's files, and limits on time, memory and processes. The hardware listing in /sys stays readable.
+a transient systemd unit with a throwaway user, no network, no view of the host's files, and limits on time, memory
+and processes. The hardware listing in /sys stays readable.
 Needs Linux with systemd, and root or sudo.
 
 A proof counts if the answer compiles, and verdict.lean, in a second sandbox, sends every declaration of the compiled file through the
 kernel again and finds in the result the asked statement, with everything it depends on, unchanged and resting on the standard
 axioms only. The steps share nothing but the compiled file, which counts as untrusted data; a file made to corrupt the memory of the
 process that reads it is not ruled out. The answer must be a whole file that repeats the imports, definitions and
-statement of the problem: an equivalent statement in other words is refused."""
+statement of the problem: an equivalent statement in other words is refused. Own lemmas belong after the problem's definitions: Lean
+shares the helper of equal `match` expressions, so a lemma with such a `match` placed before a definition changes that definition."""
 import os
 import re
 import secrets

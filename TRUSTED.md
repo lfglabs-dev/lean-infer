@@ -248,7 +248,7 @@ using the scalar skeleton behind a mock provider in an isolated executable.
 
 ## Proof checker of the model evaluation
 
-`scripts/eval/verdict.lean`, 89 lines, fnv1a64=0xeb1533ac7c43a5a4
+`scripts/eval/verdict.lean`, 96 lines, fnv1a64=0x797f6a65838d5a04
 
 - **Does:** Decide whether a compiled Lean file written by a model proves the statement it was asked for, with Lean's
   standard axioms only. [`scripts/eval/lean_check.py`](scripts/eval/lean_check.py) runs it in a sandbox. It

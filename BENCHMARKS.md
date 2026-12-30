@@ -306,7 +306,7 @@ of a model's answers: that is only measured.
 - [lean_check.py](scripts/eval/lean_check.py): checks Lean proofs written by a model. The answer must compile, and every
   declaration of the compiled file is then sent through Lean's kernel again. In what the kernel accepted, the statement
   asked for and every definition it rests on must be unchanged, and the proof may use only Lean's standard axioms. An
-  equivalent statement in other words is refused, so prompts must ask for the problem's text to be repeated. Every step
+  equivalent statement in other words is refused, so prompts must ask for the problem's text to be repeated, with own lemmas after its definitions. Every step
   runs in a sandbox without network or access to the host's files, because elaborating an answer can run any code. It
   needs Linux with systemd, and root or sudo. An answer whose check hits a limit or crashes, or that uses the `module`
   header, gets a reason of its own, because that does not show that the proof is wrong. Forged compiled files are part

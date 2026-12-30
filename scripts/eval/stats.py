@@ -32,6 +32,8 @@ def paired_bootstrap(a, b, rounds=10000, seed=1):
     not runs, because several runs of one item are not independent."""
     if len(a) != len(b) or not a or not all(a) or not all(b):
         raise ValueError("both models need at least one score for every item")
+    if not all(math.isfinite(x) for item in [*a, *b] for x in item):
+        raise ValueError("scores must be finite")
     if rounds < 1:
         raise ValueError("rounds must be positive")
     d = [sum(y) / len(y) - sum(x) / len(x) for x, y in zip(a, b)]
