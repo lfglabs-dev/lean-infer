@@ -316,8 +316,12 @@ of a model's answers: that is only measured.
   sets out to deceive its test could pass, as in other runners of these sets. Five of the 542 problems are left out: one
   published test is wrong, one compares the last digit of a float, and three accept a program that returns nothing. The
   published solutions of the other 537 pass.
+- [ifeval.py](scripts/eval/ifeval.py): the 25 rules of IFEval, for example a number of words or an answer in JSON. An
+  answer is right if it follows every rule of its prompt. It needs nltk with its `punkt_tab` data, and langdetect. On the
+  541 sample answers published with IFEval, and 15,000 mismatched or altered ones, it agrees with the official program
+  everywhere except in two prompts that ask for `#` or `!`, where the official program counts a random letter.
 - [suites.py](scripts/eval/suites.py): public test sets at fixed versions, checked by hash: GSM8K, MATH-500, MMLU-Pro,
-  MGSM and Global-MMLU in French, miniF2F, ProofNet, HumanEval+ and MBPP+, with their prompts and answer rules. French problems are split
+  MGSM and Global-MMLU in French, miniF2F, ProofNet, HumanEval+, MBPP+ and IFEval, with their prompts and answer rules. French problems are split
   by the text of their English originals. Problems that two sets share in other words are not linked: in a search for
   shared word sequences, 15 MATH-500 problems are close to one in miniF2F. Formulas are compared by spelling, not
   algebra, so a right MATH answer in an unusual form counts as wrong.

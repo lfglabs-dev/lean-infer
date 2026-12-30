@@ -1,5 +1,6 @@
 """Runs a command on untrusted code in a transient systemd unit with a throwaway user, no network, no view of the host's files except
-/usr, and limits on time, memory and processes. The hardware listing in /sys stays readable. Needs Linux with systemd, and root or sudo."""
+/usr, nor of its processes and services, and limits on time, memory and processes. The rest of /sys, such as the hardware listing, stays
+readable. Needs Linux with systemd, and root or sudo."""
 import os
 import secrets
 import subprocess
@@ -32,7 +33,7 @@ class Sandbox:
         # /tmp and /var/tmp: DynamicUser would otherwise put writable folders of the host's disk there. /dev/shm: PrivateDevices and PrivateIPC
         # leave the host's in place.
         # LimitCORE=1: with 0 Linux still starts the host's crash reporter, outside of the sandbox and for one crash at a time
-        props = ["DynamicUser=yes", "InaccessiblePaths=/tmp /var/tmp -+/dev/pts -+/dev/hugepages", "PrivateNetwork=yes", "PrivateDevices=yes", "PrivateIPC=yes",
+        props = ["DynamicUser=yes", "InaccessiblePaths=/tmp /var/tmp -+/dev/pts -+/dev/hugepages -+/sys/fs/cgroup", "PrivateNetwork=yes", "PrivateDevices=yes", "PrivateIPC=yes",
                  "PrivateMounts=yes", "ProtectSystem=strict", "ProtectProc=invisible", "ProcSubset=pid", "ProtectKernelTunables=yes",
                  "ProtectControlGroups=yes", "RestrictNamespaces=yes", "RestrictAddressFamilies=AF_UNIX", "RestrictSUIDSGID=yes",
                  "SystemCallArchitectures=native", "SystemCallFilter=~@privileged @mount @debug @keyring",
