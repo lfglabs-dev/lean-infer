@@ -5,11 +5,12 @@
 
 RUN.jsonl holds the answers and is private: only `report`, which prints totals, is meant to be shown. Every answer ends in one state:
 right, wrong, no answer (finished, but not in the form asked for), empty, cut off (token limit), error, or unjudged (the check of a
-proof hit a limit). Only `right` counts as solved; the others are listed, so that a cut-off answer is never taken for a wrong or a
+proof hit a limit). An interrupted run goes on with the same command and --resume. Only `right` counts as solved; the others are listed, so that a cut-off answer is never taken for a wrong or a
 refused one. Lean needs --toolchain and --libraries."""
 import argparse
 import collections
 import hashlib
+import http.client
 import json
 import os
 import sys
@@ -39,18 +40,24 @@ def choose(data, names, subset, count, seed):
 
 
 def ask(url, body, timeout):
+    """The answer's text, its token count, the name the server gives itself, and why it ended. ValueError if the reply has another form."""
     request = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
-    start = time.monotonic()
-    with urllib.request.urlopen(request, timeout=timeout) as reply:
-        return json.load(reply), time.monotonic() - start
+    with urllib.request.urlopen(request, timeout=timeout) as answer:
+        reply = json.load(answer)
+    try:
+        choice = reply["choices"][0]
+        text, tokens, served, end = choice["message"].get("content"), reply["usage"]["completion_tokens"], reply["model"], choice["finish_reason"]
+    except (LookupError, TypeError, AttributeError):
+        raise ValueError("unexpected reply") from None
+    if not isinstance(text, str | None) or type(tokens) is not int or not isinstance(served, str) or end not in ("stop", "length"):
+        raise ValueError("unexpected reply")
+    return text or "", tokens, served, end
 
 
-def state(item, reply, checker):
+def state(item, text, end, checker):
     """The state of a reply. A cut-off reply is never scored: the server can return unfinished reasoning as its content."""
-    choice = reply["choices"][0]
-    if choice["finish_reason"] != "stop":
-        return "cut off", choice["finish_reason"]
-    text = choice["message"].get("content") or ""
+    if end != "stop":
+        return "cut off", None
     if not text.strip():
         return "empty", None
     if item["kind"] != "lean":
@@ -63,66 +70,100 @@ def state(item, reply, checker):
     return ("right" if result.proved else "unjudged" if result.reason in lean_check.UNJUDGED else "wrong"), result.reason
 
 
+def digest(parts):
+    return hashlib.sha256("\0".join(parts).encode()).hexdigest()
+
+
+def provable(items, checker):
+    """Without the statements that do not compile with this Mathlib: nobody can prove them."""
+    out = []
+    for item in items:
+        try:
+            if item["kind"] == "lean":
+                checker.check(item["answer"], item["theorem"], "")
+            out.append(item)
+        except ValueError:
+            pass
+    return out
+
+
 def run(a):
     os.umask(0o077)
-    items = choose(a.data, a.suites.split(","), a.set, a.count, a.seed)
-    settings = {"model": a.model, "max_tokens": a.max_tokens, "temperature": a.temperature, "seed": a.seed, "reasoning_effort": a.effort}
-    checker = None
-    if any(i["kind"] == "lean" for i in items):
-        checker = lean_check.Checker(a.toolchain, a.libraries.split(",") if a.libraries else ())
-        usable = []
-        for item in items:  # statements that do not compile with this Mathlib cannot be proved by anyone
-            try:
-                if item["kind"] != "lean" or not checker.check(item["answer"], item["theorem"], "").proved:
-                    usable.append(item)
-            except ValueError:
-                pass
-        print(json.dumps({"left out, statement does not compile": len(items) - len(usable)}))
-        items = usable
-    head = {"settings": settings, "suites": a.suites, "set": a.set, "count": a.count, "parallel": a.parallel,
-            "items": hashlib.sha256("\n".join(i["id"] for i in items).encode()).hexdigest()}
+    chosen = choose(a.data, a.suites.split(","), a.set, a.count, a.seed)
+    lean = any(i["kind"] == "lean" for i in chosen)
+    checker = lean_check.Checker(a.toolchain, a.libraries.split(",") if a.libraries else ()) if lean else None
+    items = provable(chosen, checker)
+    here = Path(__file__).parent
+    head = {"settings": {"model": a.model, "max_tokens": a.max_tokens, "temperature": a.temperature, "seed": a.seed, "reasoning_effort": a.effort},
+            "suites": a.suites, "set": a.set, "count": a.count, "parallel": a.parallel, "timeout": a.timeout, "left out": len(chosen) - len(items),
+            "ids": digest(i["id"] for i in items), "questions": digest(x for i in items for x in (i["prompt"], i["answer"])),
+            "lean": [a.toolchain, a.libraries] if lean else None,
+            "code": digest((here / f).read_text() for f in ("run.py", "suites.py", "lean_check.py", "verdict.lean")), "url": a.url}
+    done = 0
+    if a.resume:
+        old, lines, whole = load(a.out)
+        if old != head or [x["id"] for x in lines] != [i["id"] for i in items[:len(lines)]]:
+            raise SystemExit("this file belongs to another run")
+        done = len(lines)
+        os.truncate(a.out, whole)
 
     def one(item):
-        line = {"id": item["id"], "suite": item["suite"]}
+        line, start = {"id": item["id"], "suite": item["suite"], "start": time.time()}, time.monotonic()
         try:
-            reply, seconds = ask(a.url, settings | {"messages": [{"role": "user", "content": item["prompt"]}]}, a.timeout)
-            line |= {"seconds": seconds, "tokens": reply["usage"]["completion_tokens"], "served": reply["model"], "reply": reply["choices"][0]["message"]}
-        except (OSError, ValueError, LookupError, TypeError) as e:  # refused, timed out, no JSON, or not the expected fields
-            return line | {"state": "error", "detail": type(e).__name__}
-        line["state"], line["detail"] = state(item, reply, checker)
+            text, tokens, served, end = ask(a.url, head["settings"] | {"messages": [{"role": "user", "content": item["prompt"]}]}, a.timeout)
+        except (OSError, ValueError, http.client.HTTPException) as e:  # refused, timed out, no JSON, or not the expected fields
+            return line | {"seconds": time.monotonic() - start, "tokens": 0, "state": "error", "detail": type(e).__name__}
+        line |= {"seconds": time.monotonic() - start, "tokens": tokens, "served": served, "text": text}
+        line["state"], line["detail"] = state(item, text, end, checker)
         return line
 
-    with open(a.out, "x") as out, ThreadPoolExecutor(a.parallel) as pool:
-        print(json.dumps(head), file=out, flush=True)
-        for line in pool.map(one, items):
+    with open(a.out, "a" if a.resume else "x") as out, ThreadPoolExecutor(a.parallel) as pool:
+        if not a.resume:
+            print(json.dumps(head), file=out, flush=True)
+        for line in pool.map(one, items[done:]):
             print(json.dumps(line), file=out, flush=True)
     report([a.out])
 
 
 def load(path):
-    with open(path) as f:
-        head, *lines = map(json.loads, f)
-    return head, lines
+    """The head, the finished lines, and the length of the file up to the last of them: an interruption can leave half a line."""
+    data = Path(path).read_bytes()
+    whole = data.rfind(b"\n") + 1
+    head, *lines = map(json.loads, data[:whole].splitlines())
+    return head, lines, whole
+
+
+def busy(lines):
+    """Seconds during which at least one of these requests was running."""
+    total, until = 0.0, 0.0
+    for start, end in sorted((x["start"], x["start"] + x["seconds"]) for x in lines):
+        total += max(0.0, end - max(start, until))
+        until = max(until, end)
+    return total
 
 
 def report(paths):
     """Totals of one run, and for two runs of the same items the paired comparison of each suite, corrected for the number of suites."""
-    runs = [load(p) for p in paths]
+    runs = [load(p)[:2] for p in paths]
     for head, lines in runs:
-        print(json.dumps(head["settings"] | {"set": head["set"], "parallel": head["parallel"], "served": sorted({x["served"] for x in lines if "served" in x})}))
+        if digest(x["id"] for x in lines) != head["ids"]:
+            raise SystemExit("a run is not finished")
+        served = sorted({x["served"] for x in lines if "served" in x})
+        print(json.dumps(head["settings"] | {k: head[k] for k in ("set", "parallel", "left out")} | {"served": served}))
+        if len(served) > 1:
+            raise SystemExit("more than one model answered")
         for suite in dict.fromkeys(x["suite"] for x in lines):
             mine = [x for x in lines if x["suite"] == suite]
             n = collections.Counter(x["state"] for x in mine)
             low, high = stats.wilson(n["right"], len(mine))
-            tokens, seconds = sum(x.get("tokens", 0) for x in mine), sum(x.get("seconds", 0) for x in mine)
             print(f"  {suite}: {n['right']}/{len(mine)} = {n['right'] / len(mine):.1%} [{low:.1%}, {high:.1%}]",
                   ", ".join(f"{s} {n[s]}" for s in STATES[1:] if n[s]),
-                  f"tokens per solved {tokens / n['right']:.0f}, seconds per solved {seconds / n['right']:.1f}" if n["right"] else "")
+                  f"per solved: {sum(x['tokens'] for x in mine) / n['right']:.0f} tokens, {busy(mine) / n['right']:.1f} s of the server" if n["right"] else "")
     if len(runs) == 2:
         (ha, a), (hb, b) = runs
-        same = ("suites", "set", "count", "items", "parallel")
-        if any(ha[k] != hb[k] for k in same) or {k: v for k, v in ha["settings"].items() if k != "model"} != {k: v for k, v in hb["settings"].items() if k != "model"}:
-            raise SystemExit("the runs differ in more than the model")
+        plain = [{k: v for k, v in h.items() if k not in ("settings", "url")} | {k: v for k, v in h["settings"].items() if k != "model"} for h in (ha, hb)]
+        if plain[0] != plain[1]:
+            raise SystemExit("the runs differ in more than the model: " + ", ".join(k for k in plain[0] if plain[0][k] != plain[1].get(k)))
         rows = []
         for suite in dict.fromkeys(x["suite"] for x in a):
             pairs = [(x["state"] == "right", y["state"] == "right") for x, y in zip(a, b, strict=True) if x["suite"] == suite]
@@ -144,10 +185,12 @@ def main():
     q.add_argument("--temperature", type=float, default=0.0)
     for name, value in (("count", 100), ("seed", 1), ("max-tokens", 8192), ("parallel", 4), ("timeout", 1800)):
         q.add_argument(f"--{name}", type=int, default=value)
-    q.add_argument("--toolchain"), q.add_argument("--libraries")
+    q.add_argument("--toolchain"), q.add_argument("--libraries"), q.add_argument("--resume", action="store_true")
     r = sub.add_parser("report")
     r.add_argument("runs", nargs="+")
     a = p.parse_args()
+    if a.command == "report" and len(a.runs) > 2:
+        p.error("report takes one run or two")
     run(a) if a.command == "ask" else report(a.runs)
 
 

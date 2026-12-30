@@ -20,6 +20,7 @@ FILES = {
                  "0e24a191921c2f45"),
     "global_mmlu_fr": ("CohereLabs/Global-MMLU", "0e619dbeb34206cd48705a1a0ea7fb21cae09993", "fr/test-00000-of-00001.parquet",
                        "e602201459c29c5d"),
+    "global_mmlu_en": ("CohereLabs/Global-MMLU", "0e619dbeb34206cd48705a1a0ea7fb21cae09993", "en/test-00000-of-00001.parquet", "5baec81ba9724372"),
     "minif2f": ("project-numina/minif2f_test", "5def318348521dfc34875045a9ecddf729a2b49f", "data/train-00000-of-00001.parquet",
                 "a32985e3d44b5165"),
     "proofnet": ("PAug/ProofNetSharp", "a8da405fbd1e348a87445c2e562c747b7e26dc8f", "data/test-00000-of-00001.parquet",
@@ -56,27 +57,32 @@ LEAN = ("Prove the theorem in Lean 4 with Mathlib. Answer with one complete file
 
 
 def lean_reference(text):
-    """A whole file with `sorry` as the proof, and the theorem's name."""
+    """A whole file with `sorry` as the proof of its last theorem, and the theorem's name."""
     text = text.rstrip()
+    if re.search(r"^\s*(?:namespace|section|end)\b", text, re.M):
+        raise ValueError("a statement inside a namespace or section needs its full name")
     if "import Mathlib" not in text:
         text = "import Mathlib\n" + text
     if not re.search(r"\bsorry$", text):
         text += " sorry" if re.search(r":=\s*(by)?$", text) else " := by sorry"
-    return text + "\n", re.findall(r"^\s*(?:theorem|lemma)\s+(\S+)", text, re.M)[-1]
+    return text + "\n", re.findall(r"^\s*(?:theorem|lemma)\s+([^\s:({\[]+)", text, re.M)[-1]
 
 
 def items(folder, name):
-    """`group` is the text that decides the split: translations of one problem share it."""
+    """`group` is the text that decides the split: the French problems have the text of their English originals. Problems that two sets
+    share in other words (a few MATH-500 problems are in miniF2F) can still be in different splits."""
     data = rows(folder, name)
     if name == "mgsm_fr":
         source = rows(folder, "gsm8k")  # its first 250 problems, translated
+    if name == "global_mmlu_fr":
+        english = {r["sample_id"]: r["question"] for r in rows(folder, "global_mmlu_en")}
     for i, r in enumerate(data):
         item = {"id": f"{name}/{i}", "suite": name}
         if name == "gsm8k":
             item |= {"group": r["question"], "kind": "number", "prompt": f"{BOXED['en']}\n\n{r['question']}", "answer": r["answer"].split("####")[1].strip()}
         elif name == "mgsm_fr":
             answer = str(r["answer_number"])
-            if number(source[i]["answer"].split("####")[1]) != number(answer):
+            if not readings(source[i]["answer"].split("####")[1]) & readings(answer):
                 raise ValueError("MGSM is not in the order of GSM8K")
             item |= {"group": source[i]["question"], "kind": "number", "prompt": f"{BOXED['fr']}\n\n{r['question']}", "answer": answer}
         elif name == "math500":
@@ -85,7 +91,7 @@ def items(folder, name):
             fr = name == "global_mmlu_fr"
             options = [r[f"option_{x}"] for x in "abcd"] if fr else r["options"]
             listed = "\n".join(f"{chr(65 + k)}. {o}" for k, o in enumerate(options))
-            item |= {"group": r["question"], "kind": "choice", "prompt": f"{CHOICE['fr' if fr else 'en']}\n\n{r['question']}\n\n{listed}", "answer": r["answer"]}
+            item |= {"group": english[r["sample_id"]] if fr else r["question"], "kind": "choice", "prompt": f"{CHOICE['fr' if fr else 'en']}\n\n{r['question']}\n\n{listed}", "answer": r["answer"]}
         else:
             text = r["formal_statement"] if name == "minif2f" else r["lean4_src_header"].rstrip() + "\n\n" + r["lean4_formalization"]
             reference, theorem = lean_reference(text)
@@ -106,46 +112,126 @@ def boxed(text):
     return None
 
 
-def number(text):
-    """A number as people write it: 1,234.50 or 1 234,5, with a currency or unit around it; None if it is not exactly one."""
-    text = re.sub(r"\\(?:text|mathrm)\{[^{}]*\}|\\[,;! ]|\\?[$%€]|\s|\u202f|\xa0", "", text)
-    text = re.sub(r"[A-Za-z°/².]*$", "", text)
-    if re.fullmatch(r"[-−+]?\d{1,3}([,.]\d{3})*,\d{1,2}", text) or re.fullmatch(r"[-−+]?\d+,\d{1,2}", text):
-        text = text.replace(".", "").replace(",", ".") if text.count(",") == 1 else text
-    text = text.replace(",", "").replace("−", "-")
-    return Fraction(text) if re.fullmatch(r"[-+]?\d+(\.\d+)?", text) else None
+WRAP = r"\\(?:text|textbf|textit|mathrm|mathbf|mbox|boldsymbol|bold|rm)\s*"
+NUMBER = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d{1,3}(?: \d{3})+(?:[.,]\d+)?|\d+[.,]\d+|[.,]\d+|\d+"
+
+
+def unwrap(text):
+    """Without spaces around it and without a \\text{...} or ** around the whole of it."""
+    while True:
+        text = text.strip()
+        m = re.fullmatch(WRAP + r"\{([^{}]*)\}", text) or re.fullmatch(r"\*\*([^*]*)\*\*", text) or re.fullmatch(r"\$([^$]*)\$", text)
+        if not m:
+            return text
+        text = m[1]
+
+
+def readings(text):
+    """The values of a number as people write it, with a currency or unit; empty if it is not exactly one number. `1,234` and `1.234` have
+    two readings, the English and the French one, because models mix them; `0,125` and `1,23` have one."""
+    text = re.sub(r"\\[,;:! ]|~|[\u202f\xa0]", " ", unwrap(text)).replace("−", "-").replace("{,}", ",")
+    text = re.sub(WRAP + r"\{([^{}]*)\}", r" \1 ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"^[a-zA-Z] ?= ?", "", text)
+    m = re.fullmatch(r"([-+]?) ?(?:\\?[$€£]|(?:USD|EUR|GBP) )? ?([-+]?)(?:(" + NUMBER + r")|\\[dt]?frac ?\{ ?(-?\d+) ?\}\{ ?(\d+) ?\}|(\d+) ?/ ?(\d+))([^\d]*)", text)
+    if not m or (m[1] and m[2]):
+        return set()
+    unit = m[8].strip()
+    if re.search(r"[-+*=<>(){}\[\],;:^_]|\b(?:hundred|thousand|[mb]illions?|cents?|mille|milliards?|dozens?|or|and|ou|et|to|à)\b", re.sub(r"\^ ?(?:\{ ?\\circ ?\}|\\circ)", "", unit)) \
+            and unit not in ("cent", "cents"):
+        return set()
+    sign = -1 if "-" in (m[1], m[2]) else 1
+    if m[4] or m[6]:
+        top, bottom = (m[4], m[5]) if m[4] else (m[6], m[7])
+        return {sign * Fraction(int(top), int(bottom))} if int(bottom) else set()
+    digits, out = m[3].replace(" ", ""), set()
+    for thousands, point in (",.", ".,"):
+        if re.fullmatch(rf"[1-9]\d{{0,2}}(?:[{thousands}]\d{{3}})+(?:[{point}]\d+)?|\d*(?:[{point}]\d+)?", digits):
+            out.add(sign * Fraction("0" + digits.replace(thousands, "").replace(point, ".")))
+    return out
+
+
+def arguments(text, command, count):
+    """`command` with braces around each of its arguments: \\frac12 and \\frac{1}2 become \\frac{1}{2}."""
+    out, at = "", 0
+    while (start := text.find(command, at)) >= 0:
+        out, i = out + text[at:start] + command, start + len(command)
+        for _ in range(count):
+            while text[i:i + 1] == " ":
+                i += 1
+            if text[i:i + 1] == "{":
+                depth, end = 0, i
+                while end < len(text):
+                    depth += {"{": 1, "}": -1}.get(text[end], 0)
+                    end += 1
+                    if not depth:
+                        break
+                out, i = out + text[i:end], end
+            elif i < len(text) and (text[i].isalnum()):
+                out, i = out + "{" + text[i] + "}", i + 1
+        at = i
+    return out + text[at:]
+
+
+def pieces(text):
+    """`text` cut at the commas outside of brackets."""
+    out, depth = [""], 0
+    for c in text:
+        depth += {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}.get(c, 0)
+        if c == "," and not depth:
+            out.append("")
+        else:
+            out[-1] += c
+    return out
 
 
 def latex(text):
     """One spelling for common ways to write the same formula. Not an algebra system: equal values in other forms stay different."""
-    text = re.sub(r"\\(?:left|right|displaystyle|,|;|!|:| )", "", text)
-    text = re.sub(r"\\[dt]frac", r"\\frac", text)
-    text = re.sub(r"\\frac(\d)(\d)", r"\\frac{\1}{\2}", text)
-    text = re.sub(r"\\(?:text|mathrm|mbox|textbf)\{([^{}]*)\}", r"\1", text)
-    text = re.sub(r"\^\{?\\circ\}?|\\?[$%]|\\degree", "", text)
-    text = re.sub(r"\\sqrt(\w)", r"\\sqrt{\1}", text)
-    text = re.sub(r"^[a-zA-Z]\s*(?:=|\\in)\s*", "", text.strip())
+    text = re.sub(r"\\(?:left|right|[bB]igg?[lr]?|displaystyle|q?quad)(?![a-zA-Z])\.?|\\[,;!: ]", " ", unwrap(text)).replace("−", "-").replace("{,}", ",")
+    text = re.sub(r"\\[dt]frac(?![a-zA-Z])", r"\\frac", text)
+    text = re.sub(r"\^ ?\{? ?\\circ ?\}?|\\degree(?![a-zA-Z])|" + WRAP + r"\{ ?degrees? ?\}|\\?%|\\?\$", "", text)
+    text = re.sub(r"(?<=[\d}]) *" + WRAP + r"\{[^{}\d]*\}(?: ?\^ ?\{?[23]\}?)?$", "", text.strip())  # a unit after a value
+    text = arguments(arguments(re.sub(WRAP + r"\{([^{}]*)\}", r"\1", text), "\\frac", 2), "\\sqrt", 0 if "\\sqrt[" in text else 1)
     text = re.sub(r"\s+", "", text).rstrip(".")
+    text = re.sub(r"\\frac\{-([^{}]*)\}", r"-\\frac{\1}", text).removeprefix("+")
     text = re.sub(r"^(-?)\\frac\{(\d+)\}\{(\d+)\}$", r"\1\2/\3", text)
-    if re.fullmatch(r"-?\d+/0*[1-9]\d*", text) or re.fullmatch(r"-?\d{1,3}(,\d{3})+", text) or re.fullmatch(r"-?\d*\.?\d+", text):
+    if re.fullmatch(r"-?\d+/0*[1-9]\d*", text) or re.fullmatch(r"-?[1-9]\d{0,2}(,\d{3})+(\.\d+)?|-?\d*\.?\d+", text):
         return str(Fraction(text.replace(",", "")))
+    if text.startswith("\\{") and text.endswith("\\}") and "\\}" not in text[2:-2]:
+        return "\\{" + ",".join(sorted(map(latex, pieces(text[2:-2])))) + "\\}"
+    if len(parts := pieces(text)) > 1:
+        return ",".join(sorted(map(latex, parts)))  # several solutions, in any order
     return text
+
+
+def same(a, b):
+    a, b = latex(a), latex(b)
+    named = re.compile(r"[a-zA-Z](?:=|\\in)")
+    if bool(named.match(a)) != bool(named.match(b)):  # `x = 5` for 5, but not `y = 2x` for `x = 2x`
+        a, b = (latex(named.sub("", x, count=1)) for x in (a, b))
+    return a == b
+
+
+def letter(text):
+    text = re.sub(r"^(?:option|answer|réponse|choix)\s*:?\s*", "", unwrap(re.sub("^" + WRAP + r"\{([^{}]*)\}", r"\1", unwrap(text))), flags=re.I)
+    m = re.fullmatch(r"\(?([A-Ja-j])[).:]?", text) or re.fullmatch(r"(?:\(([A-J])\)|([A-J])\)|([A-J])[.:](?=\s)|([A-J])\s*[-–—](?=\s)).+", text, re.S)
+    return next(x for x in m.groups() if x).upper() if m else None
 
 
 def right(item, text):
     """Whether a finished answer is right; None if it does not contain an answer in the form asked for. Not for Lean."""
     got = boxed(text)
-    if got is None:
+    if not got:
         return None
     if item["kind"] == "number":
-        return None if number(got) is None else number(got) == number(item["answer"])
+        values = readings(got)
+        return bool(values & readings(item["answer"])) if values else None
     if item["kind"] == "choice":
-        letter = re.fullmatch(r"(?:\\text(?:bf)?\{)?\(?([A-J])\)?\}?(?:[.:].*)?", got, re.S)
-        return letter[1] == item["answer"] if letter else None
-    return latex(got) == latex(item["answer"])
+        return None if letter(got) is None else letter(got) == item["answer"]
+    return same(got, item["answer"])
 
 
 def lean_file(text):
     """The last closed Lean code block, or None."""
-    blocks = re.findall(r"```lean4?[ \t]*\n(.*?)```", text, re.S)
+    blocks = re.findall(r"^[ \t]*```lean4?[ \t]*\n(.*?)^[ \t]*```", text.replace("\r\n", "\n"), re.S | re.M | re.I)
     return blocks[-1] if blocks else None
