@@ -39,7 +39,7 @@ MODULES = [
      [b"k_tei_repack_nvfp4", b"k_tei_rmsnorm_fwht64", b"k_tei_fwht64", b"k_tei_swiglu_fwht64",
       b"k_tei_gemm_omma64", b"k_tei_gemm_dp4a_4", b"k_tei_qk_norm_rope", b"k_tei_varlen_causal_attn",
       b"k_tei_pool_head"], (b"9.0", b"sm_121a")),
-    ("mistral5_cuda.cu", "a22391bc7a2ed7c5abd4835653f757581c03760ab5769d29936dc414345a7024", "linfer_mistral5_ptx",
+    ("mistral5_cuda.cu", "abd694e2105521491b89db32a02156d9140e4e812c7b9341fd78a80c2be09a60", "linfer_mistral5_ptx",
      ["--cuda-gpu-arch=sm_90", "-Xclang", "-target-feature", "-Xclang", "+ptx80", "-ffp-contract=off", "-std=c++17"],
      [b"k_m5_embed_streams", b"k_m5_wide_write_read", b"k_m5_rmsnorm_q", b"k_m5_moe_norm", b"k_m5_layernorm_q",
       b"k_m5_mtp_concat_norm_q", b"k_m5_clamped_relu2_q", b"k_m5_gemv_mxfp8", b"k_m5_gemm_mxfp8_tc",

@@ -210,17 +210,19 @@ DEV float warp_max(float v) {
 }
 
 // Sums that several blocks add to are kept as integers in steps of 2^-32: a sum of floats would depend on which block comes first,
-// and with it the text. Values beyond +-2^31 are out of range; the expert outputs summed here are far smaller.
+// and with it the text. At most 16 values go into one sum (10 experts per token). A value that is not finite or not below 2^20 counts
+// as 2^26: whatever the others are, the sum then ends between 2^25 and 2^31, which from_fixed reads as NaN. Nothing wraps around.
 DEV void add_fixed(int64_t *p, float v) {
     int64_t q;
     asm("cvt.rni.s64.f32 %0, %1;" : "=l"(q) : "f"(v * 4294967296.0f));
-    asm volatile("red.global.add.u64 [%0], %1;" : : "l"(p), "l"(q) : "memory");
+    if (!(fabsf(v) < 1048576.0f)) q = 1ll << 58;
+    asm volatile("{ .reg .u64 g; cvta.to.global.u64 g, %0; red.global.add.u64 [g], %1; }" : : "l"(p), "l"(q) : "memory");
 }
 
 DEV float from_fixed(int64_t q) {
     float v;
     asm("cvt.rn.f32.s64 %0, %1;" : "=f"(v) : "l"(q));
-    return v * 2.3283064365386963e-10f;
+    return q > (1ll << 57) ? __builtin_nanf("") : v * 2.3283064365386963e-10f;
 }
 
 // Bit i: whether `x` holds in lane i of this warp.
@@ -2873,7 +2875,7 @@ __global__ __launch_bounds__(256, 2) void k_m5_q2_screen(
 }
 
 // 22. Exact Rescore of Q2-Screened Candidates + Exact Greedy Argmax (256 candidates within margin 12.0 of Q2 best!)
-//     Pass 1 (`k_m5_q2_candidates`): finds row max & collects up to 1024 candidate token IDs with approx >= best - 12.0f.
+//     Pass 1 (`k_m5_q2_candidates`): finds row max & collects up to 2048 candidate token IDs with approx >= best - 11.0f.
 //     Pass 2 (`k_m5_rescore_argmax`): computes exact MXFP8 dot product on every candidate and picks exact argmax!
 __global__ void k_m5_q2_candidates(const float *approx_logits, int32_t *cand_ids, int32_t *cand_cnt, int M) {
     int m = blockIdx.x;
@@ -2898,29 +2900,27 @@ __global__ void k_m5_q2_candidates(const float *approx_logits, int32_t *cand_ids
     }
     __syncthreads();
 
-    float cutoff = s_best - 11.0f;
+    // Take every token within the margin. If that is more than 2048, narrow it: which tokens are left must not depend on which thread is
+    // first. At margin 0 (thousands of equal maxima) each thread takes at most 8, and 8 * 256 = 2048 always fit.
     int32_t *out = cand_ids + (size_t)m * 2048;
-    for (int i = tid; i < 262144; i += 256) {
-        if (row[i] >= cutoff) {
-            int pos = __nvvm_atom_add_gen_i(&s_cnt, 1);
-            if (pos < 2048) out[pos] = i;
-        }
-    }
-    __syncthreads();
-    // If > 2048 passed 11.0f margin, tighten to 7.0f so we never drop the true top-1!
-    if (s_cnt > 2048) {
-        if (tid == 0) s_cnt = 0;
-        __syncthreads();
-        cutoff = s_best - 7.0f;
-        for (int i = tid; i < 262144; i += 256) {
+    for (float margin = 11.0f;; margin = margin > 8.0f ? 7.0f : margin > 0.5f ? margin * 0.5f : 0.0f) {
+        float cutoff = s_best - margin;
+        int left = margin > 0.0f ? 1024 : 8;
+        for (int i = tid; i < 262144 && left > 0; i += 256) {
             if (row[i] >= cutoff) {
                 int pos = __nvvm_atom_add_gen_i(&s_cnt, 1);
                 if (pos < 2048) out[pos] = i;
+                --left;
             }
         }
         __syncthreads();
+        int n = s_cnt; // read by all threads before one of them clears it
+        __syncthreads();
+        if (n <= 2048) break;
+        if (tid == 0) s_cnt = 0;
+        __syncthreads();
     }
-    if (tid == 0) cand_cnt[m] = s_cnt < 2048 ? s_cnt : 2048;
+    if (tid == 0) cand_cnt[m] = s_cnt;
 }
 
 // 32-CTA-per-row parallel candidate rescore (`Grid = (32, M)`) + 32-way pick -> cuts Q2 LM Head from 5.2ms to 1.2ms!
