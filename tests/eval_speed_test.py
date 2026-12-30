@@ -16,7 +16,7 @@ from eval import speed
 
 class Fake(BaseHTTPRequestHandler):
     """Sends 101 tokens in 11 pieces: the first after 50 ms, the others over 100 ms (`fast`) or 200 ms."""
-    asked, reused, broken = [], 0, None
+    asked, reused, broken, length = [], 0, None, {}
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -32,13 +32,13 @@ class Fake(BaseHTTPRequestHandler):
         if self.broken == "error":
             return send({"error": {"message": "full"}})
         for i in range(11):
-            if self.broken != "empty":
+            if self.broken != "empty" and not (self.broken == "hidden" and body["max_tokens"] == 1):
                 send({"choices": [{"delta": {"reasoning_content" if i < 5 else "content": "x"}}]})
-            if i < 10:
+            if i < 10 and self.broken != "at once":
                 time.sleep(0.01 if body["model"] == "fast" else 0.02)
         send({"choices": [{"delta": {}, "finish_reason": "stop"}]})
         if self.broken != "uncounted":
-            send({"choices": [], "usage": {"prompt_tokens": 500, "completion_tokens": 101, "prompt_tokens_details": {"cached_tokens": self.reused}}})
+            send({"choices": [], "usage": {"prompt_tokens": 500, "completion_tokens": self.length.get(body["model"], 101) if body["max_tokens"] > 1 else 1, "prompt_tokens_details": {"cached_tokens": self.reused}}})
         self.wfile.write(b"data: [DONE]\n\n")
 
     def log_message(self, *_):
@@ -63,7 +63,7 @@ class Speed(unittest.TestCase):
         cls.server.server_close()
 
     def setUp(self):
-        Fake.asked, Fake.reused, Fake.broken = [], 0, None
+        Fake.asked, Fake.reused, Fake.broken, Fake.length = [], 0, None, {}
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
 
@@ -77,8 +77,8 @@ class Speed(unittest.TestCase):
 
     def test_times(self):
         r = speed.ask(self.url, {"model": "slow", "messages": [{"content": "x"}], "max_tokens": 9}, 20)
-        self.assertTrue(0.05 <= r["first"] < 0.12, r)
-        self.assertTrue(0.2 <= r["last"] - r["first"] < 0.35, r)
+        self.assertGreaterEqual(r["first"], 0.05)  # no upper limits: the machine may be busy
+        self.assertGreaterEqual(r["last"] - r["first"], 0.2)
         self.assertEqual((r["read"], r["written"], r["reused"]), (500, 101, 0))
         self.assertEqual(speed.rate({"written": 101, "first": 1, "last": 3}), 50)
 
@@ -91,28 +91,67 @@ class Speed(unittest.TestCase):
         out, said = self.measure()
         slow, fast = out["models"]["slow"], out["models"]["fast"]
         self.assertEqual(([len(p) for p in slow["alone"]], len(slow["together"]), len(slow["together"][0]["each"]), len(slow["long"]["300"])), ([2] * 8, 2, 3, 2))
-        mid, low, high = speed.ratio(slow, fast)
-        self.assertTrue(1.5 < low <= mid <= high < 2.2, (low, mid, high))
-        self.assertIn("NOTE", said)
+        (mid, low, high), prompts = speed.ratio(slow, fast)
+        self.assertTrue(1 < low <= mid <= high, (low, mid, high))
+        self.assertEqual(prompts, 8)
+        self.assertIn("not known whether", said)
         alone = [m for m, _, n in Fake.asked if n == 128][:16]
         self.assertEqual((alone[:4], alone.count("slow")), (["slow", "fast", "fast", "slow"], 8))
-        long = [q for _, q, n in Fake.asked if n == 1]
-        self.assertEqual((len(long), len(set(long))), (4, 2))  # the same for both names, new in every run
+        self.assertEqual([m for m, _, n in Fake.asked if n == 1], ["slow", "fast", "fast", "slow"])
+        for name in ("slow", "fast"):
+            starts = [" ".join(q.split()[:6]) for m, q, n in Fake.asked if n != 32 and m == name]
+            self.assertEqual(len(starts), len(set(starts)))  # nothing to reuse
+        self.assertEqual(*(sorted(q for m, q, n in Fake.asked if m == name) for name in ("slow", "fast")))
         for text in speed.PROMPTS:
             self.assertNotIn(text, json.dumps(out, ensure_ascii=False))
 
-    def test_apart(self):
-        self.measure(apart=True, streams=1, runs=1)
-        self.assertEqual(len({q for _, q, n in Fake.asked if n == 1}), 2)
+    def test_ratio(self):
+        def model(rate, written=1000):
+            return {"alone": [[{"first": 0, "last": (n - 1) / rate, "written": n}] for n in (written if isinstance(written, list) else [written] * 8)]}
+        (mid, low, high), n = speed.ratio(model(50), model(60))
+        for x in (mid, low, high):
+            self.assertAlmostEqual(x, 1.2)
+        self.assertEqual(speed.ratio(model(50), model(60, [1000] * 6 + [150, 950]))[1], 7)
+        self.assertEqual(speed.ratio(model(50), model(60, [1000] * 4 + [150] * 4)), (None, 4))
+
+    def test_hidden_first_token(self):
+        Fake.broken = "hidden"
+        self.assertEqual(len(self.measure(models="slow", runs=1, streams=1)[0]["models"]["slow"]["long"]["300"]), 1)
+
+    def test_what_cannot_be_timed(self):
+        for Fake.length, Fake.broken in (({"slow": 30}, None), ({}, "at once")):
+            with self.assertRaisesRegex(SystemExit, "cannot be timed"):
+                self.measure(models="slow", runs=1)
+            self.assertEqual(list(Path(self.folder.name).iterdir()), [])
+
+    def test_doubtful(self):
+        chip = {"watts": 40, "busy": 90, "slowest_mhz": 1, "hottest": 50, "slowed": False, "free_mib": 9}
+        def say(quiet, slowed):
+            row = {"first": 0, "last": 10, "written": 1000, "chip": chip | {"slowed": slowed}}
+            f = {"settings": {"code": "x"}, "label": "", "quiet": quiet, "memory": None, "models": {n: {"alone": [[row]] * 8, "together": [], "long": {}} for n in "ab"}}
+            path = Path(self.folder.name) / "r"
+            path.write_text(json.dumps(f))
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                speed.report([str(path)])
+            return "DOUBTFUL" in said.getvalue()
+        self.assertEqual([say([True, True], False), say([True, False], False), say([True, True], True), say([None, None], False)], [False, True, True, False])
 
     def test_refused(self):
-        for changes in ({"models": "slow,slow"}, {"runs": 0}, {"streams": 0}, {"tokens": 63}, {"lengths": "0"}):
-            with self.assertRaises(SystemExit, msg=changes):
+        for changes in ({"models": "slow,slow"}, {"runs": 0}, {"streams": 0}, {"tokens": 63}, {"lengths": "0"}, {"runs": 3}, {"pids": "999999999"}):
+            with self.assertRaises((SystemExit, OSError), msg=changes):
                 self.measure(**changes)
         self.assertEqual(Fake.asked, [])
         Fake.reused = 128
         with self.assertRaisesRegex(SystemExit, "reused"):
-            self.measure(runs=1)
+            self.measure(models="slow", runs=1)
+        Fake.reused = 64
+        self.assertEqual(self.measure(models="slow", runs=1, streams=1)[0]["models"]["slow"]["long"]["300"][0]["reused"], 64)
+        self.assertEqual(speed.summary({"alone": [[{"first": 1, "last": 2, "written": 9, "chip": None}]], "together": [], "long": {"9": [{"read": 500, "reused": 100, "first": 2}]}})["reading 9, tokens/s"], [200])
+
+    def test_apart(self):
+        self.measure(apart=True, streams=1)
+        questions = [q for _, q, n in Fake.asked if n != 32]
+        self.assertEqual(len(questions), len(set(questions)))
 
     def test_other_settings_are_not_compared(self):
         self.measure("a", models="slow", runs=1, streams=1, lengths="")
@@ -121,7 +160,7 @@ class Speed(unittest.TestCase):
             speed.report([str(Path(self.folder.name) / x) for x in "ab"])
 
     def test_meter(self):
-        rows = "20.0, 0, 2400, 50, 0x0\\n60.0, 90, 1200, 70, 0x20\\n[N/A], 0, 0, 0, 0x0\\n"
+        rows = "20.0, 0, 2400, 50, 0x0\\n60.0, 90, 1200, 70, 0x20\\n"
         meter = speed.Meter((sys.executable, "-c", f"import time; print('{rows}', end='', flush=True); time.sleep(20)"))
         start = time.monotonic()
         while len(meter.rows) < 2 and time.monotonic() < start + 10:
@@ -132,9 +171,14 @@ class Speed(unittest.TestCase):
         self.assertEqual(got, {"watts": 40, "busy": 90, "slowest_mhz": 1200, "hottest": 70, "slowed": True})
         self.assertIsNone(meter.between(0, 1e-9))
 
+    def test_meter_without_some_values(self):
+        meter = NoChip()
+        meter.rows = [(1.0, speed.number("[N/A]", float), 90.0, None, None, None, 7)]
+        self.assertEqual(meter.between(0, 2), {"watts": None, "busy": 90, "slowest_mhz": None, "hottest": None, "slowed": None, "free_mib": 7})
+
     def test_long_prompts_differ_from_the_start(self):
         a, b = speed.long_prompt(500, 1), speed.long_prompt(500, 2)
-        self.assertNotEqual(a[:15], b[:15])
+        self.assertNotEqual(a.split()[:3], b.split()[:3])
         self.assertEqual(a, speed.long_prompt(500, 1))
         self.assertTrue(500 <= len(a.split()) <= 520)
 

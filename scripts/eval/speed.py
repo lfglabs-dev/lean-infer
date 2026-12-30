@@ -42,7 +42,13 @@ FIELDS = "power.draw.instant,utilization.gpu,clocks.sm,temperature.gpu,clocks_ev
 def long_prompt(length, seed):
     """About `length` tokens that share no beginning with the prompt of another seed, so that nothing can be reused."""
     rng = random.Random(f"{length} {seed}")
-    return f"Note {rng.randrange(10**9)}. " + " ".join(rng.choice(WORDS) for _ in range(length)) + "\n\nWhich word came first? Answer in one word."
+    return " ".join(rng.choice(WORDS) for _ in range(length)) + "\n\nWhich word comes first in this list? Answer in one word."
+
+
+def fresh(prompt, seed):
+    """The prompt after a line that differs from the first word on, so that a server cannot reuse what it read before."""
+    rng = random.Random(f"fresh {seed}")
+    return " ".join(rng.choice(WORDS) for _ in range(6)) + " (ignore this line)\n\n" + prompt
 
 
 def ask(url, body, timeout):
@@ -63,8 +69,13 @@ def ask(url, body, timeout):
                 delta = choice.get("delta") or {}
                 if any(delta.get(k) for k in ("content", "reasoning_content", "reasoning", "tool_calls")):
                     first, last = first or now, now
-    if first is None or not usage:
-        raise ValueError("no answer, or no token counts")
+        ended = time.monotonic()
+    if not usage:
+        raise ValueError("no token counts")
+    if first is None:  # the only token can be one that the server does not show, such as the start of the reasoning
+        if body["max_tokens"] > 1 or usage["completion_tokens"] != 1:
+            raise ValueError("no answer")
+        first = last = ended
     return {"first": first - start, "last": last - start, "read": usage["prompt_tokens"], "written": usage["completion_tokens"],
             "reused": (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0}
 
@@ -72,7 +83,7 @@ def ask(url, body, timeout):
 class Meter:
     """Readings of the graphics chip five times a second, and the least free memory. Without nvidia-smi there are no chip readings."""
 
-    def __init__(self, command=("nvidia-smi", f"--query-gpu={FIELDS}", "--format=csv,noheader,nounits", "-lms", "200")):
+    def __init__(self, command=("nvidia-smi", f"--query-gpu={FIELDS}", "--format=csv,noheader,nounits", "-lms", "200", "-i", "0")):
         self.rows = []
         try:
             self.process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
@@ -84,25 +95,37 @@ class Meter:
 
     def read(self):
         for line in self.process.stdout:
-            try:
-                watts, busy, clock, heat, why = (x.strip() for x in line.split(","))
-                self.rows.append((time.monotonic(), float(watts), float(busy), float(clock), float(heat), int(why, 16), available()))
-            except ValueError:  # a value this chip does not report
-                continue
+            fields = [x.strip() for x in line.split(",")]
+            if len(fields) == 5:
+                self.rows.append((time.monotonic(), *(number(x, float) for x in fields[:4]), number(fields[4], lambda x: int(x, 16)), available()))
 
     def between(self, start, end):
-        rows = [r for r in self.rows if start <= r[0] <= end]
+        rows = [r for r in list(self.rows) if start <= r[0] <= end]
         if not rows:
             return None
-        return {"watts": statistics.mean(r[1] for r in rows), "busy": max(r[2] for r in rows), "slowest_mhz": min(r[3] for r in rows),
-                "hottest": max(r[4] for r in rows), "slowed": any(r[5] & SLOWED for r in rows), "free_mib": min(r[6] for r in rows)}
+
+        def over(i, how):  # None if the chip does not report this value
+            values = [r[i] for r in rows if r[i] is not None]
+            return how(values) if values else None
+        return {"watts": over(1, statistics.mean), "busy": over(2, max), "slowest_mhz": over(3, min), "hottest": over(4, max),
+                "slowed": over(5, lambda xs: any(x & SLOWED for x in xs)), "free_mib": over(6, min)}
 
     def stop(self):
         if self.process:
             self.process.terminate()
-            self.process.wait()
-            self.reader.join()
+            try:
+                self.process.wait(5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+            self.reader.join(5)
             self.process.stdout.close()
+
+
+def number(text, kind):
+    try:
+        return kind(text)
+    except ValueError:  # such as [N/A]
+        return None
 
 
 def available():
@@ -115,11 +138,11 @@ def held(pids):
     if not pids:
         return None
     own = 0
-    for p in pids:
-        own += next(int(x.split()[1]) // 1024 for x in Path(f"/proc/{p}/status").read_text().splitlines() if x.startswith("VmRSS"))
+    for p in set(pids):
+        own += next((int(x.split()[1]) // 1024 for x in Path(f"/proc/{p}/status").read_text().splitlines() if x.startswith("VmRSS")), 0)
     try:
         rows = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"], capture_output=True, text=True, check=True).stdout
-        chip = sum(int(m) for p, m in (r.split(",") for r in rows.splitlines()) if int(p) in pids)
+        chip = sum(int(m) for p, m in (r.split(",") for r in rows.splitlines() if r.strip()) if int(p) in pids)
     except (OSError, ValueError, subprocess.CalledProcessError):
         chip = None
     return {"process_mib": own, "driver_mib": chip}
@@ -131,13 +154,18 @@ def quiet(meter, seconds=2):
     start = time.monotonic()
     time.sleep(seconds)
     seen = meter.between(start, time.monotonic())
-    return None if seen is None else seen["busy"] <= 5
+    return None if seen is None or seen["busy"] is None else seen["busy"] <= 5
 
 
 def measure(a):
     names, lengths = a.models.split(","), [int(x) for x in a.lengths.split(",") if x]
     if len(set(names)) != len(names) or min(a.runs, a.streams, a.tokens - 63, *lengths, 1) < 1:
         raise SystemExit("names must differ, and there must be at least one run and stream and 64 tokens")
+    if a.runs % len(names):
+        raise SystemExit("with several names, the number of runs must be a multiple of theirs, so that each goes first equally often")
+    pids = [int(p) for p in a.pids.split(",") if p]
+    held(pids)  # stops here if one of them does not exist
+    file = open(a.out, "x")
     meter = Meter()
     out = {n: {"alone": [[] for _ in PROMPTS], "together": [], "long": {str(x): [] for x in lengths}} for n in names}
 
@@ -150,41 +178,56 @@ def measure(a):
         end = time.monotonic()
         return result, end - start, meter.between(start, end)
 
+    def unused(r):  # the first tokens of the chat format are the same in all prompts
+        if r["reused"] > 64:
+            raise SystemExit("the server reused part of an earlier prompt; with several names of one server use --apart")
+
+    def own(n):
+        return names.index(n) if a.apart else ""
+
+    def answered(rs):
+        for r in rs:
+            unused(r)
+            if r["written"] < 64 or r["last"] - r["first"] < 0.05:
+                raise SystemExit("an answer has fewer than 64 tokens or came in one piece: it cannot be timed")
+        return rs
+
     def turns(k):  # every model goes first equally often
         return names[k % len(names):] + names[:k % len(names)]
 
     try:
-        for n in names:
-            ask(a.url, body(n, "Count from 1 to 20.", 32), a.timeout)
         calm = quiet(meter)
         if calm is False and not a.shared:
             raise SystemExit("someone else is using the chip; try later, or measure anyway with --shared")
+        for n in names:
+            ask(a.url, body(n, "Count from 1 to 20.", 32), a.timeout)
         for k in range(a.runs):
             for i, prompt in enumerate(PROMPTS):
                 for n in turns(k + i):
-                    r, _, chip = timed(lambda: ask(a.url, body(n, prompt, a.tokens), a.timeout))
-                    if r["written"] < 64:
-                        raise SystemExit("an answer has fewer than 64 tokens: too short to time")
-                    out[n]["alone"][i].append(r | {"chip": chip})
+                    r, _, chip = timed(lambda: ask(a.url, body(n, fresh(prompt, f"{k} {i} {own(n)}"), a.tokens), a.timeout))
+                    out[n]["alone"][i].append(answered([r])[0] | {"chip": chip})
             for x in lengths:
                 for n in turns(k):
-                    r, _, chip = timed(lambda: ask(a.url, body(n, long_prompt(x, f"{k} {n}" if a.apart else k), 1), a.timeout))
-                    if r["reused"]:
-                        raise SystemExit("the server reused part of a long prompt; with several names of one server use --apart")
+                    r, _, chip = timed(lambda: ask(a.url, body(n, long_prompt(x, f"{k} {own(n)}"), 1), a.timeout))
+                    unused(r)
                     out[n]["long"][str(x)].append(r | {"chip": chip})
             if a.streams > 1:
                 for n in turns(k):
                     with ThreadPoolExecutor(a.streams) as pool:
-                        rs, seconds, chip = timed(lambda: list(pool.map(lambda j: ask(a.url, body(n, PROMPTS[j % len(PROMPTS)] + f" (Version {j + 1})", a.tokens), a.timeout), range(a.streams))))
-                    out[n]["together"].append({"seconds": seconds, "each": rs, "chip": chip})
+                        rs, seconds, chip = timed(lambda: list(pool.map(lambda j: ask(a.url, body(n, fresh(PROMPTS[j % len(PROMPTS)], f"{k} s{j} {own(n)}"), a.tokens), a.timeout), range(a.streams))))
+                    out[n]["together"].append({"seconds": seconds, "each": answered(rs), "chip": chip})
         calm_after = quiet(meter)
+    except BaseException:
+        file.close()
+        Path(a.out).unlink()  # made above, still empty
+        raise
     finally:
         meter.stop()
     here = Path(__file__)
     head = {"settings": {"runs": a.runs, "tokens": a.tokens, "streams": a.streams, "lengths": lengths, "effort": a.effort, "code": hashlib.sha256(here.read_bytes()).hexdigest()},
-            "label": a.label, "quiet": [calm, calm_after], "memory": held([int(p) for p in a.pids.split(",") if p]), "time": time.time()}
-    with open(a.out, "x") as f:
-        json.dump(head | {"models": out}, f)
+            "label": a.label, "quiet": [calm, calm_after], "memory": held(pids), "time": time.time()}
+    with file:
+        json.dump(head | {"models": out}, file)
     report([a.out])
 
 
@@ -200,22 +243,26 @@ def summary(m):
     if m["together"]:
         rows["together, tokens/s in all"] = [sum(r["written"] for r in t["each"]) / t["seconds"] for t in m["together"]]
     for x, rs in m["long"].items():
-        rows[f"reading {x}, tokens/s"] = [r["read"] / r["first"] for r in rs]
+        rows[f"reading {x}, tokens/s"] = [(r["read"] - r["reused"]) / r["first"] for r in rs]
     chips = [[p[k] for p in m["alone"]] for k in range(len(m["alone"][0]))]
-    if all(r["chip"] for run in chips for r in run):
+    if all(r["chip"] and r["chip"]["watts"] is not None for run in chips for r in run):
         rows["alone, chip watts"] = [statistics.mean(r["chip"]["watts"] for r in run) for run in chips]
         rows["alone, chip joules/token"] = [sum(r["chip"]["watts"] * r["last"] for r in run) / sum(r["written"] for r in run) for run in chips]
-    if m["together"] and all(t["chip"] for t in m["together"]):
+    if m["together"] and all(t["chip"] and t["chip"]["watts"] is not None for t in m["together"]):
         rows["together, chip joules/token"] = [t["chip"]["watts"] * t["seconds"] / sum(r["written"] for r in t["each"]) for t in m["together"]]
     return rows
 
 
 def ratio(a, b):
-    """How much faster b writes than a on the same prompts: geometric mean and 95% interval over the prompts."""
-    logs = [[[math.log(rate(r)) for r in p] for p in m["alone"]] for m in (a, b)]
+    """How much faster b writes than a on the same prompts: geometric mean and 95% interval over the prompts, and how many prompts
+    count. A prompt whose answers differ by more than a tenth in length in one of the runs is left out: later tokens are slower."""
+    kept = [(p, q) for p, q in zip(a["alone"], b["alone"]) if all(abs(x["written"] - y["written"]) <= 0.1 * max(x["written"], y["written"]) for x, y in zip(p, q))]
+    if len(kept) < 5:
+        return None, len(kept)
+    logs = [[[math.log(rate(r)) for r in pair[k]] for pair in kept] for k in (0, 1)]
     low, high = stats.paired_bootstrap(*logs)
     mid = statistics.mean(statistics.mean(y) - statistics.mean(x) for x, y in zip(*logs))
-    return tuple(math.exp(x) for x in (mid, low, high))
+    return tuple(math.exp(x) for x in (mid, low, high)), len(kept)
 
 
 def report(paths):
@@ -223,7 +270,7 @@ def report(paths):
     if any(f["settings"] != files[0]["settings"] for f in files):
         raise SystemExit("these files were measured with other settings or another version of this script")
     print("settings", json.dumps(files[0]["settings"] | {"code": files[0]["settings"]["code"][:12]}))
-    base = None
+    base, doubt = None, False
     for f in files:
         for name, m in f["models"].items():
             chips = [r["chip"] for r in [*(r for p in m["alone"] for r in p), *m["together"], *(r for x in m["long"].values() for r in x)] if r["chip"]]
@@ -231,17 +278,28 @@ def report(paths):
             print(f"\n{title}\n  least and most tokens in an answer: {min(r['written'] for p in m['alone'] for r in p)}, {max(r['written'] for p in m['alone'] for r in p)}")
             for what, xs in summary(m).items():
                 print(f"  {what:32} median {statistics.median(xs):9.2f}   runs {min(xs):.2f} to {max(xs):.2f}")
-            if chips:
-                print(f"  least free memory {min(c['free_mib'] for c in chips)} MiB, hottest {max(c['hottest'] for c in chips):.0f} °C, "
-                      f"slowed by heat or power in {sum(c['slowed'] for c in chips)} of {len(chips)} measurements")
+            known = {k: [c[k] for c in chips if c[k] is not None] for k in ("free_mib", "hottest", "slowed")}
+            if known["free_mib"]:
+                print(f"  least free memory {min(known['free_mib'])} MiB")
+            if known["hottest"]:
+                print(f"  hottest {max(known['hottest']):.0f} °C")
+            if any(known["slowed"]):
+                print(f"  NOTE: slowed by heat or power in {sum(known['slowed'])} of {len(known['slowed'])} measurements")
             if f["memory"]:
                 print(f"  held by the server: {f['memory']['process_mib']} MiB (process), {f['memory']['driver_mib']} MiB (driver); these overlap")
-            if f["quiet"] != [True, True]:
-                print("  NOTE: it is not known that nobody else used the chip")
+            if False in f["quiet"]:
+                print("  NOTE: somebody else used the chip before or after")
+            elif None in f["quiet"]:
+                print("  NOTE: it is not known whether somebody else used the chip")
+            doubt = doubt or False in f["quiet"] or any(known["slowed"])
             if base is None:
                 base = m
+                continue
+            times, prompts = ratio(base, m)
+            if times is None:
+                print(f"  no comparison: only {prompts} prompts got answers of similar length from both models")
             else:
-                print("  writes %.3f times as fast as the first model (95%% interval over the prompts %.3f to %.3f)" % ratio(base, m))
+                print("  writes %.3f times as fast as the first model (95%% interval over %d prompts: %.3f to %.3f)" % (times[0], prompts, *times[1:]) + (" - DOUBTFUL, see the notes" if doubt else ""))
 
 
 def main():
@@ -250,11 +308,11 @@ def main():
     m = sub.add_parser("measure")
     for name in ("url", "models", "out"):
         m.add_argument(f"--{name}", required=True)
-    m.add_argument("--runs", type=int, default=3), m.add_argument("--tokens", type=int, default=1024), m.add_argument("--streams", type=int, default=8)
+    m.add_argument("--runs", type=int, default=4), m.add_argument("--tokens", type=int, default=1024), m.add_argument("--streams", type=int, default=8)
     m.add_argument("--lengths", default="2048,8192"), m.add_argument("--effort", default="low"), m.add_argument("--label", default="")
     m.add_argument("--pids", default="", help="processes of the server, for its memory"), m.add_argument("--timeout", type=int, default=900)
     m.add_argument("--shared", action="store_true", help="measure although others use the chip")
-    m.add_argument("--apart", action="store_true", help="give every name its own long prompts")
+    m.add_argument("--apart", action="store_true", help="give every name its own prompts, if the server reuses text across names")
     r = sub.add_parser("report")
     r.add_argument("files", nargs="+")
     a = p.parse_args()
