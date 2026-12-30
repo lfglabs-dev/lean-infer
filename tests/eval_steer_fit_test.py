@@ -27,6 +27,30 @@ class SteerFit(unittest.TestCase):
         self.assertLess(np.abs(basis @ u).max(), 1e-10)
         self.assertIsNone(steer_fit.direction(t, c * 0, a, 4))
 
+    def test_constant(self):
+        """Directions in which the other prompts do not differ at all are not removed."""
+        c = np.ones((20, 50))
+        for axis in (0, 10):
+            t = c.copy()
+            t[:, axis] += 10
+            np.testing.assert_allclose(steer_fit.direction(t, c, c, 4), np.eye(50)[axis], atol=1e-12)
+        self.assertIsNone(steer_fit.direction(c, c, c, 4))
+
+    def test_permutation(self):
+        """Noise is significant as often as promised, where a table of Student's distribution would say far more often; a shift is found."""
+        single, table = [], []
+        for i in range(60):
+            real, median, each = steer_fit.permutation([self.groups(0, width=100)], 4, 39, seed=i)
+            self.assertAlmostEqual(median, each[0])
+            single.append(each[0] <= 0.05), table.append(real[0] >= 1.729)
+        self.assertLess(sum(single), 9)  # 3 expected, 9 or more in 1 of 350 cases
+        self.assertGreater(sum(table), sum(single))
+        parts = [self.groups(0), self.groups(30), self.groups(0)]
+        real, _, each = steer_fit.permutation(parts, 4, 99)
+        np.testing.assert_allclose(real, [steer_fit.held_out(*p, 4) for p in parts], rtol=1e-6)
+        self.assertEqual(each[1], 0.01)
+        self.assertGreater(min(each[0], each[2]), 0.05)
+
     def test_noise(self):
         """The in-sample statistic calls noise significant, the held-out one does not."""
         seen, unseen = [], []
@@ -49,6 +73,15 @@ class SteerFit(unittest.TestCase):
         for r in records:
             self.assertAlmostEqual(float(np.linalg.norm(table[r["block"], r["slot"]])), float(r["active"]), places=5)
         self.assertFalse(table[0].any() or table[1, 1].any())
+        for r in records:
+            if r["active"]:
+                want = steer_fit.direction(*(x[i:i + 4, r["block"], r["slot"]].astype(float) for i in (0, 4, 8)), 2)
+                np.testing.assert_allclose(table[r["block"], r["slot"]], want, atol=1e-6)
+        self.assertFalse(steer_fit.fit(x, labels, 0, 1, 2)[0][2].any())  # behind the last block
+        limit = sorted(r["t_in_sample"] for r in records)[2]
+        self.assertEqual([r["active"] for r in steer_fit.fit(x, labels, 0, 2, 2, limit)[1]], [r["t_in_sample"] >= limit for r in records])
+        with self.assertRaises(ValueError):
+            steer_fit.fit(x, labels[:-1] + ["ancor"], 1, 2, 2)
         with self.assertRaises(ValueError):
             steer_fit.fit(x, ["target"] * 5 + ["contrast"] * 3 + ["anchor"] * 4, 1, 2, 2)
 

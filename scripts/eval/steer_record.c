@@ -41,33 +41,47 @@ static int sr_line(const char *p, int32_t *tok, int room) {
     for (int n = 0;;) {
         while (*p == ' ' || *p == '\n') ++p;
         if (!*p) return n;
+        if (*p < '0' || *p > '9') return -1;
         char *end; errno = 0;
         const long v = strtol(p, &end, 10);
-        if (end == p || (*end && *end != ' ' && *end != '\n') || errno || v < 0 || v >= LMN5_VOCAB || n == room) return -1;
+        if ((*end && *end != ' ' && *end != '\n') || errno || v >= LMN5_VOCAB || n == room) return -1;
         tok[n++] = (int32_t)v; p = end;
     }
 }
 
-#ifndef STEER_RECORD_TEST
-int main(int c, char **v) {
+/* One record per line of `in`. Returns the number of prompts, or -1 after a message. */
+static int sr_all(LinferMistral5 *r, FILE *in, FILE *out) {
     enum { ROOM = 1 << 15 };
     static int32_t tok[ROOM];
+    char *line = NULL; size_t cap = 0;
+    int prompts = 0;
+    for (ssize_t got; (got = getline(&line, &cap, in)) > 0; ++prompts) {
+        const int n = strlen(line) == (size_t)got ? sr_line(line, tok, ROOM) : -1;
+        if (n < 1) { fprintf(stderr, "line %d is not a list of token ids\n", prompts + 1); goto bad; }
+        const int rc = sr_record(r, tok, n);
+        if (rc) { fprintf(stderr, "prompt %d failed (%d)\n", prompts + 1, rc); goto bad; }
+        if (fwrite(sr.out, sizeof sr.out, 1, out) != 1) { perror("writing"); goto bad; }
+    }
+    if (ferror(in) || fflush(out)) { perror("reading or writing"); goto bad; }
+    free(line);
+    return prompts;
+bad:
+    free(line);
+    return -1;
+}
+
+#ifndef STEER_RECORD_TEST
+int main(int c, char **v) {
     if (c != 4) { fprintf(stderr, "usage: %s model.lmn5 prompts.ids updates.f32\n", v[0]); return 2; }
     umask(077);
     FILE *in = fopen(v[2], "r"), *out = in ? fopen(v[3], "wbx") : NULL;
     if (!out) { perror(in ? v[3] : v[2]); return 1; }
     LinferMistral5 *r = NULL;
-    int rc = linfer_m5_open(&r, v[1]), prompts = 0;
-    if (rc || !r) { fprintf(stderr, "the model does not open (%d)\n", rc); return 1; }
-    char *line = NULL; size_t cap = 0;
-    while (getline(&line, &cap, in) > 0) {
-        const int n = sr_line(line, tok, ROOM);
-        if (n < 1) { fprintf(stderr, "line %d is not a list of token ids\n", prompts + 1); return 1; }
-        if ((rc = sr_record(r, tok, n))) { fprintf(stderr, "prompt %d failed (%d)\n", prompts + 1, rc); return 1; }
-        if (fwrite(sr.out, sizeof sr.out, 1, out) != 1) { perror(v[3]); return 1; }
-        ++prompts;
-    }
-    if (ferror(in) || fclose(out)) { perror("reading or writing"); return 1; }
+    const int rc = linfer_m5_open(&r, v[1]);
+    if (rc || !r) fprintf(stderr, "the model does not open (%d)\n", rc);
+    int prompts = rc || !r ? -1 : sr_all(r, in, out);
+    if (fclose(out) && prompts >= 0) { perror(v[3]); prompts = -1; }
+    if (prompts < 0) { remove(v[3]); return 1; } /* no half-written records */
     printf("%d prompts\n", prompts);
     return 0;
 }
