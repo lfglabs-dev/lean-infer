@@ -98,6 +98,9 @@ typedef struct {
     Dev tap, q160, ctx, q32, q96, h, hn, dyn, qr, kr, vr, kb, vb, sub, g0, u0, hproj, pvals, pids, tok, props_d, st;
 } RDFlash;
 
+enum { RKEPT = 16, RKEPT_MIN = 2 * RCHUNK, RKEPT_TAIL = 16 }; // RKEPT_TAIL: the end of a prompt opens the answer and differs in the next one, so it is not kept
+typedef struct { Dev d; int32_t *tok; int n, mtp; uint64_t bytes, used; } RKept; // the session's state after the first n tokens of a prompt, a multiple of RCHUNK; mtp: with the drafter's cache. d: 0 if free
+
 typedef struct LinferResident {
     void *lib, *ctx, *mod, *s, *k[RK_COUNT], *gemm[4][6], *scan[4], *exact[4];
 #define X(name, args) int (*name) args;
@@ -115,6 +118,7 @@ typedef struct LinferResident {
     int verified, pbase, npend;           // tokens of the open step; pending recurrent updates
     int hpos, hoff, hcount, chain, mtpos; // hidden states usable by the drafter: position, row, count; next chained entry; MTP cache length
     RChat chat[RCHATS]; int chats, par; Dev crow, cplecv, chid, phy, pmhy; // parallel chats: slots allocated, set while a shared step is launched; phy and pmhy stand for hy and mhy there
+    RKept kept[RKEPT]; uint64_t kept_cap, kept_clock; int fresh, reused; // fresh: run the next prompts in full and keep nothing; starts of earlier prompts: most bytes in all (0: keep none), time of last use; tokens the last prompt did not have to run
     void (*between)(void *); void *between_arg; // called between the chunks of a prompt
     struct { int kind, M, a, b; void *x; } g[192]; int ng;
     int maxpos, kv_i8, zero_copy, cv_epoch, has_sm121a, omma_all;
@@ -293,6 +297,7 @@ static inline int linfer_resident_close(LinferResident *r) {
     }
     int rc = r->ctx ? r->cuCtxDestroy_v2(r->ctx) : 0; // frees the module, memory, graphs and stream
     if (r->lib) dlclose(r->lib);
+    for (int i = 0; i < RKEPT; ++i) free(r->kept[i].tok);
     free(r->rope_1d); free(r->df.t); free(r->dhist); free(r->t); free(r); return rc ? EIO : 0;
 }
 static inline int r_leave(LinferResident *r) { void *c; if (r->ctx) r->cuCtxPopCurrent_v2(&c); return r->err[0] ? EIO : 0; }
@@ -300,7 +305,7 @@ static inline int r_enter(LinferResident *r) { if (!r->err[0]) RC(cuCtxPushCurre
 
 static inline int linfer_resident_reset(LinferResident *r) {
     if (r_enter(r)) return EIO;
-    RC(cuStreamSynchronize(r->s)); r->len = r->verified = r->npend = r->pbase = r->hcount = r->chain = r->mtpos = r->cv_epoch = 0;
+    RC(cuStreamSynchronize(r->s)); r->len = r->verified = r->npend = r->pbase = r->hcount = r->chain = r->mtpos = r->cv_epoch = r->reused = 0;
     r->df.ready = r->df.cpos = r->df.ccount = r->df.kpos = 0;
     r->vis_active = 0;
     if (r->rope_dirty && r->rope_1d) {
@@ -544,6 +549,12 @@ static inline int linfer_resident_open(LinferResident **out, const char *model, 
         float tv = strtof(tau_env, NULL);
         if (tv >= 0.5f && tv <= 1.0f) r->router_tau = tv;
     }
+    const char *re_env = getenv("LINFER_REUSE_MIB"); r->kept_cap = 1024; // MiB
+    if (re_env && *re_env) {
+        const char *q = re_env; for (r->kept_cap = 0; *q >= '0' && *q <= '9' && r->kept_cap <= 65536; ++q) r->kept_cap = r->kept_cap * 10 + (uint64_t)(*q - '0');
+        if (*q || r->kept_cap > 65536) return RF(r, "LINFER_REUSE_MIB must be 0 to 65536");
+    }
+    r->kept_cap = r->cuMemFree_v2 ? r->kept_cap << 20 : 0;
     r->dhist = calloc((size_t)mp, sizeof(int32_t));
     if (!r->dhist) return RF(r, "out of memory");
     RC(cuInit(0)); if (!r->err[0]) RC(cuDeviceGet(&dev, 0)); if (!r->err[0]) RC(cuCtxCreate_v2(&r->ctx, 0, dev)); if (r->err[0]) return EIO;
@@ -956,12 +967,58 @@ static inline int r_tokens_ok(LinferResident *r, const int32_t *t, int n) {
     for (int i = 0; i < n && !r->bad; ++i) if (t[i] < 0 || t[i] >= RVOCAB) r->bad = "token out of range";
     return !r->bad;
 }
+// All state after k->n tokens, in one order: 0 counts the bytes, 1 saves into k->d, 2 loads from it. The session must be at k->n, with no pending updates.
+static inline uint64_t r_kept_copy(LinferResident *r, const RKept *k, int mode) {
+    uint64_t at = 0; const uint64_t n = (uint64_t)k->n, mp = (uint64_t)r_maxpos(r), row = n - (uint64_t)r->cv_epoch * 2048; // row: that of position n - 3 in cv, n - 9 in plecv
+#define KEPT(state, bytes) do { const uint64_t b_ = (bytes); if (mode) RC(cuMemcpyDtoDAsync_v2(mode == 1 ? k->d + at : (state), mode == 1 ? (state) : k->d + at, b_, r->s)); at += b_; } while (0)
+    for (int l = 0; l < RLAYERS + (k->mtp != 0); ++l) {
+        const RLayer *y = l < RLAYERS ? r->l + l : &r->mt;
+        if (l < RLAYERS && !y->sa) { KEPT(y->rec, 32 * 128 * 128 * 4); KEPT(HROW(y->cv, row), 3 * RHW * 4); }
+        else if (r->kv_i8) { KEPT(y->K, n * 512); KEPT(y->V, n * 512); KEPT(y->K + mp * 512, n * 8); KEPT(y->V + mp * 512, n * 8); }
+        else { KEPT(y->K, n * 512 * 4); KEPT(y->V, n * 512 * 4); }
+    }
+    KEPT(HROW(r->plecv, row), 9 * RHW * 4);
+#undef KEPT
+    return at;
+}
+static inline void r_kept_free(LinferResident *r, RKept *k) { if (!k->d) return; RC(cuStreamSynchronize(r->s)); RC(cuMemFree_v2(k->d)); free(k->tok); *k = (RKept){ 0 }; }
+static inline void r_kept_save(LinferResident *r, const int32_t *tok, int mtp) { // keep the state at len; the least recently used make room. Without memory nothing is kept
+    RKept z = { .n = r->len, .mtp = mtp, .used = ++r->kept_clock }; z.bytes = r_kept_copy(r, &z, 0); if (z.bytes > r->kept_cap || r->err[0]) return;
+    RKept *to;
+    for (;;) {
+        RKept *old = NULL; uint64_t sum = z.bytes; to = NULL;
+        for (int i = 0; i < RKEPT; ++i) { RKept *k = r->kept + i; if (!k->d) to = k; else { sum += k->bytes; if (!old || k->used < old->used) old = k; } }
+        if (to && sum <= r->kept_cap) break;
+        r_kept_free(r, old); if (r->err[0]) return;
+    }
+    if (!(z.tok = malloc(4 * (size_t)z.n))) return;
+    if (r->cuMemAlloc_v2(&z.d, z.bytes)) { free(z.tok); return; }
+    memcpy(z.tok, tok, 4 * (size_t)z.n); *to = z; r_kept_copy(r, to, 1);
+}
+// The longest kept start of this prompt, NULL if none. `fork`: where the prompt leaves another kept one later than that, rounded down to a chunk; 0 if nowhere.
+static inline RKept *r_kept_find(LinferResident *r, const int32_t *tok, int n, int mtp, int *fork) {
+    RKept *best = NULL; *fork = 0;
+    for (int i = 0; i < RKEPT; ++i) {
+        RKept *k = r->kept + i; int same = 0; if (!k->d || (mtp && !k->mtp)) continue;
+        while (same < k->n && same < n - 1 && k->tok[same] == tok[same]) ++same;
+        if (same == k->n) { if (!best || k->n > best->n) best = k; } else if (same / RCHUNK * RCHUNK > *fork) *fork = same / RCHUNK * RCHUNK;
+    }
+    if (best && *fork <= best->n) *fork = 0;
+    return best;
+}
 // Reset, run the prompt, return the token after it. With `mtp` the drafter's cache is filled as well.
+// A start that an earlier prompt shares is loaded instead. Kept states end on a chunk, so the rest runs in the same chunks as without them.
 static inline int linfer_resident_prefill(LinferResident *r, const int32_t *tok, int n, int mtp, int32_t *next) {
     if (n < 1) return EINVAL;
     if (linfer_resident_reset(r) || r_enter(r)) return EIO;
     if (!r_tokens_ok(r, tok, n)) return r_refuse(r);
-    for (int p = 0; p < n; p += RCHUNK) {
+    const int keep = r->kept_cap && !r->fresh && !r->df.on, tail = n > RKEPT_TAIL ? (n - RKEPT_TAIL) / RCHUNK * RCHUNK : 0; int fork = 0;
+    RKept *k0 = keep ? r_kept_find(r, tok, n, mtp, &fork) : NULL;
+    if (k0) {
+        r->len = r->reused = k0->n; r->cv_epoch = k0->n >> 11; if (mtp) r->mtpos = k0->n;
+        r_kept_copy(r, k0, 2); k0->used = ++r->kept_clock; memcpy(r_hist_ptr(r), tok, 4 * (size_t)k0->n);
+    }
+    for (int p = r->reused; p < n; p += RCHUNK) {
         const int M = n - p < RCHUNK ? n - p : RCHUNK, k = p + M < n ? M : M - 1;
         r_run(r, tok + p, M, 0, 0); RC(cuMemcpyDtoHAsync_v2(r->out, r->amax, 4, r->s));
         r->len += M; r->npend = M > RSTEP ? 0 : r->pbase + M; r->verified = 0; r->hpos = p + M - 1; r->hoff = M - 1; r->hcount = 1; r->chain = 0;
@@ -973,6 +1030,7 @@ static inline int linfer_resident_prefill(LinferResident *r, const int32_t *tok,
             r->df.kpos = p + M; r->df.ready = 1; r->df.ccount = 0;
         }
         if (mtp && k && (!r->df.on || r->chats)) { r_stage(r, tok + p + 1, k, (RStep){ p, 0, 0 }); r_mtp(r, r->hy, k, 0); r->mtpos = p + k; }
+        if (keep && p + M >= RKEPT_MIN && (p + M == tail || p + M == fork)) r_kept_save(r, tok, mtp);
         if (r->between && p + M < n) { RC(cuStreamSynchronize(r->s)); if (!r->err[0]) r->between(r->between_arg); }
     }
     RC(cuStreamSynchronize(r->s)); *next = r->out[0]; return r_leave(r);

@@ -98,7 +98,7 @@ go to stderr. Keep them separately and inspect any fallback messages.
   independently verified cache state for each sample. Unset all GGML_* and
   LLAMA_ARG_* overrides. Nonempty reasoning fields invalidate a sample.
   Positive warmups run in the same process as the timed repetitions.
-  Prefix caching is disabled in Lean and the request sets `cache_prompt=false`.
+  The request sets `cache_prompt=false`, so no earlier prompt is reused, and the client rejects answers that report reused tokens.
   Check the effective server policy separately.
 - A tg128 request asks for 129 completion tokens. The first is produced from
   prefill. The client rejects truncation, early stops, wrong prompt lengths,

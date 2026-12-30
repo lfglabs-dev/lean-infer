@@ -164,6 +164,10 @@ opaque residentRelease (tag : UInt32) : IO Unit
 @[extern "linfer_resident_session_crowded"]
 opaque residentCrowded (tag : UInt32) : IO UInt32
 
+/-- How many tokens at the start of the last prompt came from an earlier one and were not run again. -/
+@[extern "linfer_resident_session_reused"]
+opaque residentReused (tag : UInt32) : IO UInt32
+
 /-- Copy the owned session into a free slot and release it. Returns the slot. -/
 @[extern "linfer_resident_session_move"]
 opaque residentMove (tag : UInt32) : IO UInt32

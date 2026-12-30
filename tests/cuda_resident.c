@@ -27,7 +27,8 @@ static int m_out_async(void *d, Dev s, size_t n, void *q) { (void)s; (void)q; if
     if (m == 2 * sent_n[k]) { for (int i = 0; i < m / 2; ++i) { const int32_t t = sent[k][i]; const float p = t == 777 ? NAN : t % 7 ? .95f : .1f; ((int32_t *)d)[i] = t + (t % 5 ? 1 : 2); memcpy((int32_t *)d + m / 2 + i, &p, 4); } ++passes; return 0; } /* drafts: every fifth is wrong */ for (int i = 0; i < m; ++i) ((int32_t *)d)[i] = sent[k][sent_n[k] - m + i] + 1;
     return 0; }
 static Dev moved[4096][2]; static int nmoved;
-static int m_copy(Dev a, Dev b, size_t n, void *q) { (void)n; (void)q; moved[nmoved & 4095][0] = a; moved[nmoved++ & 4095][1] = b; return fail_copy; }
+static int real; /* copies between device buffers are carried out */
+static int m_copy(Dev a, Dev b, size_t n, void *q) { (void)q; if (real && !fail_copy) memcpy((void *)(uintptr_t)a, (void *)(uintptr_t)b, n); moved[nmoved & 4095][0] = a; moved[nmoved++ & 4095][1] = b; return fail_copy; }
 static int tensor; /* launches of kernels that add in another order than those of a step of at most RSTEP rows */
 static int m_launch(void *f, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned g, unsigned h, void *s, void **p, void **x) {
     (void)a; (void)e; (void)g; (void)h; (void)s; (void)x;
@@ -171,6 +172,61 @@ static void order(void) {
     r->par = 0; r_backbone(r, RSTEP, RSTEP, 0); CHECK(!tensor); r_backbone(r, RSTEP + 1, 1, 0); CHECK(tensor > 2 * RLAYERS && !r->err[0]);
 }
 
+/* Kept starts of prompts. Kernels do nothing here, so each buffer holds one byte value per prompt: after a prompt the loaded part shows the old value. */
+enum { KMAX = 4096 };
+static uint8_t *state[3 * RLAYERS + 3]; static size_t size[3 * RLAYERS + 3]; static int states, allocs, frees, no_memory;
+static Dev buffer(size_t n) { state[states] = malloc(n); CHECK(state[states]); size[states] = n; return (Dev)(uintptr_t)state[states++]; }
+static int k_alloc(Dev *p, size_t n) { if (no_memory) return 2; ++allocs; return m_alloc(p, n); }
+static int k_free(Dev p) { ++frees; free((void *)(uintptr_t)p); return 0; }
+static void paint(int v) { for (int i = 0; i < states; ++i) memset(state[i], v, size[i]); }
+static int all(Dev d, uint64_t from, uint64_t n, int v) { const uint8_t *p = (const uint8_t *)(uintptr_t)d + from; for (uint64_t i = 0; i < n; ++i) if (p[i] != v) return 0; return 1; }
+static int holds(int n, int mtp, int old, int new) { /* the state after n tokens is the old one, everything behind it is untouched */
+    const uint64_t N = (uint64_t)n, at = N & 2047, w = r->kv_i8 ? 512 : 2048;
+    for (int l = 0; l <= RLAYERS; ++l) { const RLayer *y = l < RLAYERS ? r->l + l : &r->mt; const int v = l < RLAYERS || mtp ? old : new;
+        if (l < RLAYERS && !y->sa) { if (!all(y->rec, 0, 32 * 128 * 128 * 4, old) || !all(y->cv, at * RHW * 4, 3 * RHW * 4, old) || !all(y->cv, (at + 3) * RHW * 4, RHW * 4, new)) return 0; continue; }
+        for (int i = 0; i < 2; ++i) { const Dev d = i ? y->V : y->K;
+            if (!all(d, 0, N * w, v) || !all(d, N * w, (KMAX - N) * w, new)) return 0;
+            if (r->kv_i8 && (!all(d, KMAX * 512, N * 8, v) || !all(d, KMAX * 512 + N * 8, (KMAX - N) * 8, new))) return 0; } }
+    return all(r->plecv, at * RHW * 4, 9 * RHW * 4, old) && all(r->plecv, (at + 9) * RHW * 4, RHW * 4, new);
+}
+static void fresh_kept(void) { for (int i = 0; i < RKEPT; ++i) r_kept_free(r, r->kept + i); CHECK(!r->err[0]); }
+static int kept(void) { int n = 0; for (int i = 0; i < RKEPT; ++i) n += r->kept[i].d != 0; return n; }
+static int start(const int32_t *t, int n, int mtp, int v) { /* run a prompt over a state painted v; returns where it started */
+    int32_t next; paint(v); const int at = nstep; CHECK(!linfer_resident_prefill(r, t, n, mtp, &next) && r->len == n && !r->err[0] && (!mtp || r->mtpos == n - 1) && !memcmp(r->dhist, t, 4 * (size_t)n));
+    CHECK(steps[at].pos == r->reused && r->cv_epoch == (n - 1) / RCHUNK * RCHUNK >> 11); return r->reused;
+}
+__attribute__((unused)) static void reuse(int i8) {
+    static int32_t a[KMAX], b[KMAX]; for (int i = 0; i < KMAX; ++i) a[i] = b[i] = 1 + i;
+    fresh(); while (states) free(state[--states]);
+    r->maxpos = KMAX; r->kv_i8 = i8; r->dhist = calloc(KMAX, 4); r->cuMemAlloc_v2 = k_alloc; r->cuMemFree_v2 = k_free; r->kept_cap = 1ull << 40; allocs = frees = no_memory = 0; real = 1;
+    for (int l = 0; l < RLAYERS; ++l) if (!r->l[l].sa) { r->l[l].rec = buffer(32 * 128 * 128 * 4); r->l[l].cv = l < 4 ? buffer((3 + 2048 + RCHUNK) * RHW * 4) : r->l[l & 3].cv; } /* 70 MB each, so the layers share them */
+    for (int l = 0; l <= RLAYERS; ++l) { RLayer *y = l < RLAYERS ? r->l + l : &r->mt; if (l == RLAYERS || y->sa) { y->K = buffer(KMAX * (i8 ? 520 : 2048)); y->V = buffer(KMAX * (i8 ? 520 : 2048)); } }
+    r->plecv = buffer((9 + 2048 + RCHUNK) * RHW * 4);
+    /* the last whole chunk before the end is kept: 640 of 700, and 512 of 655, as 640 is too close to the end */
+    CHECK(!start(a, 700, 1, 1) && kept() == 1 && r->kept[RKEPT - 1].n == 640); b[690] = 9;
+    CHECK(start(b, 900, 1, 2) == 640 && holds(640, 1, 1, 2) && kept() == 2);
+    CHECK(start(b, 655, 1, 3) == 640 && start(b, 641, 1, 4) == 640 && holds(640, 1, 1, 4) && kept() == 2);
+    fresh_kept(); CHECK(!start(a, 655, 1, 1) && kept() == 1 && start(a, 655, 1, 2) == 512 && holds(512, 1, 1, 2));
+    /* two prompts part at token 300: the third one starts there, and the kept state is that of the second one */
+    fresh_kept(); b[690] = a[690]; b[300] = 9; CHECK(!start(a, 700, 1, 1) && !start(b, 700, 1, 2) && kept() == 3); b[300] = 8; CHECK(start(b, 1000, 1, 3) == 256 && holds(256, 1, 2, 3));
+    /* past position 2,048 the convolution rows start over */
+    fresh_kept(); CHECK(!start(a, 2600, 1, 1) && start(a, 2601, 1, 2) == 2560 && holds(2560, 1, 1, 2)); fresh_kept(); CHECK(!start(a, 2100, 1, 1) && start(a, 2101, 1, 2) == 2048 && holds(2048, 1, 1, 2));
+    /* a state without the drafter's cache does not serve a prompt that drafts, the other way round it does */
+    fresh_kept(); CHECK(!start(a, 700, 0, 1) && !start(a, 700, 1, 2) && start(a, 700, 0, 3) == 640);
+    fresh_kept(); CHECK(!start(a, 700, 0, 1) && start(a, 700, 0, 2) == 640 && holds(640, 0, 1, 2));
+    /* never the whole prompt, nothing short, nothing with a wrong token */
+    fresh_kept(); CHECK(!start(a, 656, 1, 1) && kept() == 1 && !start(a, 640, 1, 2)); fresh_kept(); CHECK(!start(a, 271, 1, 1) && !kept() && !start(a, 272, 1, 1) && kept() == 1); b[300] = a[300]; b[0] = 9; CHECK(!start(b, 700, 1, 2)); b[0] = a[0];
+    /* the budget holds two: the least recently used one goes. A budget below one state, no memory and no budget keep nothing and fail nothing */
+    fresh_kept(); CHECK(!start(a, 700, 1, 1)); r->kept_cap = 2 * r->kept[RKEPT - 1].bytes; b[0] = 9; CHECK(!start(b, 700, 1, 2) && start(a, 700, 1, 3) == 640); b[0] = 8; CHECK(!start(b, 700, 1, 4) && kept() == 2 && start(a, 700, 1, 5) == 640); b[0] = 9; CHECK(!start(b, 700, 1, 6)); b[0] = a[0];
+    fresh_kept(); r->kept_cap = 1000; CHECK(!start(a, 700, 1, 1) && !kept()); r->kept_cap = 1ull << 40; no_memory = 1; CHECK(!start(a, 700, 1, 1) && !kept()); no_memory = 0; r->kept_cap = 0; CHECK(!start(a, 700, 1, 1) && !kept());
+    /* more prompts than places */
+    r->kept_cap = 1ull << 40; CHECK(!start(a, 700, 1, 1)); r->fresh = 1; CHECK(!start(a, 900, 1, 2) && kept() == 1); r->fresh = 0; CHECK(start(a, 900, 1, 3) == 640 && holds(640, 1, 1, 3)); fresh_kept(); /* a whole run on request */
+    for (int i = 0; i < RKEPT + 3; ++i) { b[0] = 100 + i; CHECK(!start(b, 272, 1, 1)); } CHECK(kept() == RKEPT && start(b, 272, 1, 1) == 256); b[0] = 102; CHECK(!start(b, 272, 1, 1));
+    /* a refused request leaves the kept states alone; a failed copy ends the session */
+    b[0] = RVOCAB; int32_t next; CHECK(linfer_resident_prefill(r, b, 700, 1, &next) == EINVAL && kept() == RKEPT); fail_copy = 700; b[0] = 102; CHECK(linfer_resident_prefill(r, b, 272, 1, &next) == EIO); fail_copy = 0; r->err[0] = 0;
+    fresh_kept(); CHECK(allocs == frees); real = 0; free(r->dhist); r->dhist = NULL;
+}
+
 int main(void) {
     CHECK(!table(0) && !table(13)); for (int i = 1; i <= 15; ++i) CHECK(i == 13 || table(i)); /* 15: refused where 3 bits are not an option */
 
@@ -218,5 +274,8 @@ int main(void) {
     /* a driver error ends the session */
     fresh(); CHECK(!linfer_resident_prefill(r, p, 5, 0, next)); fail_launch = 700; t = 1; CHECK(linfer_resident_verify(r, &t, 1, next, NULL) == EIO && strstr(r->err, "700"));
     fail_launch = 0; CHECK(linfer_resident_prefill(r, p, 5, 0, next) == EIO);
+#ifndef __SANITIZE_THREAD__ /* no threads here, and much memory */
+    reuse(0); reuse(1); while (states) free(state[--states]);
+#endif
     order(); parallel(); free(r->slot); free(r); puts("cuda resident host: ok"); return 0;
 }

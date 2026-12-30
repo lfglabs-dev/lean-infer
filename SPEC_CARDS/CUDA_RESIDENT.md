@@ -43,6 +43,23 @@ its weights.
   rounding, and a row with a NaN or infinite estimate is always recomputed. The result equals
   the argmax of the full output matrix.
 
+## Kept starts of prompts
+
+The next request of a conversation begins with the text of the one before. The session therefore keeps
+its state (caches, recurrent state, last convolution inputs, the drafter's cache) at two places of a prompt:
+at the last whole chunk that ends at least 16 tokens before the end, and where the prompt leaves
+an earlier one, for example after a shared system prompt. A later prompt that begins with exactly the same
+tokens loads the longest such state and runs only the rest.
+
+- **Same bits.** A kept state ends on a multiple of 128 tokens, so the rest of the prompt runs in the same chunks,
+  with the same kernels, as without it. States are copies. Tokens are compared one by one, not by a hash.
+- **Memory.** A state takes about 66 MB plus 11 KB per token. At most 16 are kept, and at most `LINFER_REUSE_MIB` MiB
+  in all (default 1024; 0 keeps none). The least recently used one goes first. If the device has no memory left, nothing is kept.
+- **Not used** for prompts with images, with the DFlash drafter (without `--parallel`), or if the request says `"cache_prompt": false`.
+- `usage.prompt_tokens_details.cached_tokens` counts the tokens that were not run again. `prefill_tok_s` counts only the others.
+- The time of an answer tells a client whether another one sent the same start before. Set `LINFER_REUSE_MIB=0`
+  if clients must not learn that about each other.
+
 ## Parallel chats
 
 `--parallel N` (1 to 64, default 1) lets N completions run at the same time. Each chat may get a
@@ -86,7 +103,7 @@ other kernels with a different order of sums, so the chunk size can change a las
 
 `tests/cuda_resident.sh` runs the host logic under ASan and UBSan against a scripted
 driver: malformed containers, positions, rejected drafts, staging reuse, refused requests,
-sticky driver errors and parallel chats. Twelve threads that share the session also run under TSan.
+sticky driver errors, kept prompt starts (every buffer, both cache formats) and parallel chats. Twelve threads that share the session also run under TSan.
 It executes no kernel. `tests/cuda_head.sh` needs a GPU: it compares the two-stage output head
 with the argmax of the full product on 202 random and crafted cases (NaN and infinite scales
 and activations, huge scores, ties, large terms that cancel). `tests/cuda_attention.sh` also needs a
