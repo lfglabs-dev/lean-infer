@@ -22,7 +22,7 @@ class Calls(unittest.TestCase):
         for more in ({}, {"minutes": 15.0}, {"loud": True}, {"tags": ["A", "b"]}, {"place": {"city": "Rome"}}, {"place": {"city": "rome", "zip": 5}},
                      {"mood": ""}, {"tags": []}, {"place": {"city": "Rome", "street": ""}}):
             self.assertEqual(self.right(("play_song", good | more)), (True, None), more)
-        for more in ({"minutes": 16}, {"minutes": "15"}, {"minutes": True}, {"minutes": None}, {"loud": 1}, {"loud": False}, {"loud": ""}, {"tags": ""}, {"place": ""}, {"place": {"city": "Rome", "zip": ""}}, {"ghost": 1}, {"tags": ["b", "a"]}, {"tags": ["a"]},
+        for more in ({"minutes": 16}, {"minutes": "15"}, {"minutes": True}, {"minutes": None}, {"loud": 1}, {"loud": False}, {"loud": ""}, {"tags": ""}, {"place": ""}, {"mood": []}, {"loud": []}, {"place": []}, {"place": {"city": "Rome", "zip": []}}, {"place": {"city": "Rome", "zip": ""}}, {"ghost": 1}, {"tags": ["b", "a"]}, {"tags": ["a"]},
                      {"tags": "a"}, {"other": 1}, {"place": {}}, {"artist": []}, {"place": {"city": "Rome", "x": 1}}, {"artist": ["Maroon 5"]}):
             self.assertEqual(self.right(("play_song", good | more)), (False, "arguments"), more)
         self.assertEqual(self.right(("play_song", {"artist": "Maroon 5"})), (False, "arguments"))

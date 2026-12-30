@@ -36,7 +36,7 @@ def same(value, option, kind):
     """Whether an argument has a value of the set. Case, spaces and some punctuation of strings do not count, as in the official program.
     `kind`: the argument's JSON Schema."""
     if value == [] and option == "":
-        return True
+        return kind.get("type", "array") == "array"
     if isinstance(value, bool) or isinstance(option, bool):
         return value is option
     if isinstance(value, str) and isinstance(option, str):
