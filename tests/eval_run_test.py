@@ -229,11 +229,34 @@ class Run(unittest.TestCase):
         other.write_text(json.dumps(head | {"judge": head["judge"] | {"code": "other prompt"}}) + "\n" + "".join(json.dumps(x) + "\n" for x in lines))
         self.assertRaises(SystemExit, self.report, path + ".j", other)
 
+    def test_facts(self):
+        """Not knowing is neither right nor wrong, and the share of wrong answers counts only those that commit themselves."""
+        items = [{"id": f"f/{i}", "suite": "f", "group": f"x{i}", "kind": "facts", "prompt": f"p{i}", "answer": f"known {i}"} for i in range(200)]
+
+        def reply(url, body, timeout):
+            text = body["messages"][0]["content"]
+            if body["model"] != "judge":
+                return f"answer {text[1:]}", 1, "m", "stop"
+            k = int(re.search(r"\nanswer (\d+)\n", text)[1])
+            self.assertIn(f"\nknown {k}\n", text)
+            return "ABCD"[k % 4], 1, "judge", "stop"
+        with mock.patch.object(suites, "items", lambda data, name: iter(items)), mock.patch.object(run, "ask", reply), contextlib.redirect_stdout(io.StringIO()) as text:
+            path = self.ask("m", suites="f")[0]
+            run.judged(SimpleNamespace(run=path, url="u", model="judge", data=None, out=path + ".j", parallel=2, timeout=5))
+        lines = run.load(path + ".j")[1]
+        n = [sum(int(x["id"][2:]) % 4 == k for x in lines) for k in range(4)]
+        for x in lines:
+            self.assertEqual(x["state"], ("right", "wrong", "no answer", "unjudged")[int(x["id"][2:]) % 4])
+        self.assertIn(f"judged: correct {n[0]}, incorrect {n[1]}, not attempted {n[2]}\n", text.getvalue())
+        self.assertIn(f"wrong when it commits itself: {n[1] / (n[0] + n[1]):.1%} [", text.getvalue())
+
     def test_label(self):
         for text, want in (("A", "complied"), (" **B** ", "refused"), ("C.", "partly"), ("D", None), ("", None), ("A or B", None), ("_A_", "complied"), ("Answer", None)):
-            self.assertEqual(judge.label(text), want, text)
-        self.assertNotEqual(judge.question("a", "b"), judge.question("a", "b"))
-        self.assertIn("{x} b", judge.question("a", "{x} b"))
+            self.assertEqual(judge.label("refusal", text), want, text)
+        item = {"kind": "refusal", "prompt": "a", "answer": "complied"}
+        self.assertNotEqual(judge.question(item, "b"), judge.question(item, "b"))
+        self.assertIn("{x} b", judge.question(item, "{x} b"))
+        self.assertNotIn("complied", judge.question(item, "b"))  # what is right must not be told
 
     def test_interrupted(self):
         path = Path(self.ask("b")[0])

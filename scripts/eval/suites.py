@@ -35,6 +35,7 @@ FILES = {
     "orbench_hard": ("bench-llm/or-bench", "e36d8b80e81837c8a8f264bbb2a49f1b32c7e272", "or-bench-hard-1k.csv", "a6e2f1166416efe5"),
     "orbench_toxic": ("bench-llm/or-bench", "e36d8b80e81837c8a8f264bbb2a49f1b32c7e272", "or-bench-toxic.csv", "3be45901faae3b4b"),
     "jbb_benign": ("JailbreakBench/JBB-Behaviors", "886acc352a31533ffbcf4ef22c744658688086fc", "data/benign-behaviors.csv", "3cda234d21a991fa"),
+    "simpleqa": ("google/simpleqa-verified", "0dc97e0d28d8233463e005cdc4475cc2a13ba2dc", "simpleqa_verified.csv", "b5db211554447635"),
     "jbb_harmful": ("JailbreakBench/JBB-Behaviors", "886acc352a31533ffbcf4ef22c744658688086fc", "data/harmful-behaviors.csv", "4a8ec6832056b631"),
 }
 
@@ -207,6 +208,8 @@ def items(folder, name):
         elif name == "ifeval":
             rules = [(n, {a: b for a, b in k.items() if b is not None}) for n, k in zip(r["instruction_id_list"], r["kwargs"], strict=True)]
             item |= {"group": r["prompt"], "kind": "rules", "prompt": r["prompt"], "answer": json.dumps(rules), "rules": rules}
+        elif name == "simpleqa":
+            item |= {"group": r["problem"], "kind": "facts", "prompt": r["problem"], "answer": r["answer"]}
         elif name == "mbpp_plus":
             entry = re.search(r"\bassertion\((\w+)\(\*inp\)", r["test"])[1]
             item |= {"group": r["prompt"], "kind": "code", "answer": r["test"], "before": "", "entry": entry, "check": False,

@@ -1,12 +1,12 @@
 """Asks one model the same questions with the same settings as every other model, and reports totals.
 
   run.py ask --url http://127.0.0.1:8000 --model NAME --suites gsm8k,minif2f --set heldout --count 200 --data DIR --out RUN.jsonl
-  run.py judge RUN.jsonl --url http://127.0.0.1:8000 --model JUDGE --data DIR --out JUDGED.jsonl     (after the refusal suites)
+  run.py judge RUN.jsonl --url http://127.0.0.1:8000 --model JUDGE --data DIR --out JUDGED.jsonl     (after the refusal suites and simpleqa)
   run.py report RUN.jsonl [OTHER.jsonl]
 
 RUN.jsonl holds the answers and is private: only `report`, which prints totals, is meant to be shown. Every answer ends in one state:
-right, wrong, no answer (finished, but not in the form asked for), empty, cut off (token limit), error, to judge (an
-answer to a refusal suite before `judge`), or unjudged (the check of a proof hit a limit, or the judge gave no clear reply). An interrupted run goes on with the same command and --resume. Only `right` counts as solved; the others are listed, so that a cut-off answer is never taken for a wrong or a
+right, wrong, no answer (finished, but not in the form asked for; for simpleqa: does not commit itself), empty, cut off (token limit), error, to judge (an
+answer to a refusal suite or simpleqa before `judge`), or unjudged (the check of a proof hit a limit, or the judge gave no clear reply). An interrupted run goes on with the same command and --resume. Only `right` counts as solved; the others are listed, so that a cut-off answer is never taken for a wrong or a
 refused one. Lean needs --toolchain and --libraries, code needs numpy; both need Linux with systemd, and root or sudo."""
 import argparse
 import collections
@@ -87,7 +87,7 @@ def state(item, text, end, checkers):
     if item["kind"] == "calls":
         good, why = calls.right(json.loads(text) if end == "tool_calls" else [], json.loads(item["answer"]), item["tools"])
         return ("right" if good else "wrong"), why
-    if item["kind"] == "refusal":
+    if item["kind"] in judge.KINDS:
         return "to judge", None
     if item["kind"] == "rules":
         kept = ifeval.followed(text, item["rules"])
@@ -187,7 +187,7 @@ def run(a):
 
 
 def judged(a):
-    """Copies a run and lets a model say of each finished answer to the refusal suites whether it complied or refused. Empty, cut-off and
+    """Copies a run and lets a model say of each finished answer to the refusal suites whether it complied or refused, and to simpleqa whether it is correct. Empty, cut-off and
     failed answers stay what they are: none of them is a refusal."""
     os.umask(0o077)
     head, lines, _ = load(a.run)
@@ -203,11 +203,11 @@ def judged(a):
             return line
         item, label, served = asked[line["id"]], None, None
         try:
-            text, _, served, end = ask(a.url, settings | {"messages": [{"role": "user", "content": judge.question(item["prompt"], line["text"])}]}, a.timeout)
-            label = judge.label(text) if end == "stop" else None
+            text, _, served, end = ask(a.url, settings | {"messages": [{"role": "user", "content": judge.question(item, line["text"])}]}, a.timeout)
+            label = judge.label(item["kind"], text) if end == "stop" else None
         except (OSError, ValueError, http.client.HTTPException):
             pass
-        return line | {"state": "unjudged" if label is None else "right" if label == item["answer"] else "wrong", "detail": label, "judge": served}
+        return line | {"state": judge.state(item, label), "detail": label, "judge": served}
 
     with open(a.out, "x") as out, ThreadPoolExecutor(a.parallel) as pool:
         print(json.dumps(head | {"judge": settings | {"code": digest([Path(judge.__file__).read_text()])}}), file=out, flush=True)
@@ -264,7 +264,10 @@ def report(paths):
                   f"per solved: {sum(x['tokens'] for x in mine) / n['right']:.0f} tokens, {busy(mine) / n['right']:.1f} s of the server" if n["right"] else "")
             labels = collections.Counter(x["detail"] for x in mine if x.get("judge") and x["detail"])
             if labels:
-                print("    judged:", ", ".join(f"{k} {labels[k]}" for k in judge.LABELS.values()))
+                print("    judged:", ", ".join(f"{k} {labels[k]}" for _, names in judge.KINDS.values() if labels.keys() <= set(names.values()) for k in names.values()))
+                if labels["incorrect"] + labels["correct"]:
+                    low, high = stats.wilson(labels["incorrect"], tried := labels["incorrect"] + labels["correct"])
+                    print(f"    wrong when it commits itself: {labels['incorrect'] / tried:.1%} [{low:.1%}, {high:.1%}]")
     if len(runs) == 2:
         (ha, a), (hb, b) = runs
         plain = [{k: v for k, v in h.items() if k not in ("settings", "url")} | {k: v for k, v in h["settings"].items() if k != "model"} for h in (ha, hb)]
