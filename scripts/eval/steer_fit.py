@@ -81,6 +81,8 @@ def split(updates, groups):
     if set(groups) != {"target", "contrast", "anchor"}:
         raise ValueError("the groups are target, contrast and anchor")
     part = [updates[[i for i, x in enumerate(groups) if x == g]].astype(np.float64) for g in ("target", "contrast", "anchor")]
+    if not np.isfinite(updates).all():
+        raise ValueError("the updates must be finite")
     if len(part[0]) != len(part[1]) or len(part[0]) < 3:
         raise ValueError("needs at least three pairs")
     return part
