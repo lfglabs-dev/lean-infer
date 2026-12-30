@@ -92,11 +92,11 @@ def state(item, text, end, checkers):
     if item["kind"] == "rules":
         kept = ifeval.followed(text, item["rules"])
         return ("right" if all(kept) else "wrong"), f"{sum(kept)} of {len(kept)}"
-    if item["kind"] == "code":
+    if item["kind"] in ("code", "contest"):
         program = suites.program(text, item["entry"])
         if program is None:
             return "no answer", None
-        how = checkers["code"].check(item, program)
+        how = checkers[item["kind"]].check(item, program)
         return ("right" if how == "passed" else "wrong"), how
     if item["kind"] != "lean":
         verdict = suites.right(item, text)
@@ -134,6 +134,8 @@ def run(a):
         checkers["code"] = code_check.Runner()
         if not checkers["code"].ready():
             raise SystemExit("the code tests need numpy, installed system-wide")
+    if any(i["kind"] == "contest" for i in chosen):
+        checkers["contest"] = code_check.Contest()
     if any(i["kind"] == "turns" for i in chosen):
         checkers["turns"] = turns.Tools({m: suites.rows(a.data, "simulated/" + m) for m in ["long_context"] + [m for m, _, _ in suites.SIMULATED.values()]})
         if not checkers["turns"].ready():
@@ -147,7 +149,7 @@ def run(a):
             "suites": a.suites, "set": a.set, "count": a.count, "parallel": a.parallel, "timeout": a.timeout, "left out": len(chosen) - len(items),
             "ids": digest(i["id"] for i in items), "questions": digest(x for i in items for x in (i["prompt"], i["answer"])),
             "lean": [a.toolchain, a.libraries] if lean else None,
-            "code": digest((here / f).read_text() for f in ("run.py", "suites.py", "lean_check.py", "verdict.lean", "code_check.py", "sandbox.py", "ifeval.py", "calls.py", "turns.py", "replay.py")), "url": a.url}
+            "code": digest((here / f).read_text() for f in ("run.py", "suites.py", "lean_check.py", "verdict.lean", "code_check.py", "contest_run.py", "sandbox.py", "ifeval.py", "calls.py", "turns.py", "replay.py")), "url": a.url}
     done = 0
     if a.resume:
         old, lines, whole = load(a.out)
