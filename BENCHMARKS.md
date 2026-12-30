@@ -360,3 +360,10 @@ of a model's answers: that is only measured.
   compares two runs in pairs. Empty, cut-off, failed and unjudged answers are counted apart and never as solved. The
   answers go to a private file; the report prints totals only. It refuses unfinished runs and runs whose questions,
   settings or code differ. It cannot see the server's version or the load on the machine: record those separately.
+- [speed.py](scripts/eval/speed.py): speed of a running chat server of any engine, measured from outside: tokens per second of one
+  conversation and of several at once, time to the first piece of the answer, reading speed at given lengths, power of the graphics chip and
+  free memory. By default eight fixed prompts get answers of up to 1,024 tokens, three times. Two models that one server offers
+  take turns, which is how the cost of a steering table should be measured (`--models NAME,NAME --apart`). The interval given
+  for a comparison is over the prompts, so it does not cover differences between two starts of a server. On three prompts the rate
+  was within 1.2% of the one that linfer-serve reports itself. The power is that of the chip, not of the whole computer. Reading speed
+  includes the time to the first token, and its long prompts are random words. The script does not start while others use the chip, and notes if the chip was not quiet afterwards.
