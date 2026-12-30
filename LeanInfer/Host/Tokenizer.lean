@@ -1110,8 +1110,14 @@ private def parseJsonStringBodyGo : Nat → List Char → List Char → Option (
   | _ + 1, '\\' :: _ :: _, _ => none
   | fuel + 1, c :: rest, acc => parseJsonStringBodyGo fuel rest (c :: acc)
 
+/-- Steps that reading a string takes at most: its characters up to the closing quote, not the whole rest of the input. -/
+private def jsonStringSteps : List Char → Nat → Nat
+  | [], n | '\"' :: _, n => n + 1
+  | '\\' :: _ :: rest, n => jsonStringSteps rest (n + 2)
+  | _ :: rest, n => jsonStringSteps rest (n + 1)
+
 private def parseJsonStringBody (cs : List Char) (acc : List Char) : Option (String × List Char) :=
-  parseJsonStringBodyGo (cs.length + 1) cs acc
+  parseJsonStringBodyGo (jsonStringSteps cs 0) cs acc
 
 /-- Skip one arbitrary JSON value (`string`, `object`, `array`, `number`, `bool`, `null`) respecting quotes & escapes. -/
 private def skipJsonValue (input : List Char) : Option (List Char) := Id.run do
