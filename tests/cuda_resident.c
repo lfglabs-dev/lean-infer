@@ -28,9 +28,10 @@ static int m_out_async(void *d, Dev s, size_t n, void *q) { (void)s; (void)q; if
     return 0; }
 static Dev moved[4096][2]; static int nmoved;
 static int m_copy(Dev a, Dev b, size_t n, void *q) { (void)n; (void)q; moved[nmoved & 4095][0] = a; moved[nmoved++ & 4095][1] = b; return fail_copy; }
+static int tensor; /* launches of kernels that add in another order than those of a step of at most RSTEP rows */
 static int m_launch(void *f, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned g, unsigned h, void *s, void **p, void **x) {
-    (void)f; (void)a; (void)e; (void)g; (void)h; (void)s; (void)x;
-    CHECK(b && c && d && p); ++launches; return fail_launch;
+    (void)a; (void)e; (void)g; (void)h; (void)s; (void)x;
+    CHECK(b && c && d && p); ++launches; for (int i = 0; f && i < RK_COUNT; ++i) if (f == r->k[i]) tensor += i == RK_gemmtc8 || i == RK_gemmtc16 || i == RK_gemmtc32 || i == RK_exwtc7; return fail_launch;
 }
 static int m_sync(void *s) { (void)s; ++syncs; return 0; }
 static int m_begin(void *s, int mode) { (void)s; CHECK(mode == 2); ++captures; return 0; }
@@ -162,6 +163,14 @@ static void parallel(void) {
     CHECK(!pthread_join(w, NULL)); s_lock(&share); CHECK(!s_chats(&share) && !share.held); s_unlock(&share);
 }
 
+/* A shared step of more than RSTEP rows uses the kernels of a single chat's step; a chunk of a prompt need not. */
+static void order(void) {
+    fresh(); for (int i = 0; i < RK_COUNT; ++i) r->k[i] = r->k + i;
+    for (int l = 0; l < RLAYERS; ++l) { RLayer *y = r->l + l; RMat *m[] = { &y->qkv, &y->z, &y->da, &y->db, &y->out, &y->q, &y->k, &y->v, &y->o, &y->gate, &y->shg, &y->shu, &y->shd, &y->shw, &y->gu, &y->ex }; for (size_t i = 0; i < sizeof m / sizeof *m; ++i) *m[i] = (RMat){ .rows = 64, .bits = 7 }; }
+    tensor = 0; r->par = 1; for (int M = 1; M <= RCHATS; ++M) r_backbone(r, M, M, 0); CHECK(!tensor && !r->err[0]);
+    r->par = 0; r_backbone(r, RSTEP, RSTEP, 0); CHECK(!tensor); r_backbone(r, RSTEP + 1, 1, 0); CHECK(tensor > 2 * RLAYERS && !r->err[0]);
+}
+
 int main(void) {
     CHECK(!table(0) && !table(13)); for (int i = 1; i <= 15; ++i) CHECK(i == 13 || table(i)); /* 15: refused where 3 bits are not an option */
 
@@ -209,5 +218,5 @@ int main(void) {
     /* a driver error ends the session */
     fresh(); CHECK(!linfer_resident_prefill(r, p, 5, 0, next)); fail_launch = 700; t = 1; CHECK(linfer_resident_verify(r, &t, 1, next, NULL) == EIO && strstr(r->err, "700"));
     fail_launch = 0; CHECK(linfer_resident_prefill(r, p, 5, 0, next) == EIO);
-    parallel(); free(r->slot); free(r); puts("cuda resident host: ok"); return 0;
+    order(); parallel(); free(r->slot); free(r); puts("cuda resident host: ok"); return 0;
 }

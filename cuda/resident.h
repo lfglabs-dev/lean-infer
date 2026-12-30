@@ -665,7 +665,8 @@ static inline void r_launch(LinferResident *r, void *f, int gx, int gy, int th, 
 #define GEMM(M, seg, ...) do { RJob j_[] = { __VA_ARGS__ }; r_gemm(r, M, seg, sizeof j_ / sizeof *j_, j_); } while (0)
 static inline void r_gemm(LinferResident *r, int M, int seg, int n, const RJob *j) { // matrices that share activations
     RJobs J; memset(&J, 0, sizeof J); J.n = n; J.M = M;
-    int tc_ok = (M > RSTEP), omma_ok = (M >= 16 && !r->par && r->has_sm121a);
+    // The tensor cores add in another order. A shared step must give each chat the bits of its own step of at most RSTEP rows, so it does without them.
+    int tc_ok = (M > RSTEP && !r->par), omma_ok = (M >= 16 && !r->par && r->has_sm121a);
     for (int i = 0; i < n; ++i) {
         J.j[i] = j[i];
         J.first[i + 1] = J.first[i] + (j[i].m.rows + 63) / 64;
@@ -757,7 +758,7 @@ static inline void r_moe(LinferResident *r, const RLayer *y, int M, Dev hy, Dev 
         int rot_gu = r_is_rot(y->gu);
         r_launch(r, r->k_qfp4, 4, M, 64, (void *[]){ A(r->embp), I(RH), I(32), A(rot_gu ? 0 : r->qp4), A(rot_gu ? r->qr4 : 0) });
         r_launch(r, r->k_eomma, 2 * REI / 64, n, 128, (void *[]){ A(y->gu.w), SZ(gup), I(2 * REI), I(32), FL(y->gu.off), A(hits), A(rot_gu ? r->qr4 : r->qp4), I(0), A(r->exg) });
-    } else if (wide && eb == 7) {
+    } else if (wide && eb == 7 && !r->par) {
         r_launch(r, r->k[RK_exwtc7], 2 * REI / 64, n, 128, (void *[]){ A(y->gu.w), SZ(gup), I(2 * REI), I(32), FL(y->gu.off), A(hits), A(qex_in), I(0), A(r->exg) });
     } else {
         const int kgu = wide ? (eb == 2 ? RK_guw2 : eb == 7 ? RK_guw7 : RK_guw3) : (eb == 2 ? RK_gu2 : eb == 7 ? RK_gu7 : RK_gu3);
@@ -768,7 +769,7 @@ static inline void r_moe(LinferResident *r, const RLayer *y, int M, Dev hy, Dev 
         r_launch(r, r->k_eomma, RH / 64, n, 128, (void *[]){ A(y->ex.w), SZ(exp), I(RH), I(8), FL(y->ex.off), A(hits), A(r->qe4), I(1), A(r->exo) });
     } else {
         GO(swiglu, M * RTK, 1, 64, A(r->exg), A(r->exg + REI * 4), I(2 * REI), A(r->qe), I(r_is_rot(y->ex)));
-        if (wide && eb == 7) {
+        if (wide && eb == 7 && !r->par) {
             r_launch(r, r->k[RK_exwtc7], RH / 64, n, 128, (void *[]){ A(y->ex.w), SZ(exp), I(RH), I(8), FL(y->ex.off), A(hits), A(r->qe), I(1), A(r->exo) });
         } else {
             const int kex = wide ? (eb == 2 ? RK_exw2 : eb == 7 ? RK_exw7 : RK_exw3) : (eb == 2 ? RK_ex2 : eb == 7 ? RK_ex7 : RK_ex3);
