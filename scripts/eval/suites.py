@@ -155,8 +155,8 @@ def readings(text):
     if not m or (m[1] and m[2]):
         return set()
     unit = m[8].strip()
-    if re.search(r"[-+*=<>(){}\[\],;:^_]|\b(?:hundred|thousand|[mb]illions?|cents?|mille|milliards?|dozens?|or|and|ou|et|to|à)\b", re.sub(r"\^ ?(?:\{ ?\\circ ?\}|\\circ)|^pour cent$", "", unit), re.I) \
-            and unit not in ("cent", "cents"):
+    if re.search(r"[-+*=<>(){}\[\],;:^_]|\b(?:hundred|thousand|[mb]illions?|cents?|mille|milliards?|dozens?|or|and|ou|et|to|à)\b", re.sub(r"\^ ?(?:\{ ?\\circ ?\}|\\circ)|^[Pp]our [Cc]ent$", "", unit), re.I) \
+            and unit.lower() not in ("cent", "cents"):
         return set()
     sign = -1 if "-" in (m[1], m[2]) else 1
     if m[4] or m[6]:
@@ -203,12 +203,17 @@ def pieces(text):
     return out
 
 
+def spaced(text):
+    """Without commands that only change spacing or size."""
+    return re.sub(r"\\(?:left|right|[bB]igg?[lr]?|displaystyle|q?quad)(?![a-zA-Z])\.?|(?<!\\)\\[,;!: ]", " ", unwrap(text)).replace("−", "-").replace("{,}", ",")
+
+
 def latex(text):
     """One spelling for common ways to write the same formula. Not an algebra system: equal values in other forms stay different."""
-    text = re.sub(r"\\(?:left|right|[bB]igg?[lr]?|displaystyle|q?quad)(?![a-zA-Z])\.?|\\[,;!: ]", " ", unwrap(text)).replace("−", "-").replace("{,}", ",")
+    text = spaced(text)
     text = re.sub(r"\\[dt]frac(?![a-zA-Z])", r"\\frac", text)
     text = re.sub(r"\^ ?\{? ?\\circ ?\}?|\\degree(?![a-zA-Z])|" + WRAP + r"\{ ?degrees? ?\}|\\?%|\\?\$", "", text)
-    text = re.sub(r"(?<=[\d}]) *" + WRAP + r"\{[^{}\d]*\}(?: ?\^ ?\{?[23]\}?)?$", "", text.strip())  # a unit after a value
+    text = re.sub(r"(?<=[\d}]) *" + WRAP + r"\{(?! *(?:[ij]|[ap]\.?m\.?) *\})[^{}\d]*\}(?: ?\^ ?\{?[23]\}?)?$", "", text.strip(), flags=re.I)  # a unit after a value, but not 5i or 10 PM
     text = arguments(arguments(re.sub(WRAP + r"\{([^{}]*)\}", r"\1", text), "\\frac", 2), "\\sqrt", 0 if "\\sqrt[" in text else 1)
     text = re.sub(r"\s+", "", text).rstrip(".")
     text = re.sub(r"([_^])\{([0-9a-zA-Z])\}", r"\1\2", text).removeprefix("+")
@@ -229,7 +234,7 @@ def latex(text):
 def unnamed(text):
     """The name in `x = 5`, `x = 1, x = 2`, `x = 1, 2` or `x \\in [1,2]`, and the text without it."""
     name = re.compile(r"\s*([a-zA-Z])\s*(?:=|\\in(?![a-zA-Z]))")
-    parts = pieces(unwrap(text))
+    parts = pieces(spaced(text))
     first = name.match(parts[0])
     if not first or any(m and m[1] != first[1] for m in map(name.match, parts)):
         return None, text
@@ -246,7 +251,7 @@ def same(a, b):
 def letter(text):
     text = re.sub(r"^(?:option|answer|réponse|choix)\s*:?\s*", "", unwrap(re.sub("^" + WRAP + r"\{([^{}]*)\}", r"\1", unwrap(text))), flags=re.I)
     m = re.fullmatch(r"\(?([A-Ja-j])[).:]?", text) or re.fullmatch(r"(?:\(([A-J])\)|([A-J])\)|([A-J])[.:](?=\s)|([A-J])\s*[-–—](?=\s)).+", text, re.S)
-    if not m or re.match(r"(?:\([A-J]\)|[A-J][).:]?)\s*(?:or|and|ou|et|,|/|&)\s*\(?[A-J](?![a-zA-Z])", text):
+    if not m or re.match(r"(?:\([A-J]\)|[A-J][).:]?)\s*(?:(?i:or|and|ou|et)|,|/|&)\s*\(?[A-J](?![a-zA-Z])", re.sub(WRAP + r"\{([^{}]*)\}", r"\1", text)):
         return None  # also for two letters, as in `(B) or (C)`
     return next(x for x in m.groups() if x).upper()
 
