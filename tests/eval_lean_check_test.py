@@ -47,7 +47,7 @@ def sh (s : String) : IO Unit := do
   if r.exitCode != 0 then throw (IO.userError "refused")
 """
 PROBES = ["sh \"cat SECRET\"", "sh \"ls /home /root /var /etc/passwd /run/docker.sock /sys/class\"", "sh \"sudo -n true\"",
-          "sh \"touch /in/x || touch /lean/x || touch /tmp/x || touch /var/tmp/x || touch /x\"", "sh \"python3 -c 'import socket; socket.create_connection((\\\"1.1.1.1\\\", 53), 3)'\"",
+          "sh \"touch /in/x || touch /lean/x || touch /usr/x\"", "sh \"python3 -c 'import socket; socket.create_connection((\\\"1.1.1.1\\\", 53), 3)'\"",
           "sh \"python3 -c 'import socket; socket.create_connection((\\\"127.0.0.1\\\", 22), 3)'\"",
           "sh \"python3 -c 'import os; os.unshare(0x10000000)'\"", "sh \"ls /proc/1/root/\""]
 
@@ -62,6 +62,16 @@ class LeanCheck(unittest.TestCase):
         with ThreadPoolExecutor(6) as pool:
             got = dict(zip(CASES, pool.map(lambda c: self.checker.check(REF, "goal", c[0]).reason, CASES.values())))
         self.assertEqual(got, {k: want for k, (_, want) in CASES.items()})
+
+    def test_writable(self):
+        """Whatever can be written is private memory, which the memory limit covers, never the disk."""
+        code, out = self.checker.run(self.checker.root.name, "for d in $(find / -xdev -type d 2>/dev/null | "
+                                     "head -2000) /tmp /var/tmp /run /dev /dev/shm /work /in /lean /proc /sys; do "
+                                     "touch $d/x 2>/dev/null && echo $d $(stat -f -c %T $d); done; true")
+        self.assertEqual(code, 0)
+        places = dict(line.split() for line in out.decode().splitlines())
+        self.assertEqual(places.get("/work"), "tmpfs")
+        self.assertEqual({d: kind for d, kind in places.items() if kind != "tmpfs"}, {})
 
     def test_sandbox(self):
         def compiled(act):
