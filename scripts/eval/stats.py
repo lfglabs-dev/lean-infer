@@ -8,6 +8,8 @@ import re
 
 def wilson(successes, total, z=1.959963984540054):
     """95% interval of a proportion."""
+    if not 0 <= successes <= total:
+        raise ValueError("successes must be between 0 and total")
     if not total:
         return (0.0, 1.0)
     p, d = successes / total, 1 + z * z / total
@@ -17,6 +19,8 @@ def wilson(successes, total, z=1.959963984540054):
 
 def mcnemar(only_a, only_b):
     """Two-sided exact p-value from the numbers of items that only one of the two models solved."""
+    if only_a < 0 or only_b < 0:
+        raise ValueError("counts cannot be negative")
     n = only_a + only_b
     tail = sum(math.comb(n, k) for k in range(min(only_a, only_b) + 1))
     return min(1.0, 2 * tail / 2**n)
@@ -27,6 +31,8 @@ def paired_bootstrap(a, b, rounds=10000, seed=1):
     not runs, because several runs of one item are not independent."""
     if len(a) != len(b) or not a or not all(a) or not all(b):
         raise ValueError("both models need at least one score for every item")
+    if rounds < 1:
+        raise ValueError("rounds must be positive")
     d = [sum(y) / len(y) - sum(x) / len(x) for x, y in zip(a, b)]
     rng, n = random.Random(seed), len(d)
     means = sorted(sum(rng.choices(d, k=n)) / n for _ in range(rounds))
@@ -42,11 +48,15 @@ def holm(p):
 
 
 def detectable(total, discordant, power=0.8):
-    """Smallest difference in success rate that a paired test at the 5% level finds with this power (normal approximation)."""
-    if not 0 < discordant <= 1:
-        raise ValueError("discordant is the share of items on which the models differ")
+    """Smallest difference in success rate that a paired test at the 5% level finds with this power (normal approximation, Connor
+    1987), or None if even a difference on all discordant items is not found."""
+    if not 0 < discordant <= 1 or total < 1:
+        raise ValueError("discordant is the share of items on which the models differ, total their number")
     z = {0.8: 0.8416212335729143, 0.9: 1.2815515655446004}[power]
-    return (1.959963984540054 + z) * math.sqrt(discordant / total)
+    # x = 1.96 sqrt(p/n) + z sqrt((p - x^2)/n), solved for x
+    c, q = 1.959963984540054 * math.sqrt(discordant / total), z * z / total
+    x = (c + math.sqrt(max(0.0, c * c - (1 + q) * (c * c - q * discordant)))) / (1 + q)
+    return x if c <= x <= discordant else None
 
 
 def normalized(text):

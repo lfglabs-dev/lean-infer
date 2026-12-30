@@ -41,7 +41,19 @@ class Stats(unittest.TestCase):
         self.assertEqual(stats.holm([0.9, 0.8]), [1.0, 1.0])
 
     def test_detectable(self):
-        self.assertAlmostEqual(stats.detectable(200, 0.2), 2.8016 * math.sqrt(0.001), places=4)
+        for n, p in ((200, 0.2), (3000, 0.1), (60, 0.5)):
+            x = stats.detectable(n, p)
+            self.assertAlmostEqual(x, 1.959964 * math.sqrt(p / n) + 0.841621 * math.sqrt((p - x * x) / n), places=6)
+        self.assertIsNone(stats.detectable(20, 0.1))
+        rng, n, x, hits = random.Random(4), 300, stats.detectable(300, 0.3), 0
+        for _ in range(600):  # simulated power of the approximation's own test
+            draw = [rng.random() for _ in range(n)]
+            b, c = sum(u < (0.3 + x) / 2 for u in draw), sum((0.3 + x) / 2 <= u < 0.3 for u in draw)
+            hits += abs(b - c) > 1.959964 * math.sqrt(b + c)
+        self.assertAlmostEqual(hits / 600, 0.8, delta=0.05)
+        for bad in (lambda: stats.detectable(0, 0.2), lambda: stats.detectable(10, 0), lambda: stats.mcnemar(-1, 5),
+                    lambda: stats.wilson(5, 4), lambda: stats.wilson(-1, 4), lambda: stats.paired_bootstrap([[1]], [[1]], 0)):
+            self.assertRaises(ValueError, bad)
         self.assertLess(stats.detectable(3000, 0.2), 0.024)
 
     def test_split(self):

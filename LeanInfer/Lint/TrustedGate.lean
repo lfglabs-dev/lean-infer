@@ -339,7 +339,8 @@ def checkLeanHygiene (relPath content : String) : List String :=
   let badImports :=
     if trustedMeta then [] else
     imports.filterMap fun m =>
-      if m == "Lean" && standaloneCheckers.contains relPath then none
+      if standaloneCheckers.contains relPath then
+        if m == "Lean" then none else some s!"{relPath}: a stand-alone checker may import only `Lean`, not `{m}`"
       else if m.startsWith "LeanInfer" then
         if (m == "LeanInfer.Proofs.AuditCore" || m == "LeanInfer.Proofs.AxiomAudit" ||
             m.startsWith "LeanInfer.Audit." || m == "LeanInferProofs") &&

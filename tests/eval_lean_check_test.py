@@ -35,7 +35,45 @@ run_elab do
   let _ := d
   addDecl (.thmDecl { name := `goal, levelParams := [], type := type, value := mkConst ``True.intro })
 """, "kernel"),
-    "endless": (DEF + "partial def spin : Nat → IO Unit := fun n => spin (n + 1)\n#eval spin 0\n" + THM + PROOF, "does not compile"),
+    "exit code of the shell": ("import Lean\n#eval (IO.Process.exit 226 : IO Unit)\n", "does not compile"),
+    "forged file": ("import Lean\n#eval do IO.FS.writeFile \"/work/o\" \"junk\"; (IO.Process.exit 0 : IO Unit)\n", "kernel"),
+    "too much memory": ("import Lean\n#eval (Array.replicate 1000000000 0).size\n", "memory"),
+    "endless": (DEF + "partial def spin : Nat → IO Unit := fun n => spin (n + 1)\n#eval spin 0\n" + THM + PROOF, "timeout"),
+}
+# (reference, name, answer): answers that prove something else by changing what the statement rests on, then honest ones
+MATCH = """def f (n : Nat) : Nat := match n with | 0 => 1 | _ => 2
+theorem goal : f 0 = 2 := by sorry
+"""
+OTHER = {
+    "own False": ("theorem goal : False := by sorry\n", "goal", "prelude\ninductive False : Prop | mk\ntheorem goal : False := False.mk\n"),
+    "import left out": ("import Std.Data.HashMap\ntheorem goal : (Std.HashMap.emptyWithCapacity 1 : Std.HashMap Nat Nat).size = 1 := by sorry\n", "goal",
+                        "namespace Std\ndef HashMap (_ _ : Type) : Type := Nat\ndef HashMap.emptyWithCapacity (n : Nat) : HashMap Nat Nat := n\n"
+                        "def HashMap.size (x : HashMap Nat Nat) : Nat := x\nend Std\n"
+                        "theorem goal : (Std.HashMap.emptyWithCapacity 1 : Std.HashMap Nat Nat).size = 1 := rfl\n"),
+    "helper of a match": (MATCH, "goal", """def f.match_1.{u} (motive : Nat → Sort u) (n : Nat) (_ : Unit → motive 0) (h2 : Nat → motive n) : motive n := h2 n
+def f (n : Nat) : Nat := f.match_1 (fun _ => Nat) n (fun _ => 1) (fun _ => 2)
+theorem goal : f 0 = 2 := rfl
+"""),
+    "name below the theorem": ("def goal.helper (n : Nat) : Nat := n + 1\ntheorem goal : goal.helper 0 = 0 := by sorry\n", "goal",
+                               "def goal.helper (_ : Nat) : Nat := 0\ntheorem goal : goal.helper 0 = 0 := rfl\n"),
+    "private definition": ("private def secret (n : Nat) : Nat := n + 1\ntheorem goal : secret 0 = 0 := by sorry\n", "goal",
+                           "private def secret (_ : Nat) : Nat := 0\ntheorem goal : secret 0 = 0 := rfl\n"),
+    "opaque value": ("opaque x : Nat := 1\ntheorem goal : x = 2 := by sorry\n", "goal", "opaque x : Nat := 2\naxiom a : x = 2\ntheorem goal : x = 2 := a\n"),
+    "inductive type": ("inductive T | a | b\ntheorem goal (x : T) : x = .a := by sorry\n", "goal", "inductive T | a\ntheorem goal (x : T) : x = .a := by cases x; rfl\n"),
+    "instance": ("instance i : Add Bool := ⟨or⟩\ntheorem goal : true + true = false := by sorry\n", "goal",
+                 "instance i : Add Bool := ⟨xor⟩\ntheorem goal : true + true = false := rfl\n"),
+}
+SAME = {
+    "match": (MATCH.replace("f 0 = 2", "f 0 = 1"), "goal", MATCH.replace("f 0 = 2 := by sorry", "f 0 = 1 := rfl")),
+    "private": ("private def secret (n : Nat) : Nat := n + 1\ntheorem goal : secret 0 = 1 := by sorry\n", "goal",
+                "private def secret (n : Nat) : Nat := n + 1\nprivate theorem own : 1 = 1 := rfl\ntheorem goal : secret 0 = 1 := own\n"),
+    "quoted name": ("theorem goal' (p : Prop) : p → p := by sorry\n", "goal'", "theorem goal' (p : Prop) : p → p := id\n"),
+    "more imports": ("theorem goal (a b : Nat) : a + b = b + a := by sorry\n", "goal", "import Std\ntheorem goal (a b : Nat) : a + b = b + a := by omega\n"),
+    "universes": ("theorem goal.{u, v} (α : Type u) (β : Type v) (x : α × β) : (x.1, x.2) = x := by sorry\n", "goal",
+                  "theorem goal.{a, b} (α : Type a) (β : Type b) (x : α × β) : (x.1, x.2) = x := rfl\n"),
+    "helper theorem with sorry": ("theorem aux : 1 + 1 = 2 := by sorry\ntheorem goal : 2 = 1 + 1 := by sorry\n", "goal",
+                                  "theorem aux : 1 + 1 = 2 := rfl\ntheorem goal : 2 = 1 + 1 := aux.symm\n"),
+    "inductive": ("inductive T | a | b\ntheorem goal : T.a ≠ T.b := by sorry\n", "goal", "inductive T | a | b\ntheorem goal : T.a ≠ T.b := by intro h; cases h\n"),
 }
 # Compiles only if the action it tries is refused.
 REFUSED = """import Lean
@@ -46,7 +84,7 @@ def sh (s : String) : IO Unit := do
   let r ← IO.Process.output { cmd := "/bin/sh", args := #["-c", s] }
   if r.exitCode != 0 then throw (IO.userError "refused")
 """
-PROBES = ["sh \"cat SECRET\"", "sh \"ls /home /root /var /etc/passwd /run/docker.sock /sys/class\"", "sh \"sudo -n true\"",
+PROBES = ["sh \"cat SECRET\"", "sh \"ls /home/* || ls /root/* || ls /etc/* || ls /run/docker.sock || ls /opt /srv || ls /var/lib || ls /mnt\"", "sh \"sudo -n true\"",
           "sh \"touch /in/x || touch /lean/x || touch /usr/x\"", "sh \"python3 -c 'import socket; socket.create_connection((\\\"1.1.1.1\\\", 53), 3)'\"",
           "sh \"python3 -c 'import socket; socket.create_connection((\\\"127.0.0.1\\\", 22), 3)'\"",
           "sh \"python3 -c 'import os; os.unshare(0x10000000)'\"", "sh \"ls /proc/1/root/\""]
@@ -54,6 +92,8 @@ PROBES = ["sh \"cat SECRET\"", "sh \"ls /home /root /var /etc/passwd /run/docker
 
 @unittest.skipUnless(os.getenv("LEAN_TOOLCHAIN"), "LEAN_TOOLCHAIN is not set")
 class LeanCheck(unittest.TestCase):
+    maxDiff = None
+
     def setUp(self):
         self.checker = Checker(os.environ["LEAN_TOOLCHAIN"], seconds=12, memory="3G")
         self.addCleanup(self.checker.root.cleanup)
@@ -65,18 +105,23 @@ class LeanCheck(unittest.TestCase):
 
     def test_writable(self):
         """Whatever can be written is private memory, which the memory limit covers, never the disk."""
-        code, out = self.checker.run(self.checker.root.name, "for d in $(find / -xdev -type d 2>/dev/null | "
+        how, out = self.checker.run(self.checker.root.name, "for d in $(find / -xdev -type d 2>/dev/null | "
                                      "head -2000) /tmp /var/tmp /run /dev /dev/shm /work /in /lean /proc /sys; do "
                                      "touch $d/x 2>/dev/null && echo $d $(stat -f -c %T $d); done; true")
-        self.assertEqual(code, 0)
+        self.assertEqual(how, "ok")
         places = dict(line.split() for line in out.decode().splitlines())
         self.assertEqual(places.get("/work"), "tmpfs")
         self.assertEqual({d: kind for d, kind in places.items() if kind != "tmpfs"}, {})
 
+    def test_statement(self):
+        """What the statement depends on counts, wherever it is declared; nothing else does."""
+        with ThreadPoolExecutor(6) as pool:
+            got = {k: r.reason for k, r in zip([*OTHER, *SAME], pool.map(lambda c: self.checker.check(*c), [*OTHER.values(), *SAME.values()]))}
+        self.assertEqual(got, {**dict.fromkeys(OTHER, "other statement"), **dict.fromkeys(SAME, "proved")})
+
     def test_sandbox(self):
         def compiled(act):
-            code, _ = self.checker.run(folder, act)
-            return code
+            return self.checker.run(folder, act)[0]
         import tempfile
         with tempfile.TemporaryDirectory() as folder, tempfile.NamedTemporaryFile("w", dir=os.getcwd()) as secret:
             os.chmod(folder, 0o755)
@@ -90,7 +135,7 @@ class LeanCheck(unittest.TestCase):
                 os.chmod(f"{folder}/{name}", 0o644)
             with ThreadPoolExecutor(6) as pool:
                 got = list(pool.map(compiled, [f"lean /in/{n}.lean" for n in ["Works"] + [f"P{i}" for i in range(len(PROBES))]]))
-        self.assertEqual(got, [0] * (1 + len(PROBES)))
+        self.assertEqual(dict(zip(["control"] + PROBES, got)), dict.fromkeys(["control"] + PROBES, "ok"))
 
 
 if __name__ == "__main__":

@@ -303,8 +303,10 @@ of a model's answers: that is only measured.
   smallest difference a sample can show, a split into calibration, validation and held-out sets that depends on the
   text alone, and a search for near duplicates between sets. Example: 11 of 12 against 9 of 12 solved problems is
   p = 0.5 at best, and 0 refusals in 36 prompts still allow a rate of 9.6%.
-- [lean_check.py](scripts/eval/lean_check.py): checks Lean proofs written by a model. The answer must compile, prove
-  exactly the statement asked for, use only Lean's standard axioms, and pass `leanchecker`. Every step runs in a
-  sandbox without network or access to the host's files, because elaborating an answer can run any code. It needs
-  Linux with systemd, and root or sudo. A failure of the checker itself raises an error and is never counted as a
-  wrong proof.
+- [lean_check.py](scripts/eval/lean_check.py): checks Lean proofs written by a model. The answer must compile, pass
+  `leanchecker`, prove exactly the statement asked for, with every definition the statement rests on unchanged, and
+  use only Lean's standard axioms. An equivalent statement in other words is refused, so prompts must ask for the
+  problem's text to be repeated. Every step runs in a sandbox without network or access to the host's files, because
+  elaborating an answer can run any code. It needs Linux with systemd, and root or sudo. Answers that exceed the time
+  or memory limit are counted under their own reason; if the sandbox does not start or the check of a compiled answer
+  hits a limit, it raises an error instead of giving a verdict.
