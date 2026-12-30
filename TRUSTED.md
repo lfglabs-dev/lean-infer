@@ -239,12 +239,22 @@ using the scalar skeleton behind a mock provider in an isolated executable.
 
 - **Does:** Define the `#verify_lean_infer_axioms*` commands (`Lean.collectAxioms` over every
   `LeanInfer.*` constant) and the hand-listed theorem audit.
-- **Trusted:** They are the only modules allowed to `import Lean` or define `elab` commands, so they
+- **Trusted:** They are the only modules of the package allowed to `import Lean` or define `elab` commands, so they
   run arbitrary code at elaboration time; they are line- and FNV-locked here (lint fails if either is
   unlisted or stale). Every other Lean file is banned from elaboration-time code execution:
   `run_cmd`, `run_elab`, `run_meta`, `by_elab`, `elab`, `elab_rules`, `macro`, `macro_rules`,
   `syntax`, `initialize`, `builtin_initialize`, user simprocs, `runParserCategory`, `evalExpr`,
   `evalConst`, `addDecl`, `addAndCompile`.
+
+## Proof checker of the model evaluation
+
+`scripts/eval/verdict.lean`, 54 lines, fnv1a64=0x9a2a6aec3e1aba31
+
+- **Does:** Decide whether a compiled Lean file written by a model proves the statement it was asked for, with Lean's
+  standard axioms only. [`scripts/eval/lean_check.py`](scripts/eval/lean_check.py) runs it in a sandbox; `leanchecker`
+  checks the proof term.
+- **Trusted:** For evaluation results only. It is a stand-alone program outside the package: no module can import it and
+  nothing in the engine or its proofs depends on it. It may `import Lean`; every other ban of the lint applies to it.
 
 ## Axiom-audit scope
 

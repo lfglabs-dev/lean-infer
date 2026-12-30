@@ -1,13 +1,39 @@
 # `lean-infer`
 
-Formally verified bare-metal LLM inference compiler and runtime in Lean 4 (`v4.37.1`), built on [`Th0rgal/lean-sys`](https://github.com/Th0rgal/lean-sys) and [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native).
+`lean-infer` is a Lean 4 (`v4.37.1`) inference compiler and runtime for chat, vision, speech recognition, OCR, embeddings and reranking. It builds on [`Th0rgal/lean-sys`](https://github.com/Th0rgal/lean-sys) and [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native). Lean proofs cover specific layout, scheduling and arithmetic contracts, not end-to-end model accuracy or hardware performance.
+
+## Which models can I run?
+
+The following `linfer-serve` paths have been exercised on a single NVIDIA DGX Spark (GB10, `sm_121a`). Each needs a **model-specific packed artifact**. A matching architecture name alone does not make an arbitrary Hugging Face checkpoint or GGUF file loadable.
+
+| Model | Architecture and features | Server inputs | HTTP POST routes |
+| --- | --- | --- | --- |
+| [Qwen4-35B-A3B](LeanInfer/Models/Qwen4.lean), including Heretic-v3 | Gated DeltaNet + sparse attention, routed MoE, 20B Engram, MTP or [DFlash 2](scripts/pack_dflash2.py), optional [vision encoder](scripts/pack_qwen4_vit.py) | `--model` (`.linfer`), `--engram`, `--tokenizer` | `/v1/chat/completions` |
+| [Mistral 5 Nano / NemoChonk 95B-A7B Preview](SPEC_CARDS/MISTRAL5_NANO.md) | Gated Delta Product, sparse multi-query attention, latent MoE, Pixtral vision, MTP, optional reversible activation steering | `LINFER_RESIDENT=cuda`, `--model` ([`.lmn5`](scripts/pack_mistral5_nano.py)), `--tokenizer` (Tekken); no Engram shard | `/v1/chat/completions` |
+| [Cohere Transcribe 2.0](LeanInfer/Models/CohereAsr.lean) | Speech recognition with CTC word timestamps | `--asr-model` ([`.lcas`](scripts/pack_cohere_asr.py)) | `/v1/audio/transcriptions` |
+| [LightOnOCR-3-4B](LeanInfer/Models/LightOnOcr3.lean) | Qwen3.5-VL document recognition with optional hot-swappable LoRA | `--ocr-model` ([`.locr`](scripts/pack_lighton_ocr3.py)), `--vit-model`, optional `--lora-adapter` | `/v1/ocr`, `/v1/lora/reload` |
+| [Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B-seq-cls](LeanInfer/Models/Qwen3EmbedRerank.lean) | Shared embedding and sequence-classification service | `--tei-model` ([`.ltei`](scripts/pack_qwen3_tei.py)) | `/v1/embeddings`, `/embed`, `/rerank` |
+
+See the [CLI options](LeanInfer/Host/ServeCli.lean) and [HTTP handlers](LeanInfer/Host/Serve.lean) for request formats. `GET /health` checks server availability; test the relevant task route to validate inference.
+
+**Architecture declarations vs. serving.** The [registry](LeanInfer/Models/Registry.lean) also describes Qwen3-8B, Llama 3 8B, Llama 4 Scout, DeepSeek-V3 and Gemma 3 4B for graph validation and planning. These entries do not imply end-to-end serving support. See [packing policies](docs/MODEL_REGISTRY.md).
+
+**Other targets.** The CPU reference kernels, [Qwen4 Vulkan backend](SPEC_CARDS/VULKAN_RESIDENT.md) and [Hexagon expert offload](SPEC_CARDS/CDSP_EXPERTS.md) have different coverage. The CUDA table is not a mobile compatibility list. Metal is a target profile, not a complete inference backend.
+
+## Single DGX Spark measurements
+
+Lowest and highest result of two (Qwen4) and three (Mistral) runs on one GB10 with speculative decoding, each with four prompts of 256 generated tokens. Decode counts generated tokens; prefill counts input tokens. Eight-request throughput is **aggregate**, not per request. Models were measured separately.
+
+| Configuration | Single-request decode (tok/s) | 8 concurrent (tok/s) | 2,048-token prefill (tok/s) | Resident memory delta (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4 Heretic-v3, NVFP4 + DFlash 2 | 116-119 | 214-221 | 1,024-1,031 | 42 |
+| Mistral 5 Nano, [MXFP4 hybrid](scripts/pack_mistral5_nano_mxfp4_hybrid.py) + one MTP draft | 56-61 | 141-145 | 1,637-1,648 | 61 |
+
+These are example measurements, not guaranteed rates. Prompt mix and speculative acceptance affect throughput. The Mistral run did not isolate the cost of activation steering. See [benchmark guidance](BENCHMARKS.md).
+
+## Compiler and runtime architecture
 
 `lean-infer` separates **declarative model plugins** (`LeanInfer/Models/*`, e.g., `Qwen4-35B-A3B + 20B Engram + blk.40 MTP`) from **opt-in hardware backend targets** (`LeanInferHexagon`, `LeanInferCpu`, `LeanInferMetal`, `LeanInferCuda`), statically proving on-chip SRAM/VTCM ping-pong DMA disjointness, 32-bit CDSP `< 2 GiB` (`1920 MiB`, signed-`i32`-safe) FastRPC VA bank bounds, zero-straddle 4 KB UFS `O_DIRECT` flash-page lookups, and zero-allocation freestanding CDSP `LLVMAst` codegen (`0 sorryAx`, `0 native_decide`, zero Rust, line + FNV-1a-64 content-locked minimal C TCB in [`TRUSTED.md`](TRUSTED.md)).
-
-The [model registry and packing policies](docs/MODEL_REGISTRY.md) cover Qwen3/4,
-Llama-3/4, DeepSeek-V3, and Gemma-3, with canonical super-tile layout plans and
-Hessian-driven per-layer precision allocation. Their structural, conservation,
-and budget contracts are checked by the kernel.
 
 Full-model quality and folded-device performance require separate receipts. See [the roadmap](ROADMAP.md) and [the transport Spec Card](SPEC_CARDS/CDSP_TRANSPORT.md).
 
@@ -16,7 +42,7 @@ Full-model quality and folded-device performance require separate receipts. See 
 1. **Hardware profile.** Add a `TargetProfile` in [Targets](LeanInfer/Targets/TargetProfile.lean). Specify the pointer width, SRAM size, guard bands, bank and pinned-memory limits, page alignment and LLVM layout. Check the planner against the new limits. Keep device detection out of the model.
 2. **Model.** Declare dimensions and graph operations under [Models](LeanInfer/Models/). Follow Qwen4 for the tensor and layer layout. Supply a packing plan, tokenizer and runtime implementation for new operations, then compare against a CPU reference. A declaration alone does not provide inference kernels.
 3. **Backend.** Implement lowering in a separate opt-in Lake target. Reuse the IR and planners, and keep hardware calls in small leaf shims. Hexagon uses [the closed ABI](c/linfer_abi.h). Add proof obligations, a human-readable Spec Card and an audit root for new execution paths. Register each trusted source in [TRUSTED.md](TRUSTED.md) with its line count and FNV-1a-64 digest. Run `linfer lint`.
-4. **Host.** Linux and Android use `O_DIRECT`. macOS and iOS request `F_NOCACHE` on each descriptor. A failed request closes the descriptor. Verify cache behavior on the target filesystem. Metal remains a target profile. The optional Linux CUDA build dispatches [quantized bank projections](SPEC_CARDS/CUDA_PROJECTION.md) and can batch [resident routed expert projections](SPEC_CARDS/CUDA_MOE.md). For Qwen4-35B-A3B it can also run [the whole model on the GPU](SPEC_CARDS/CUDA_RESIDENT.md). GPU hardware validation is pending.
+4. **Host.** Linux and Android use `O_DIRECT`. macOS and iOS request `F_NOCACHE` on each descriptor. A failed request closes the descriptor. Verify cache behavior on the target filesystem. Metal remains a target profile. The optional Linux CUDA build dispatches [quantized bank projections](SPEC_CARDS/CUDA_PROJECTION.md) and can batch [resident routed expert projections](SPEC_CARDS/CUDA_MOE.md). For Qwen4-35B-A3B it can also run [the whole model on the GPU](SPEC_CARDS/CUDA_RESIDENT.md). The measurements above apply to GB10 only.
 
 ### CDSP deployment
 
@@ -42,7 +68,7 @@ For packs with dense weights in several banks, try `--page-expert-banks --preloa
 
 | Target | Default | Purpose |
 | :--- | :---: | :--- |
-| `LeanInfer` & `linfer` | **Yes** (`@[default_target]`) | Clean inference IR (`BlockGraph`), declarative model registry (Qwen3/4, Llama, DeepSeek, Gemma), static SRAM/VA-bank/`O_DIRECT` planner, plain Lean 4 contracts (`Spec.lean`), and `TRUSTED.md` linter (`0 import Lean`). |
+| `LeanInfer` & `linfer` | **Yes** (`@[default_target]`) | Clean inference IR (`BlockGraph`), [declarative model registry](LeanInfer/Models/Registry.lean), static SRAM/VA-bank/`O_DIRECT` planner, plain Lean 4 contracts (`Spec.lean`), and `TRUSTED.md` linter (`0 import Lean`). |
 | `LeanInferHexagon` | Opt-in | Qualcomm Hexagon CDSP (`v79` / `v81`) freestanding `hexagon-unknown-none-elf` `LLVMAst` emitter and admission gate. |
 | `LeanInferCpu` | Opt-in | Executable ARM64 / host CPU reference kernels (RMSNorm, Walsh-Hadamard `FWHT`, quantized tile GEMM, DeltaNet, QSA) for differential validation. |
 | `LeanInferMetal` | Opt-in | Apple Silicon Metal 3.0 backend plugin profile. |

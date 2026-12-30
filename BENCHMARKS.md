@@ -292,3 +292,19 @@ layers and possibly cache warmup. Host elapsed time includes waiting,
 scheduling and nested profiler overhead. This profile cannot identify a
 CPU, GPU or DSP kernel, nor establish exclusive compute time or speedup.
 The [spec card](SPEC_CARDS/OP_PROFILE.md) describes the bounds and checks.
+
+# Model quality comparisons
+
+[scripts/eval](scripts/eval) holds the parts of a paired comparison of models that must not be wrong. They contain no
+prompts and no model output. Formal proofs in this repository cover layouts, schedules and arithmetic, never the quality
+of a model's answers: that is only measured.
+
+- [stats.py](scripts/eval/stats.py): exact McNemar test, Wilson and paired bootstrap intervals, Holm correction, the
+  smallest difference a sample can show, a split into calibration, validation and held-out sets that depends on the
+  text alone, and a search for near duplicates between sets. Example: 11 of 12 against 9 of 12 solved problems is
+  p = 0.5 at best, and 0 refusals in 36 prompts still allow a rate of 9.6%.
+- [lean_check.py](scripts/eval/lean_check.py): checks Lean proofs written by a model. The answer must compile, prove
+  exactly the statement asked for, use only Lean's standard axioms, and pass `leanchecker`. Every step runs in a
+  sandbox without network or access to the host's files, because elaborating an answer can run any code. It needs
+  Linux with systemd, and root or sudo. A failure of the checker itself raises an error and is never counted as a
+  wrong proof.

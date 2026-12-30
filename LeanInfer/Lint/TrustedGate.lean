@@ -281,6 +281,10 @@ def externalPackageDir (m : String) : Option String :=
 def auditElabModules : List String :=
   ["LeanInfer/Proofs/AuditCore.lean", "LeanInfer/Proofs/AxiomAudit.lean"]
 
+/-- Stand-alone programs outside the package that inspect compiled Lean files, so they may `import Lean` and nothing else.
+    No module can import them, every other ban applies to them, and they must be line- and FNV-locked in `TRUSTED.md`. -/
+def standaloneCheckers : List String := ["scripts/eval/verdict.lean"]
+
 /-- Check one `.lean` source file for forbidden axioms, FFI smuggling, `#eval`, `unsafe`, and `sorry`.
     `extern` is allowed only in `ffiBindingModule` (checked separately by `checkFfiBindings`), and
     `elab` only in `auditElabModules`; all other metaprogramming that runs code at elaboration time
@@ -335,7 +339,8 @@ def checkLeanHygiene (relPath content : String) : List String :=
   let badImports :=
     if trustedMeta then [] else
     imports.filterMap fun m =>
-      if m.startsWith "LeanInfer" then
+      if m == "Lean" && standaloneCheckers.contains relPath then none
+      else if m.startsWith "LeanInfer" then
         if (m == "LeanInfer.Proofs.AuditCore" || m == "LeanInfer.Proofs.AxiomAudit" ||
             m.startsWith "LeanInfer.Audit." || m == "LeanInferProofs") &&
             !auditRootFiles.contains relPath then
@@ -544,6 +549,9 @@ def runLintGates (repoRoot : System.FilePath := ".") : IO (List String) := do
   for m in auditElabModules do
     if !(manifest.any (·.relPath == m)) then
       errors := errors ++ [s!"{m}: axiom-audit module must be locked in TRUSTED.md"]
+  for f in standaloneCheckers do
+    if !(manifest.any (·.relPath == f)) then
+      errors := errors ++ [s!"{f}: stand-alone checker must be locked in TRUSTED.md"]
   if !(manifest.any (·.relPath == ffiBindingModule)) then
     errors := errors ++ [s!"{ffiBindingModule}: FFI binding module must be locked in TRUSTED.md"]
   if (← (repoRoot / ffiBindingModule).pathExists) && (← (repoRoot / ffiShimFile).pathExists) then
