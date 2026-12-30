@@ -53,7 +53,8 @@ class Stats(unittest.TestCase):
         self.assertAlmostEqual(hits / 600, 0.8, delta=0.05)
         for bad in (lambda: stats.detectable(0, 0.2), lambda: stats.detectable(10, 0), lambda: stats.mcnemar(-1, 5),
                     lambda: stats.wilson(5, 4), lambda: stats.wilson(-1, 4), lambda: stats.paired_bootstrap([[1]], [[1]], 0),
-                    lambda: stats.wilson(1, 2, -1.96), lambda: stats.holm([math.nan, 0.01]), lambda: stats.holm([-0.1]), lambda: stats.holm([1.1]),
+                    lambda: stats.wilson(1, 2, -1.96), lambda: stats.wilson(1, 2, math.inf), lambda: stats.wilson(1, math.inf),
+                    lambda: stats.detectable(300, 0.3, 0.2), lambda: stats.near_duplicates([], [], math.nan), lambda: stats.holm([math.nan, 0.01]), lambda: stats.holm([-0.1]), lambda: stats.holm([1.1]),
                     lambda: stats.detectable(math.nan, 0.2), lambda: stats.detectable(100, 0.2, 1), lambda: stats.split("a", 0.8, 0.8),
                     lambda: stats.split("a", math.nan), lambda: stats.near_duplicates([], [], 0)):
             self.assertRaises(ValueError, bad)

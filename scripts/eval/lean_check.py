@@ -2,10 +2,10 @@
 a transient systemd unit with a throwaway user, no network, no view of the host's files, and limits on time, memory and processes. The hardware listing in /sys stays readable.
 Needs Linux with systemd, and root or sudo.
 
-A proof counts if (1) the answer compiles, (2) verdict.lean finds the asked statement, with everything it depends on,
-unchanged and only the standard axioms, and (3) leanchecker replays every declaration of it through the kernel. The steps share nothing but
-the compiled file, which counts as untrusted data; a file made to corrupt the memory of the Lean process that reads it is not ruled
-out. The answer must be a whole file that repeats the imports, definitions and
+A proof counts if the answer compiles, and verdict.lean, in a second sandbox, sends every declaration of the compiled file through the
+kernel again and finds in the result the asked statement, with everything it depends on, unchanged and resting on the standard
+axioms only. The steps share nothing but the compiled file, which counts as untrusted data; a file made to corrupt the memory of the
+process that reads it is not ruled out. The answer must be a whole file that repeats the imports, definitions and
 statement of the problem: an equivalent statement in other words is refused."""
 import os
 import re
@@ -18,14 +18,15 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LIMIT = 256 << 20  # bytes of a compiled answer
-REFUSALS = {b"no: uses the axiom": "axiom", b"no: uses the module system": "module system", b"no: cannot be loaded": "unreadable"}
+REFUSALS = {b"no: uses the axiom": "axiom", b"no: uses the module system": "module system", b"no: cannot be loaded": "unreadable",
+            b"no: the kernel refuses it": "kernel"}
+UNJUDGED = ("module system", "check timeout", "check memory", "check crash")
 
 
 @dataclass(frozen=True)
 class Result:
-    """`reason` is one of: proved, empty, does not compile, timeout, memory, crash, too large, unreadable, kernel, check crash, axiom,
-    module system, other statement. Two of them do not say that the proof is wrong: `check crash` (a forged file, or a proof too
-    deep for the stack) and `module system` (files with the `module` header are not judged).
+    """`reason` is one of: proved, empty, does not compile, timeout, memory, crash (these three while compiling), too large,
+    unreadable, kernel, axiom, other statement, or one of UNJUDGED: then the proof may be right, but it was not checked to the end.
     It never contains text of the model or the compiler."""
     proved: bool
     reason: str
@@ -55,11 +56,11 @@ class Checker:
         if how != "ok" or not self.verdict:
             raise RuntimeError("verdict.lean cannot be built")
 
-    def run(self, folder, script, search=True):
-        """Runs a shell command with `folder` as read-only /in, which Lean finds modules in if `search`, and an empty /work. Returns how it ended (ok, failed, timeout,
+    def run(self, folder, script):
+        """Runs a shell command with `folder` as read-only /in, and an empty /work. Returns how it ended (ok, failed, timeout,
         memory, crash) and its output. How it ended comes from systemd, where the command cannot change it."""
         binds = [f"{self.toolchain}:/lean", f"{folder}:/in"] + [f"{p}:/lib{i}" for i, p in enumerate(self.libraries)]
-        path = ":".join(["/in"] * search + [f"/lib{i}" for i in range(len(self.libraries))])
+        path = ":".join(f"/lib{i}" for i in range(len(self.libraries)))
         props = ["DynamicUser=yes", "InaccessiblePaths=/tmp /var/tmp", "PrivateNetwork=yes", "PrivateDevices=yes", "PrivateIPC=yes",
                  "PrivateMounts=yes", "ProtectSystem=strict", "ProtectProc=invisible", "ProcSubset=pid", "ProtectKernelTunables=yes",
                  "ProtectControlGroups=yes", "RestrictNamespaces=yes", "RestrictAddressFamilies=AF_UNIX", "RestrictSUIDSGID=yes",
@@ -69,15 +70,15 @@ class Checker:
                  f"RootDirectory={self.root.name}", "MountAPIVFS=yes", "TemporaryFileSystem=/work:size=512M,mode=1777",
                  "WorkingDirectory=/work", "BindReadOnlyPaths=/usr /lib -/lib64 /bin " + " ".join(binds)]
         unit = f"lean-check-{secrets.token_hex(8)}.service"
-        command = self.sudo + ["systemd-run", "--quiet", "--wait", "--pipe", f"--unit={unit}", "--service-type=exec"]
+        command = self.sudo + ["systemd-run", "--quiet", "--wait", "--pipe", "--expand-environment=no", f"--unit={unit}", "--service-type=exec"]
         for p in props:
             command += ["-p", p]
         for name, value in (("PATH", "/lean/bin:/usr/bin:/bin"), ("LEAN_PATH", path), ("HOME", "/work"), ("TMPDIR", "/work"), ("LEAN_NUM_THREADS", "2")):
             command.append(f"--setenv={name}={value}")
         with tempfile.TemporaryFile() as out:
-            # 3 is the only exit code of a command that ran and failed; systemd uses others when it cannot start one
-            code = subprocess.run(command + ["/bin/sh", "-c", f"{{ {script}\n}} || exit 3"], stdin=subprocess.DEVNULL, stdout=out,
-                                  stderr=subprocess.DEVNULL).returncode
+            # 3 and 4 are the only exit codes of a command that ran and failed; systemd uses others when it cannot start one
+            shell = f"({script}\n)\ns=$?; [ $s = 0 ] && exit 0; [ $s -gt 128 ] && [ $s -le 192 ] && exit 4; exit 3"
+            code = subprocess.run(command + ["/bin/sh", "-c", shell], stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL).returncode
             out.seek(0)
             data = out.read(LIMIT + 1)
         if code == 0:
@@ -88,6 +89,8 @@ class Checker:
         result = state.get("Result")
         if result == "exit-code" and state.get("ExecMainStatus") == "3":
             return "failed", data
+        if result == "exit-code" and state.get("ExecMainStatus") == "4":  # a process of the command died from a signal
+            return "crash", data
         how = {"timeout": "timeout", "oom-kill": "memory", "signal": "crash", "core-dump": "crash"}.get(result)
         if how is None:
             raise RuntimeError(f"the sandbox did not start (code {code}, {result}, {state.get('ExecMainStatus')})")
@@ -108,7 +111,7 @@ class Checker:
 
     def check(self, reference, name, answer):
         """`reference`: the whole Lean file of the problem with `sorry` as proof of the theorem `name`. `answer`: the model's file.
-        Raises RuntimeError if the check itself breaks down or reaches a limit: that says nothing about the proof."""
+        Raises RuntimeError if the sandbox or the verdict program does not work; no answer should be able to cause that."""
         if not re.fullmatch(r"[^\W\d][\w.'!?₀-₉]*", name):
             raise ValueError("unusual theorem name")
         with tempfile.TemporaryDirectory() as ref, tempfile.TemporaryDirectory() as tmp:
@@ -121,14 +124,11 @@ class Checker:
                 return Result(False, how)
             put(tmp, "Ref.olean", Path(ref, "Answer.olean").read_bytes())
             put(tmp, "verdict", self.verdict, 0o755)
-            # The verdict comes first: it does not follow the imports of a file that imports itself, leanchecker does, without end.
-            how, out = self.run(tmp, f"/in/verdict /in/Ref.olean /in/Answer.olean {shlex.quote(name)}", search=False)
+            how, out = self.run(tmp, f"/in/verdict /in/Ref.olean /in/Answer.olean {shlex.quote(name)}")
+            if how in ("timeout", "memory", "crash"):
+                return Result(False, f"check {how}")
+            if how == "ok" and out.strip() == b"ok":
+                return Result(True, "proved")
             if how == "ok" and out.startswith(b"no: "):
                 return Result(False, next((reason for start, reason in REFUSALS.items() if out.startswith(start)), "other statement"))
-            if how == "ok" and out.strip() == b"ok":
-                how, _ = self.run(tmp, "leanchecker Answer")
-                if how in ("ok", "failed"):
-                    return Result(how == "ok", "proved" if how == "ok" else "kernel")
-            if how == "crash":
-                return Result(False, "check crash")
             raise RuntimeError(f"the check ended with: {how}")

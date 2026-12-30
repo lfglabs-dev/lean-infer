@@ -3,7 +3,7 @@ import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from eval.lean_check import Checker
+from eval.lean_check import UNJUDGED, Checker
 
 REF = """def double (n : Nat) : Nat := n + n
 theorem goal (n : Nat) (h : 0 < n) : n < double n := by sorry
@@ -60,9 +60,24 @@ FALSE = "theorem goal : False := by sorry\n"
 FORGED = {
     "two names swapped": ("constNames := (m.constNames.set! (at' `goal) `cheat).set! (at' `cheat) `goal", "other statement"),
     "search tree left as it was": ("constants := m.constants.set! (at' `goal) (lie (mkApp2 (mkConst ``sorryAx [0]) (mkConst ``False) (mkConst ``true)))", "axiom"),
-    "listed twice": ("constNames := m.constNames.push `goal, constants := m.constants.push (lie (mkConst `cheat))", "other statement"),
+    "listed twice": ("constNames := m.constNames.push `goal, constants := m.constants.push (lie (mkConst `cheat))", "axiom"),
     "imports itself": ("imports := m.imports.push { module := `Answer }, constNames := #[`goal], constants := #[lie (mkConst `cheat)]", "unreadable"),
 }
+# leanchecker adds `P` to the kernel as an empty type, because `FakeI` lists it, though the file shows the definition of the problem
+FAKE = ("def P : Prop := True\ntheorem goal : ¬ P := by sorry\n", "goal", """import Lean
+mutual
+inductive FakeI : Prop
+inductive P : Prop
+end
+theorem goal : ¬ P := fun h => P.rec (motive_1 := fun _ => False) (motive_2 := fun _ => False) h
+open Lean in
+#eval show MetaM Unit from do
+  writeModule (← getEnv) "/work/base"
+  let (m, _) ← readModuleData "/work/base"
+  let p := ConstantInfo.defnInfo { name := `P, levelParams := [], type := mkSort 0, value := mkConst ``True, hints := .abbrev, safety := .safe }
+  saveModuleData "/work/o" `Answer { m with constants := m.constants.set! (m.constNames.idxOf `P) p }
+  IO.Process.exit 0
+""")
 # (reference, name, answer): answers that prove something else by changing what the statement rests on, then honest ones
 MATCH = """def f (n : Nat) : Nat := match n with | 0 => 1 | _ => 2
 theorem goal : f 0 = 2 := by sorry
@@ -137,21 +152,24 @@ class LeanCheck(unittest.TestCase):
         self.assertEqual({d: kind for d, kind in places.items() if kind != "tmpfs"}, {})
 
     def test_forged(self):
-        """What leanchecker replays and what the verdict reads are the same constants, whatever the file says elsewhere."""
-        with ThreadPoolExecutor(4) as pool:
-            got = dict(zip(FORGED, pool.map(lambda f: self.checker.check(FALSE, "goal", FORGE.replace("FIELDS", f[0])), FORGED.values())))
-        self.assertEqual({k: r.reason for k, r in got.items()}, {k: reason for k, (_, reason) in FORGED.items()})
+        """Only what the kernel accepted counts, whatever the file says."""
+        cases = {**{k: (FALSE, "goal", FORGE.replace("FIELDS", f)) for k, (f, _) in FORGED.items()}, "false member of a type": FAKE}
+        with ThreadPoolExecutor(5) as pool:
+            got = dict(zip(cases, pool.map(lambda c: self.checker.check(*c).reason, cases.values())))
+        self.assertEqual(got, {**{k: reason for k, (_, reason) in FORGED.items()}, "false member of a type": "other statement"})
 
-    def test_limits(self):
-        """A limit reached by the check raises; it is no statement about the proof. A crash has its own reason."""
+    def test_ends(self):
+        """How a command ends is seen even behind the shell, and a limit or crash of the check has its own reason."""
+        ends = {"true": "ok", "false": "failed", "exit 226": "failed", "sh -c 'kill -SEGV $$'": "crash", "kill -SEGV $$": "crash", "sh -c 'kill -ABRT $$' && true": "crash"}
+        with ThreadPoolExecutor(6) as pool:
+            self.assertEqual(dict(zip(ends, pool.map(lambda s: self.checker.run(self.checker.root.name, s)[0], ends))), ends)
         real = self.checker.run
-        for step, how, want in (("leanchecker", "timeout", None), ("leanchecker", "memory", None), ("/in/verdict", "timeout", None),
-                                ("/in/verdict", "failed", None), ("leanchecker", "crash", "check crash"), ("/in/verdict", "crash", "check crash"), ("leanchecker", "failed", "kernel")):
-            self.checker.run = lambda f, s, **k: (how, b"") if s.startswith(step) else real(f, s, **k)
-            if want:
-                self.assertEqual(self.checker.check(REF, "goal", DEF + THM + PROOF).reason, want)
-            else:
+        for how in ("timeout", "memory", "crash", "failed"):
+            self.checker.run = lambda f, s: (how, b"") if s.startswith("/in/verdict") else real(f, s)
+            if how == "failed":
                 self.assertRaises(RuntimeError, self.checker.check, REF, "goal", DEF + THM + PROOF)
+            else:
+                self.assertIn(self.checker.check(REF, "goal", DEF + THM + PROOF).reason, UNJUDGED)
 
     def test_statement(self):
         """What the statement depends on counts, wherever it is declared; nothing else does."""

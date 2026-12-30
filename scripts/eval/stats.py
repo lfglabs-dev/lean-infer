@@ -9,7 +9,7 @@ import statistics
 
 def wilson(successes, total, z=1.959963984540054):
     """95% interval of a proportion."""
-    if not 0 <= successes <= total or not z > 0:
+    if not 0 <= successes <= total or not 0 < z < math.inf or total == math.inf:
         raise ValueError("successes must be between 0 and total, z positive")
     if not total:
         return (0.0, 1.0)
@@ -53,8 +53,8 @@ def holm(p):
 def detectable(total, discordant, power=0.8):
     """Smallest difference in success rate that a paired test at the 5% level finds with this power (normal approximation, Connor
     1987), or None if even a difference on all discordant items is not found."""
-    if not 0 < discordant <= 1 or not 1 <= total < math.inf or not 0 < power < 1:
-        raise ValueError("discordant is the share of items on which the models differ, total their number")
+    if not 0 < discordant <= 1 or not 1 <= total < math.inf or not 0.5 <= power < 1:
+        raise ValueError("discordant is the share of items on which the models differ, total their number, power at least 0.5")
     z = statistics.NormalDist().inv_cdf(power)
     # x = 1.96 sqrt(p/n) + z sqrt((p - x^2)/n), solved for x
     c, q = 1.959963984540054 * math.sqrt(discordant / total), z * z / total
@@ -76,7 +76,7 @@ def split(text, calibration=0.2, validation=0.2):
 
 def near_duplicates(a, b, n=8, share=0.5):
     """Indices of texts in `a` that share at least `share` of their word n-grams with one text of `b`. Texts without words match nothing."""
-    if n < 1 or not 0 < share <= 1:
+    if not n >= 1 or not 0 < share <= 1:
         raise ValueError("n must be positive, share between 0 and 1")
     def grams(text):
         w = normalized(text).split()

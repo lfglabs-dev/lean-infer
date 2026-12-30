@@ -248,11 +248,11 @@ using the scalar skeleton behind a mock provider in an isolated executable.
 
 ## Proof checker of the model evaluation
 
-`scripts/eval/verdict.lean`, 95 lines, fnv1a64=0xee54d2137345e954
+`scripts/eval/verdict.lean`, 89 lines, fnv1a64=0xeb1533ac7c43a5a4
 
 - **Does:** Decide whether a compiled Lean file written by a model proves the statement it was asked for, with Lean's
-  standard axioms only. [`scripts/eval/lean_check.py`](scripts/eval/lean_check.py) runs it in a sandbox; `leanchecker`
-  checks the proof term.
+  standard axioms only. [`scripts/eval/lean_check.py`](scripts/eval/lean_check.py) runs it in a sandbox. It
+  sends the file's declarations through Lean's kernel again and judges only what the kernel accepted.
 - **Trusted:** For evaluation results only. It is a stand-alone program outside the package: no module can import it and
   nothing in the engine or its proofs depends on it. It may `import Lean`; every other ban of the lint applies to it.
 
