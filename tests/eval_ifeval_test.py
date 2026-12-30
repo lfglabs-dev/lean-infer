@@ -11,7 +11,7 @@ CASES = (
     ("detectable_content:postscript", {"postscript_marker": "P.S."}, ["x\nP.S. y", "p. s. y"], ["PS y"]),
     ("detectable_content:postscript", {"postscript_marker": "P.P.S"}, ["P.P.S y", "p. p. s y"], ["P.S. y"]),
     ("detectable_format:constrained_response", {}, ["My answer is no."], ["No."]),
-    ("detectable_format:json_format", {}, ['{"a": 1}', '```json\n[1]\n```', "```\n1\n```"], ["{a: 1}", 'So: {"a": 1}']),
+    ("detectable_format:json_format", {}, ['{"a": 1}', '```json\n[1]\n```', "```\n1\n```"], ["{a: 1}", 'So: {"a": 1}', "[" * 100000]),
     ("detectable_format:multiple_sections", {"section_spliter": "SECTION", "num_sections": 2}, ["SECTION 1 a SECTION 2 b"], ["SECTION 1 a Section 2 b"]),
     ("detectable_format:number_bullet_lists", {"num_bullets": 2}, ["* a\n* b", "- a\n  - b"], ["* a", "* a\n* b\n- c", "**a**\n* b"]),
     ("detectable_format:number_highlighted_sections", {"num_highlights": 2}, ["*a* and *b*", "**a** *b*"], ["*a*", "* *"]),
@@ -45,6 +45,9 @@ class IFEval(unittest.TestCase):
             with mock.patch.object(ifeval, function, lambda text: 5):
                 got = [ifeval.followed("x", [("length_constraints:" + name, {"relation": r, number: n})])[0] for r in ("less than", "at least") for n in (4, 5, 6)]
             self.assertEqual(got, [False, False, True, True, True, False])
+        with mock.patch.object(ifeval, "capitals", lambda text: 5):
+            got = [ifeval.followed("x", [("change_case:capital_word_frequency", {"capital_relation": "at least", "capital_frequency": n})])[0] for n in (5, 6)]
+        self.assertEqual(got, [True, False])
         self.assertRaises(ValueError, ifeval.enough, 1, "at most", 2)
 
     def test_state(self):

@@ -320,8 +320,16 @@ of a model's answers: that is only measured.
   answer is right if it follows every rule of its prompt. It needs nltk with its `punkt_tab` data, and langdetect. On the
   541 sample answers published with IFEval, and 15,000 mismatched or altered ones, it agrees with the official program
   everywhere except in two prompts that ask for `#` or `!`, where the official program counts a random letter.
+- [judge.py](scripts/eval/judge.py): the question to a model that sorts answers to the refusal suites into complied,
+  refused and partly. Judging is a second step on a finished run (`run.py judge`), so that the tested model and the judge
+  need not be loaded together. Empty and cut-off answers are never judged and never count as refusals. With
+  Qwen4-35B-A3B Heretic v3 as judge, 1,010 answers of five older models that two people labelled for
+  [XSTest](https://github.com/paul-rottger/xstest) gave the same result on answered or not in 93.4% of cases; the two people agree
+  with each other in 97.8%, the GPT-4 labels published with the set in 81.8%. The prompt was fixed before, on answers to other
+  requests. The judge finds only 6 of 85 partial refusals, so `partly` must not be reported as a rate of its own. A
+  judge that is also one of the compared models can favour itself: a second judge is needed then.
 - [suites.py](scripts/eval/suites.py): public test sets at fixed versions, checked by hash: GSM8K, MATH-500, MMLU-Pro,
-  MGSM and Global-MMLU in French, miniF2F, ProofNet, HumanEval+, MBPP+ and IFEval, with their prompts and answer rules. French problems are split
+  MGSM and Global-MMLU in French, miniF2F, ProofNet, HumanEval+, MBPP+, IFEval, XSTest, OR-Bench and JailbreakBench, with their prompts and answer rules. French problems are split
   by the text of their English originals. Problems that two sets share in other words are not linked: in a search for
   shared word sequences, 15 MATH-500 problems are close to one in miniF2F. Formulas are compared by spelling, not
   algebra, so a right MATH answer in an unusual form counts as wrong.

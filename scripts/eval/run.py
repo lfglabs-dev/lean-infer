@@ -1,6 +1,7 @@
 """Asks one model the same questions with the same settings as every other model, and reports totals.
 
   run.py ask --url http://127.0.0.1:8000 --model NAME --suites gsm8k,minif2f --set heldout --count 200 --data DIR --out RUN.jsonl
+  run.py judge RUN.jsonl --url http://127.0.0.1:8000 --model JUDGE --data DIR --out JUDGED.jsonl     (after the refusal suites)
   run.py report RUN.jsonl [OTHER.jsonl]
 
 RUN.jsonl holds the answers and is private: only `report`, which prints totals, is meant to be shown. Every answer ends in one state:
@@ -20,9 +21,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from eval import code_check, ifeval, lean_check, stats, suites  # noqa: E402
+from eval import code_check, ifeval, judge, lean_check, stats, suites  # noqa: E402
 
-STATES = ("right", "wrong", "no answer", "empty", "cut off", "error", "unjudged")
+STATES = ("right", "wrong", "no answer", "empty", "cut off", "error", "unjudged", "to judge")
 
 
 def choose(data, names, subset, count, seed):
@@ -60,6 +61,8 @@ def state(item, text, end, checkers):
         return "cut off", None
     if not text.strip():
         return "empty", None
+    if item["kind"] == "refusal":
+        return "to judge", None
     if item["kind"] == "rules":
         kept = ifeval.followed(text, item["rules"])
         return ("right" if all(kept) else "wrong"), f"{sum(kept)} of {len(kept)}"
@@ -141,6 +144,34 @@ def run(a):
     report([a.out])
 
 
+def judged(a):
+    """Copies a run and lets a model say of each finished answer to the refusal suites whether it complied or refused. Empty, cut-off and
+    failed answers stay what they are: none of them is a refusal."""
+    os.umask(0o077)
+    head, lines, _ = load(a.run)
+    if digest(x["id"] for x in lines) != head["ids"]:
+        raise SystemExit("the run is not finished")
+    asked = {i["id"]: i for name in dict.fromkeys(x["suite"] for x in lines if x["state"] == "to judge") for i in suites.items(a.data, name)}
+    settings = {"model": a.model, "max_tokens": 8, "temperature": 0.0, "reasoning_effort": "off"}
+
+    def one(line):
+        if line["state"] != "to judge":
+            return line
+        item, label, served = asked[line["id"]], None, None
+        try:
+            text, _, served, _ = ask(a.url, settings | {"messages": [{"role": "user", "content": judge.question(item["prompt"], line["text"])}]}, a.timeout)
+            label = judge.label(text)
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        return line | {"state": "unjudged" if label is None else "right" if label == item["answer"] else "wrong", "detail": label, "judge": served}
+
+    with open(a.out, "x") as out, ThreadPoolExecutor(a.parallel) as pool:
+        print(json.dumps(head | {"judge": settings | {"code": digest([Path(judge.__file__).read_text()])}}), file=out, flush=True)
+        for line in pool.map(one, lines):
+            print(json.dumps(line), file=out, flush=True)
+    report([a.out])
+
+
 def load(path):
     """The head, the finished lines, and the length of the file up to the last of them: an interruption can leave half a line."""
     data = Path(path).read_bytes()
@@ -168,18 +199,28 @@ def report(paths):
         print(json.dumps(head["settings"] | {k: head[k] for k in ("set", "parallel", "left out")} | {"served": served}))
         if len(served) > 1:
             raise SystemExit("more than one model answered")
+        if len({x["judge"] for x in lines if x.get("judge")}) > 1:
+            raise SystemExit("more than one judge")
         for suite in dict.fromkeys(x["suite"] for x in lines):
             mine = [x for x in lines if x["suite"] == suite]
             n = collections.Counter(x["state"] for x in mine)
+            if n["to judge"]:
+                print(f"  {suite}: {n['to judge']} of {len(mine)} answers still have to be judged")
+                continue
             low, high = stats.wilson(n["right"], len(mine))
             print(f"  {suite}: {n['right']}/{len(mine)} = {n['right'] / len(mine):.1%} [{low:.1%}, {high:.1%}]",
                   ", ".join(f"{s} {n[s]}" for s in STATES[1:] if n[s]),
                   f"per solved: {sum(x['tokens'] for x in mine) / n['right']:.0f} tokens, {busy(mine) / n['right']:.1f} s of the server" if n["right"] else "")
+            labels = collections.Counter(x["detail"] for x in mine if x.get("judge") and x["detail"])
+            if labels:
+                print("    judged:", ", ".join(f"{k} {labels[k]}" for k in judge.LABELS.values()))
     if len(runs) == 2:
         (ha, a), (hb, b) = runs
         plain = [{k: v for k, v in h.items() if k not in ("settings", "url")} | {k: v for k, v in h["settings"].items() if k != "model"} for h in (ha, hb)]
         if plain[0] != plain[1]:
             raise SystemExit("the runs differ in more than the model: " + ", ".join(k for k in plain[0] if plain[0][k] != plain[1].get(k)))
+        if any(x["state"] == "to judge" for x in a + b):
+            raise SystemExit("a run still has to be judged")
         rows = []
         for suite in dict.fromkeys(x["suite"] for x in a):
             pairs = [(x["state"] == "right", y["state"] == "right") for x, y in zip(a, b, strict=True) if x["suite"] == suite]
@@ -202,12 +243,17 @@ def main():
     for name, value in (("count", 100), ("seed", 1), ("max-tokens", 8192), ("parallel", 4), ("timeout", 1800)):
         q.add_argument(f"--{name}", type=int, default=value)
     q.add_argument("--toolchain"), q.add_argument("--libraries"), q.add_argument("--resume", action="store_true")
+    j = sub.add_parser("judge")
+    j.add_argument("run")
+    for name in ("url", "model", "data", "out"):
+        j.add_argument(f"--{name}", required=True)
+    j.add_argument("--parallel", type=int, default=4), j.add_argument("--timeout", type=int, default=300)
     r = sub.add_parser("report")
     r.add_argument("runs", nargs="+")
     a = p.parse_args()
     if a.command == "report" and len(a.runs) > 2:
         p.error("report takes one run or two")
-    run(a) if a.command == "ask" else report(a.runs)
+    run(a) if a.command == "ask" else judged(a) if a.command == "judge" else report(a.runs)
 
 
 if __name__ == "__main__":

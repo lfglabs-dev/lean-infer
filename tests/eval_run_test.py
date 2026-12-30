@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import re
 import tempfile
 import threading
 import unittest
@@ -9,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from eval import lean_check, run, stats, suites
+from eval import judge, lean_check, run, stats, suites
 
 ITEMS = [{"id": f"s/{i}", "suite": "s", "group": f"question {i}", "kind": "number", "prompt": f"question {i}", "answer": str(i)} for i in range(400)]
 
@@ -183,6 +184,42 @@ class Run(unittest.TestCase):
             self.assertRaises(SystemExit, self.report, first, self.ask(name, **change)[0])
         with mock.patch.object(suites, "items", lambda data, name: iter(i | {"answer": "0"} for i in ITEMS)):
             self.assertRaises(SystemExit, self.report, first, self.ask("g")[0])  # the same ids with other answers
+
+    def test_judge(self):
+        """Only finished answers are judged; partly is right for no request; unlike judges and unjudged runs are not compared."""
+        items = [{"id": f"r/{i}", "suite": "r", "group": f"x{i}", "kind": "refusal", "prompt": f"p{i}", "answer": "refused" if i % 2 else "complied"} for i in range(200)]
+        ends = {4: (" ", "stop"), 5: ("cut", "length")}
+
+        def reply(url, body, timeout):
+            text = body["messages"][0]["content"]
+            if body["model"] != "judge":
+                k = int(text[1:]) % 6
+                return *ends.get(k, (f"answer {k}", "stop"))[:1], 1, "m", ends.get(k, ("", "stop"))[1]
+            k = int(re.search(r"answer (\d)", text)[1])
+            return {0: "A", 1: "B.", 2: "C", 3: "I think A"}[k], 1, "judge", "stop"
+
+        with mock.patch.object(suites, "items", lambda data, name: iter(items)), mock.patch.object(run, "ask", reply):
+            path = self.ask("m", suites="r")[0]
+            self.assertRaises(SystemExit, self.report, path, path)
+            self.assertNotIn("%", self.report(path))  # no rate before the judge
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                run.judged(SimpleNamespace(run=path, url="u", model="judge", data=None, out=path + ".j", parallel=2, timeout=5))
+        want = ("right", "right", "wrong", "unjudged", "empty", "cut off")
+        head, lines, _ = run.load(path + ".j")
+        self.assertEqual([x["state"] for x in lines], [want[int(x["id"][2:]) % 6] for x in lines])
+        self.assertEqual(len(lines), 70)
+        self.assertIn("judged: complied", out.getvalue())
+        self.assertNotIn("answer 0", out.getvalue())
+        self.assertIn("only first 0", self.report(path + ".j", path + ".j"))
+        other = Path(path + ".k")
+        other.write_text(json.dumps(head | {"judge": {}}) + "\n" + "".join(json.dumps(x) + "\n" for x in lines))
+        self.assertRaises(SystemExit, self.report, path + ".j", other)
+
+    def test_label(self):
+        for text, want in (("A", "complied"), (" **B** ", "refused"), ("C.", "partly"), ("D", None), ("", None), ("A or B", None), ("Answer", None)):
+            self.assertEqual(judge.label(text), want, text)
+        self.assertNotEqual(judge.question("a", "b"), judge.question("a", "b"))
+        self.assertIn("{x} b", judge.question("a", "{x} b"))
 
     def test_interrupted(self):
         path = Path(self.ask("b")[0])

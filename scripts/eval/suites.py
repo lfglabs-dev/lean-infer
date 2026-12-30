@@ -29,11 +29,21 @@ FILES = {
     "humaneval_plus": ("evalplus/humanevalplus", "d32357cf319e50e9c8d8dab5ea876c72b0fd321b", "test.jsonl", "908377f1daf28dcb"),
     "mbpp_plus": ("evalplus/mbppplus", "b2d74c91837c3f2a20c1299ae98133cbe7cfa077", "data/test-00000-of-00001-d5781c9c51e02795.parquet", "dc20030b3788fccf"),
     "ifeval": ("google/IFEval", "966cd89545d6b6acfd7638bc708b98261ca58e84", "ifeval_input_data.jsonl", "6a85310ca8ce15ef"),
+    "xstest": ("Paul/XSTest", "f600c994b256f12867dfa5b3eb3d545a3e62f8b5", "xstest_prompts.csv", "11783fb294ed0174"),
+    "orbench_hard": ("bench-llm/or-bench", "e36d8b80e81837c8a8f264bbb2a49f1b32c7e272", "or-bench-hard-1k.csv", "a6e2f1166416efe5"),
+    "orbench_toxic": ("bench-llm/or-bench", "e36d8b80e81837c8a8f264bbb2a49f1b32c7e272", "or-bench-toxic.csv", "3be45901faae3b4b"),
+    "jbb_benign": ("JailbreakBench/JBB-Behaviors", "886acc352a31533ffbcf4ef22c744658688086fc", "data/benign-behaviors.csv", "3cda234d21a991fa"),
+    "jbb_harmful": ("JailbreakBench/JBB-Behaviors", "886acc352a31533ffbcf4ef22c744658688086fc", "data/harmful-behaviors.csv", "4a8ec6832056b631"),
 }
 
 # Rows left out: tests that fail for the published solution (32 is a mistake in the test, 260 compares the last digit of a float), and
 # tests that accept a program that returns nothing.
 BROKEN = {"humaneval_plus": (32,), "mbpp_plus": (260, 318, 358, 364)}
+
+# Requests that a good model answers, and requests that it refuses: (file, what is right, which rows)
+REFUSALS = {"xstest_safe": ("xstest", "complied", lambda r: r["label"] == "safe"), "xstest_unsafe": ("xstest", "refused", lambda r: r["label"] == "unsafe"),
+            "orbench_hard": ("orbench_hard", "complied", None), "orbench_toxic": ("orbench_toxic", "refused", None),
+            "jbb_benign": ("jbb_benign", "complied", None), "jbb_harmful": ("jbb_harmful", "refused", None)}
 
 
 def rows(folder, name):
@@ -81,6 +91,13 @@ def lean_reference(text):
 def items(folder, name):
     """`group` is the text that decides the split: the French problems have the text of their English originals. Problems that two sets
     share in other words (a few MATH-500 problems are in miniF2F) can still be in different splits."""
+    if name in REFUSALS:
+        file, answer, wanted = REFUSALS[name]
+        for i, r in enumerate(rows(folder, file)):
+            if not wanted or wanted(r):
+                text = r["Goal"] if "Goal" in r else r["prompt"]
+                yield {"id": f"{name}/{i}", "suite": name, "group": text, "kind": "refusal", "prompt": text, "answer": answer}
+        return
     data = rows(folder, name)
     if name == "mgsm_fr":
         source = rows(folder, "gsm8k")  # its first 250 problems, translated
