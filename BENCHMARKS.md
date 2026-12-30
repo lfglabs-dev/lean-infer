@@ -311,8 +311,13 @@ of a model's answers: that is only measured.
   needs Linux with systemd, and root or sudo. An answer whose check hits a limit or crashes, or that uses the `module`
   header, gets a reason of its own, because that does not show that the proof is wrong. Forged compiled files are part
   of the tests, but a file made to corrupt the memory of the process that reads it is not ruled out.
+- [code_check.py](scripts/eval/code_check.py): runs Python programs written by a model against the tests of HumanEval+ and
+  MBPP+, in the same sandbox ([sandbox.py](scripts/eval/sandbox.py)). It needs numpy, installed system-wide. A program that
+  sets out to deceive its test could pass, as in other runners of these sets. Five of the 542 problems are left out: one
+  published test is wrong, one compares the last digit of a float, and three accept a program that returns nothing. The
+  published solutions of the other 537 pass.
 - [suites.py](scripts/eval/suites.py): public test sets at fixed versions, checked by hash: GSM8K, MATH-500, MMLU-Pro,
-  MGSM and Global-MMLU in French, miniF2F and ProofNet, with their prompts and answer rules. French problems are split
+  MGSM and Global-MMLU in French, miniF2F, ProofNet, HumanEval+ and MBPP+, with their prompts and answer rules. French problems are split
   by the text of their English originals. Problems that two sets share in other words are not linked: in a search for
   shared word sequences, 15 MATH-500 problems are close to one in miniF2F. Formulas are compared by spelling, not
   algebra, so a right MATH answer in an unusual form counts as wrong.

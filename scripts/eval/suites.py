@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import textwrap
 import urllib.request
 from fractions import Fraction
 from pathlib import Path
@@ -25,7 +26,13 @@ FILES = {
                 "a32985e3d44b5165"),
     "proofnet": ("PAug/ProofNetSharp", "a8da405fbd1e348a87445c2e562c747b7e26dc8f", "data/test-00000-of-00001.parquet",
                  "c2c2d56311f1f363"),
+    "humaneval_plus": ("evalplus/humanevalplus", "d32357cf319e50e9c8d8dab5ea876c72b0fd321b", "test.jsonl", "908377f1daf28dcb"),
+    "mbpp_plus": ("evalplus/mbppplus", "b2d74c91837c3f2a20c1299ae98133cbe7cfa077", "data/test-00000-of-00001-d5781c9c51e02795.parquet", "dc20030b3788fccf"),
 }
+
+# Rows left out: tests that fail for the published solution (32 is a mistake in the test, 260 compares the last digit of a float), and
+# tests that accept a program that returns nothing.
+BROKEN = {"humaneval_plus": (32,), "mbpp_plus": (260, 318, 358, 364)}
 
 
 def rows(folder, name):
@@ -55,6 +62,8 @@ CHOICE = {"en": "Answer the question. Put only the letter of the right option in
 LEAN = ("Prove the theorem in Lean 4 with Mathlib. Answer with one complete file in a ```lean code block. Repeat the given file exactly, with "
         "its imports, definitions and statement; put your own lemmas directly before the theorem and replace only `sorry`.")
 
+CODE = "Answer with the whole program in one ```python code block, with its imports and without examples or tests."
+
 
 def lean_reference(text):
     """A whole file with `sorry` as the proof of its last theorem, and the theorem's name."""
@@ -77,6 +86,8 @@ def items(folder, name):
     if name == "global_mmlu_fr":
         english = {r["sample_id"]: r["question"] for r in rows(folder, "global_mmlu_en")}
     for i, r in enumerate(data):
+        if i in BROKEN.get(name, ()):
+            continue
         item = {"id": f"{name}/{i}", "suite": name}
         if name == "gsm8k":
             item |= {"group": r["question"], "kind": "number", "prompt": f"{BOXED['en']}\n\n{r['question']}", "answer": r["answer"].split("####")[1].strip()}
@@ -92,6 +103,13 @@ def items(folder, name):
             options = [r[f"option_{x}"] for x in "abcd"] if fr else r["options"]
             listed = "\n".join(f"{chr(65 + k)}. {o}" for k, o in enumerate(options))
             item |= {"group": english[r["sample_id"]] if fr else r["question"], "kind": "choice", "prompt": f"{CHOICE['fr' if fr else 'en']}\n\n{r['question']}\n\n{listed}", "answer": r["answer"]}
+        elif name == "humaneval_plus":
+            item |= {"group": r["prompt"], "kind": "code", "prompt": f"Complete the function. {CODE}\n\n```python\n{r['prompt'].rstrip()}\n```",
+                     "answer": r["test"], "before": r["prompt"] + "\n    pass\n", "entry": r["entry_point"], "check": True}
+        elif name == "mbpp_plus":
+            entry = re.search(r"\bassertion\((\w+)\(\*inp\)", r["test"])[1]
+            item |= {"group": r["prompt"], "kind": "code", "answer": r["test"], "before": "", "entry": entry, "check": False,
+                     "prompt": f"{r['prompt']} {CODE} It must pass this test:\n\n```python\n{r['test_list'][0]}\n```"}
         else:
             text = r["formal_statement"] if name == "minif2f" else r["lean4_src_header"].rstrip() + "\n\n" + r["lean4_formalization"]
             reference, theorem = lean_reference(text)
@@ -137,8 +155,8 @@ def readings(text):
     if not m or (m[1] and m[2]):
         return set()
     unit = m[8].strip()
-    if re.search(r"[-+*=<>(){}\[\],;:^_]|\b(?:hundred|thousand|[mb]illions?|cents?|mille|milliards?|dozens?|or|and|ou|et|to|à)\b", re.sub(r"\^ ?(?:\{ ?\\circ ?\}|\\circ)|^pour cent$", "", unit), re.I) \
-            and unit not in ("cent", "cents"):
+    if re.search(r"[-+*=<>(){}\[\],;:^_]|\b(?:hundred|thousand|[mb]illions?|cents?|mille|milliards?|dozens?|or|and|ou|et|to|à)\b", re.sub(r"\^ ?(?:\{ ?\\circ ?\}|\\circ)|^[Pp]our [Cc]ent$", "", unit), re.I) \
+            and unit.lower() not in ("cent", "cents"):
         return set()
     sign = -1 if "-" in (m[1], m[2]) else 1
     if m[4] or m[6]:
@@ -185,12 +203,17 @@ def pieces(text):
     return out
 
 
+def spaced(text):
+    """Without commands that only change spacing or size."""
+    return re.sub(r"\\(?:left|right|[bB]igg?[lr]?|displaystyle|q?quad)(?![a-zA-Z])\.?|(?<!\\)\\[,;!: ]", " ", unwrap(text)).replace("−", "-").replace("{,}", ",")
+
+
 def latex(text):
     """One spelling for common ways to write the same formula. Not an algebra system: equal values in other forms stay different."""
-    text = re.sub(r"\\(?:left|right|[bB]igg?[lr]?|displaystyle|q?quad)(?![a-zA-Z])\.?|\\[,;!: ]", " ", unwrap(text)).replace("−", "-").replace("{,}", ",")
+    text = spaced(text)
     text = re.sub(r"\\[dt]frac(?![a-zA-Z])", r"\\frac", text)
     text = re.sub(r"\^ ?\{? ?\\circ ?\}?|\\degree(?![a-zA-Z])|" + WRAP + r"\{ ?degrees? ?\}|\\?%|\\?\$", "", text)
-    text = re.sub(r"(?<=[\d}]) *" + WRAP + r"\{[^{}\d]*\}(?: ?\^ ?\{?[23]\}?)?$", "", text.strip())  # a unit after a value
+    text = re.sub(r"(?<=[\d}]) *" + WRAP + r"\{(?! *(?:[ij]|[ap]\.?m\.?) *\})[^{}\d]*\}(?: ?\^ ?\{?[23]\}?)?$", "", text.strip(), flags=re.I)  # a unit after a value, but not 5i or 10 PM
     text = arguments(arguments(re.sub(WRAP + r"\{([^{}]*)\}", r"\1", text), "\\frac", 2), "\\sqrt", 0 if "\\sqrt[" in text else 1)
     text = re.sub(r"\s+", "", text).rstrip(".")
     text = re.sub(r"([_^])\{([0-9a-zA-Z])\}", r"\1\2", text).removeprefix("+")
@@ -211,7 +234,7 @@ def latex(text):
 def unnamed(text):
     """The name in `x = 5`, `x = 1, x = 2`, `x = 1, 2` or `x \\in [1,2]`, and the text without it."""
     name = re.compile(r"\s*([a-zA-Z])\s*(?:=|\\in(?![a-zA-Z]))")
-    parts = pieces(unwrap(text))
+    parts = pieces(spaced(text))
     first = name.match(parts[0])
     if not first or any(m and m[1] != first[1] for m in map(name.match, parts)):
         return None, text
@@ -228,7 +251,7 @@ def same(a, b):
 def letter(text):
     text = re.sub(r"^(?:option|answer|réponse|choix)\s*:?\s*", "", unwrap(re.sub("^" + WRAP + r"\{([^{}]*)\}", r"\1", unwrap(text))), flags=re.I)
     m = re.fullmatch(r"\(?([A-Ja-j])[).:]?", text) or re.fullmatch(r"(?:\(([A-J])\)|([A-J])\)|([A-J])[.:](?=\s)|([A-J])\s*[-–—](?=\s)).+", text, re.S)
-    if not m or re.match(r"(?:\([A-J]\)|[A-J][).:]?)\s*(?:or|and|ou|et|,|/|&)\s*\(?[A-J](?![a-zA-Z])", text):
+    if not m or re.match(r"(?:\([A-J]\)|[A-J][).:]?)\s*(?:(?i:or|and|ou|et)|,|/|&)\s*\(?[A-J](?![a-zA-Z])", re.sub(WRAP + r"\{([^{}]*)\}", r"\1", text)):
         return None  # also for two letters, as in `(B) or (C)`
     return next(x for x in m.groups() if x).upper()
 
@@ -248,7 +271,17 @@ def right(item, text):
     return same(got, item["answer"])
 
 
+def blocks(text, language):
+    """The closed code blocks of a language."""
+    return re.findall(rf"^[ \t]*```(?:{language})[ \t]*\n(.*?)^[ \t]*```", text.replace("\r\n", "\n"), re.S | re.M | re.I)
+
+
 def lean_file(text):
     """The last closed Lean code block, or None."""
-    blocks = re.findall(r"^[ \t]*```lean4?[ \t]*\n(.*?)^[ \t]*```", text.replace("\r\n", "\n"), re.S | re.M | re.I)
-    return blocks[-1] if blocks else None
+    return (blocks(text, "lean4?") or [None])[-1]
+
+
+def program(text, entry):
+    """The last closed Python code block that defines `entry`, or None: a block with an example of its use may follow."""
+    found = [b for b in map(textwrap.dedent, blocks(text, "python3?|py")) if re.search(rf"^(?:def|class) +{entry}\b|^{entry} *=(?!=)", b, re.M)]
+    return found[-1] if found else None
