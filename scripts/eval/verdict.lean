@@ -76,6 +76,7 @@ private def judge (ref : Consts) (env : Kernel.Environment) (name : Name) : Exce
 def main (args : List String) : IO UInt32 := do
   let [reference, file, name] := args | throw (IO.userError "usage: REF.olean ANSWER.olean NAME")
   initSearchPath (← findSysroot)
+  searchPathRef.modify (·.filter (·.isAbsolute)) -- an empty LEAN_PATH is one empty entry, which means `/`
   let (r, _) ← readModuleData reference
   unless (consts r).contains name.toName do throw (IO.userError "the reference has no such theorem")
   let answer : IO (Except String Unit) := do

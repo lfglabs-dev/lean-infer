@@ -64,6 +64,8 @@ FORGED = {
     "imports itself by path": ("imports := m.imports.push { module := .mkSimple \"/in/Answer\" }", "unreadable"),
     "imports the problem by path": ("imports := m.imports.push { module := .mkSimple \"/in/Ref\" }, constNames := #[], constants := #[]", "unreadable"),
     "imports the problem by dots": ("imports := m.imports.push { module := `«..».«..».«in».Ref }, constNames := #[], constants := #[]", "unreadable"),
+    "imports itself from the root": ("imports := m.imports.push { module := `in.Answer }", "unreadable"),
+    "imports the problem from the root": ("imports := m.imports.push { module := `in.Ref }, constNames := #[], constants := #[]", "unreadable"),
     "imports itself": ("imports := m.imports.push { module := `Answer }, constNames := #[`goal], constants := #[lie (mkConst `cheat)]", "unreadable"),
 }
 # leanchecker adds `P` to the kernel as an empty type, because `FakeI` lists it, though the file shows the definition of the problem
