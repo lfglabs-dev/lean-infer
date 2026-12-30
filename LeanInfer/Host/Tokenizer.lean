@@ -1960,17 +1960,6 @@ structure ParsedAssistantResponse where
   toolCalls  : List (String × String) := []
   deriving Repr, Inhabited
 
-private def escapeJsonStrLocal (s : String) : String := Id.run do
-  let mut out := ""
-  for c in s.toList do
-    if c == '\"' then out := out ++ "\\\""
-    else if c == '\\' then out := out ++ "\\\\"
-    else if c == '\n' then out := out ++ "\\n"
-    else if c == '\r' then out := out ++ "\\r"
-    else if c == '\t' then out := out ++ "\\t"
-    else out := out.push c
-  return out
-
 private def isValidJsonLiteral (s : String) : Bool :=
   let t := s.trimAscii.toString
   if t.isEmpty then false
@@ -1981,9 +1970,63 @@ private def isValidJsonLiteral (s : String) : Bool :=
     | none => false
   else isValidJsonNumber t
 
+private def jsonText? (raw : String) : Option String :=
+  match skipWsChars raw.toList with
+  | '\"' :: body => (parseJsonStringBody body []).map (·.1)
+  | _ => none
+
+private def jsonItems (raw : String) : List String :=
+  match skipWsChars raw.toList with
+  | '[' :: rest => ((parseRawJsonArrayItems rest).map (·.1)).getD []
+  | _ => []
+
+/-- The types that a JSON Schema allows: `type`, the kinds of the `enum` values, and those of `anyOf`, `oneOf` and `allOf`.
+    Empty if it names none. -/
+private def schemaTypes : Nat → String → List String
+  | 0, _ => []
+  | depth + 1, raw =>
+    let fields := (jsonFields raw).getD []
+    let named := match fields.lookup "type" with
+      | some t => match jsonText? t with
+        | some name => [name]
+        | none => (jsonItems t).filterMap jsonText?
+      | none => []
+    let values := (jsonItems ((fields.lookup "enum").getD "")).map fun v =>
+      if v.startsWith "\"" then "string" else if v == "true" || v == "false" then "boolean" else if v == "null" then "null"
+      else if v.startsWith "[" then "array" else if v.startsWith "{" then "object"
+      else if v.all fun c => c.isDigit || c == '-' then "integer" else "number"
+    named ++ values ++ ["anyOf", "oneOf", "allOf"].flatMap fun key =>
+      (jsonItems ((fields.lookup key).getD "")).flatMap (schemaTypes depth)
+
+/-- The described arguments of a function among the offered tools, each with its raw JSON Schema. -/
+private def describedArguments (tools : List String) (fnName : String) : List (String × String) :=
+  (tools.findSome? fun tool => do
+    let fields ← jsonFields tool
+    let fn ← jsonFields ((fields.lookup "function").getD tool)
+    guard ((fn.lookup "name").bind jsonText? == some fnName)
+    let parameters ← jsonFields (← fn.lookup "parameters")
+    jsonFields (← parameters.lookup "properties")).getD []
+
+/-- The JSON value for the text of one argument. Qwen writes all of them as bare text, so `False`, `5` and `94016` mean what the tool's
+    description says: the first of null, number, boolean, object and array that is allowed and fits, else a string. Without a known type
+    the text itself decides. -/
+private def argumentJson (types : List String) (text : String) : String :=
+  let t := text.trimAscii.toString
+  let low := t.toLower
+  let guess := if isValidJsonLiteral text then (pyJson? t).getD (pyJsonQuote text) else pyJsonQuote text
+  let has (names : List String) := types.any names.contains
+  if types.isEmpty then guess
+  else if has ["null"] && low == "null" then "null"
+  else if isValidJsonNumber t && (has ["number"] || has ["integer"] && (!has ["string"] || t.all fun c => c.isDigit || c == '-')) then t
+  else if has ["boolean"] && (low == "true" || low == "1") then "true"
+  else if has ["boolean"] && (low == "false" || low == "0") then "false"
+  else if (has ["object"] && t.startsWith "{" || has ["array"] && t.startsWith "[") && (pyJson? t).isSome then guess
+  else if has ["string"] then pyJsonQuote text
+  else guess
+
 /-- Parse Qwen4 `<function=NAME>\n<parameter=KEY>\nVAL\n</parameter>\n</function>` inner markup
-    into `(NAME, "{\"KEY\":...}")`. -/
-def parseQwen4ToolXmlBlock (raw : String) : Option (String × String) := Id.run do
+    into `(NAME, "{\"KEY\":...}")`. `tools`: the raw JSON of the offered tools, which say the type of each value. -/
+def parseQwen4ToolXmlBlock (raw : String) (tools : List String := []) : Option (String × String) := Id.run do
   let parts := raw.splitOn "<function="
   let _ :: afterFn :: _ := parts | return none
   let fnSplit := afterFn.splitOn ">"
@@ -1992,6 +2035,7 @@ def parseQwen4ToolXmlBlock (raw : String) : Option (String × String) := Id.run 
   if fnName.isEmpty then return none
   let body := (String.intercalate ">" bodyRest).splitOn "</function>" |>.headD ""
   let paramChunks := body.splitOn "<parameter="
+  let described := describedArguments tools fnName
   let mut kvPairs : Array String := #[]
   for chunk in paramChunks.drop 1 do
     let kSplit := chunk.splitOn ">"
@@ -2004,8 +2048,8 @@ def parseQwen4ToolXmlBlock (raw : String) : Option (String × String) := Id.run 
       else if v.startsWith "\n" then v := (v.drop 1).toString
       if v.endsWith "\r\n" then v := (v.dropEnd 2).toString
       else if v.endsWith "\n" then v := (v.dropEnd 1).toString
-      let vJson := if isValidJsonLiteral v then v.trimAscii.toString else "\"" ++ escapeJsonStrLocal v ++ "\""
-      kvPairs := kvPairs.push ("\"" ++ escapeJsonStrLocal k ++ "\":" ++ vJson)
+      let types := ((described.lookup k).map (schemaTypes 8)).getD []
+      kvPairs := kvPairs.push (pyJsonQuote k ++ ":" ++ argumentJson types v)
     | [] => pure ()
   return some (fnName, "{" ++ String.intercalate "," kvPairs.toList ++ "}")
 
@@ -2054,7 +2098,7 @@ def parseMistralToolCallTokens (tok : Qwen4Tokenizer) (slice : Array UInt32) : L
     into `reasoning_content`, visible `content`, and structured `tool_calls`
     (supporting both Qwen4 `<think>/<tool_call>` and Mistral Tekken `v15` `[THINK]/[TOOL_CALLS]...[ARGS]`). -/
 def parseAssistantResponseTokens (tok : Qwen4Tokenizer) (tokens : List Nat)
-    (thinkPrefilled : Bool := false) : ParsedAssistantResponse := Id.run do
+    (thinkPrefilled : Bool := false) (tools : List String := []) : ParsedAssistantResponse := Id.run do
   let valid := (truncateAtStopToken tok tokens).toArray.map (·.toUInt32)
   let n := valid.size
   if tok.isTekken then
@@ -2137,7 +2181,7 @@ def parseAssistantResponseTokens (tok : Qwen4Tokenizer) (tokens : List Nat)
         if closeTc == n && valid[j]! == qwen4ToolCallCId then
           closeTc := j
       let inner := decodeIds tok (valid.extract (p + 1) closeTc) true
-      if let some tc := parseQwen4ToolXmlBlock inner then
+      if let some tc := parseQwen4ToolXmlBlock inner tools then
         toolCalls := toolCalls.push tc
       p := closeTc + 1
     else

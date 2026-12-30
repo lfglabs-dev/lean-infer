@@ -431,6 +431,20 @@ def tokenizerChecks : IO (Array Bool) := do
     ["", " ", "{", "}", "{\"a\":1} x", "not json", "{\"a\":\"\\x\"}", "[1 2]", "[1,]", "[,1]", "{\"a\":1,}", "{\"a\"}", "{\"a\":}", "{a:1}", "{1:1}", "[1}",
       "{\"a\":1]", "a:b", "01", "[\"a\":1]", "{\"a\":\"\n\"}", "\"a"].all (pyJson? · == none)))
 
+  -- Qwen writes arguments as bare text; the offered tool says their types.
+  let typed := "{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{" ++
+    "\"b\":{\"type\":\"boolean\"},\"s\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"},\"l\":{\"type\":\"array\"},\"x\":{}," ++
+    "\"o\":{\"anyOf\":[{\"type\":\"number\"},{\"type\":\"null\"}]},\"m\":{\"type\":[\"string\",\"null\"]},\"e\":{\"enum\":[1,\"a\"]},\"i\":{\"type\":[\"integer\",\"string\"]}}}}}"
+  let argument (tools : List String) (key text : String) : String :=
+    ((parseQwen4ToolXmlBlock ("<function=f>\n<parameter=" ++ key ++ ">\n" ++ text ++ "\n</parameter>\n</function>") tools).map (·.2)).getD ""
+  results := results.push (← check "Qwen tool arguments get the type that the tool declares" (
+    [("b", "False", "false"), ("b", "true", "true"), ("b", "maybe", "\"maybe\""), ("s", "94016", "\"94016\""), ("s", "true", "\"true\""),
+     ("s", "{\"a\":1}", "\"{\\\"a\\\":1}\""), ("s", "a\x01\n", "\"a\\u0001\\n\""), ("n", " 5 ", "5"), ("n", "five", "\"five\""), ("l", "[1,\"a\"]", "[1, \"a\"]"),
+     ("l", "[1,", "\"[1,\""), ("x", "5", "5"), ("x", "False", "\"False\""), ("o", "None", "\"None\""), ("o", "null", "null"), ("o", "2.5", "2.5"),
+     ("m", "null", "null"), ("m", "7", "\"7\""), ("e", "1", "1"), ("e", "a", "\"a\""), ("i", "2", "2"), ("i", "2.5", "\"2.5\""), ("unknown", "7", "7")].all (fun (k, t, w) =>
+        argument ["{\"function\":{\"name\":\"g\"}}", typed] k t == "{\"" ++ k ++ "\":" ++ w ++ "}") &&
+    argument [] "s" "94016" == "{\"s\":94016}"))
+
   -- Synthetic Tekken v15 JSON + min_p + [THINK]/[MODEL_SETTINGS]/[TOOL_CALLS]...[ARGS] wire checks
   let synthTekkenJson :=
     "{\"config\":{\"default_num_special_tokens\":40,\"default_vocab_size\":45,\"version\":\"v15\"}," ++

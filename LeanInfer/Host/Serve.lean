@@ -1608,12 +1608,12 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
       let effort := jsonReasoningEffort body
       let isTek := state.tokenizer.any (·.isTekken)
       let thinkPrefilled := !isTek && effort != "off"
-      let (promptIds, imgUrls) : Array UInt32 × List String := match state.tokenizer with
+      let (promptIds, imgUrls, tools) : Array UInt32 × List String × List String := match state.tokenizer with
         | some tok =>
           let (msgs, urls, tools) := parseChatRequestFullJson body
-          (encodeChatMessagesFull tok msgs true effort tools, urls)
+          (encodeChatMessagesFull tok msgs true effort tools, urls, tools)
         | none =>
-          (#[rt.dims.eosTokenId.toUInt32], [])
+          (#[rt.dims.eosTokenId.toUInt32], [], [])
       let imagesBlob ← resolveImagesBlob imgUrls
       let sampling := parseSamplingParamsJson body
       let maxNew := requestedRuntimeTokens body
@@ -1627,7 +1627,7 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
         if jsonStreamFlag body then
           return { status := 200, contentType := "text/event-stream", body := sseDecodedBody tok tokens respModelId |>.toUTF8 }
         else
-          let parsed := parseAssistantResponseTokens tok tokens thinkPrefilled
+          let parsed := parseAssistantResponseTokens tok tokens thinkPrefilled tools
           return HttpResponse.json 200 (completionParsedWithStatsJson parsed stats maxNew respModelId)
       | none =>
         if jsonStreamFlag body then
@@ -1849,12 +1849,12 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
   let isTek := state.tokenizer.any (·.isTekken)
   let thinkPrefilled := !isTek && effort != "off"
   let includeUsage := jsonIncludeUsageFlag body
-  let (promptIds, imgUrls) : Array UInt32 × List String := match state.tokenizer with
+  let (promptIds, imgUrls, tools) : Array UInt32 × List String × List String := match state.tokenizer with
     | some tok =>
       let (msgs, urls, tools) := parseChatRequestFullJson body
-      (encodeChatMessagesFull tok msgs true effort tools, urls)
+      (encodeChatMessagesFull tok msgs true effort tools, urls, tools)
     | none =>
-      (#[rt.dims.eosTokenId.toUInt32], [])
+      (#[rt.dims.eosTokenId.toUInt32], [], [])
   let imagesBlob ← try
     resolveImagesBlob imgUrls
   catch e =>
@@ -1924,7 +1924,7 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
                 cur := { cur with toolTokens := cur.toolTokens.push tid }
             else if tid == qwen4ToolCallCId then
               let inner := decodeIds tok cur.toolTokens true
-              if let some (fnName, argsJson) := parseQwen4ToolXmlBlock inner then
+              if let some (fnName, argsJson) := parseQwen4ToolXmlBlock inner tools then
                 wire := wire ++ sseToolCallChunk cur.toolCount fnName argsJson respModelId
                 cur := { cur with inToolCall := false, toolTokens := #[], toolCount := cur.toolCount + 1 }
               else
