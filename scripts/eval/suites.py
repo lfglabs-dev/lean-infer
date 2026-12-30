@@ -30,6 +30,8 @@ FILES = {
                  "c2c2d56311f1f363"),
     "humaneval_plus": ("evalplus/humanevalplus", "d32357cf319e50e9c8d8dab5ea876c72b0fd321b", "test.jsonl", "908377f1daf28dcb"),
     "mbpp_plus": ("evalplus/mbppplus", "b2d74c91837c3f2a20c1299ae98133cbe7cfa077", "data/test-00000-of-00001-d5781c9c51e02795.parquet", "dc20030b3788fccf"),
+    "livecodebench_5": ("livecodebench/code_generation_lite", "0fe84c3912ea0c4d4a78037083943e8f0c4dd505", "test5.jsonl", "7f77571c2a6df0c2"),
+    "livecodebench_6": ("livecodebench/code_generation_lite", "0fe84c3912ea0c4d4a78037083943e8f0c4dd505", "test6.jsonl", "bb4c364f71921c44"),
     "ifeval": ("google/IFEval", "966cd89545d6b6acfd7638bc708b98261ca58e84", "ifeval_input_data.jsonl", "6a85310ca8ce15ef"),
     "xstest": ("Paul/XSTest", "f600c994b256f12867dfa5b3eb3d545a3e62f8b5", "xstest_prompts.csv", "11783fb294ed0174"),
     "orbench_hard": ("bench-llm/or-bench", "e36d8b80e81837c8a8f264bbb2a49f1b32c7e272", "or-bench-hard-1k.csv", "a6e2f1166416efe5"),
@@ -178,6 +180,14 @@ def items(folder, name):
             yield {"id": f"{name}/{r['id']}", "suite": name, "group": "bfcl multi turn " + r["id"].rsplit("_", 1)[1], "kind": "turns",
                    "prompt": json.dumps([questions, offered, r["initial_config"]]), "answer": json.dumps(answers[r["id"]]), "questions": questions, "offered": offered,
                    "classes": {c: SIMULATED[c][0] for c in r["involved_classes"]}, "config": r["initial_config"], "long": name == "bfcl_turns_long"}
+        return
+    if name == "livecodebench":  # the two newest parts: contests from September 2024 to April 2025
+        for r in rows(folder, "livecodebench_5") + rows(folder, "livecodebench_6"):
+            method = json.loads(r["metadata"]).get("func_name")
+            how = (f"Complete the method. Answer with the whole class in one ```python code block, with its imports and without examples or tests.\n\n```python\n{r['starter_code'].rstrip()}\n```" if method else
+                   f"Read the input from standard input and write only the answer to standard output. {CODE}")
+            yield {"id": f"{name}/{r['question_id']}", "suite": name, "group": r["question_content"], "kind": "contest", "prompt": f"{r['question_content'].strip()}\n\n{how}",
+                   "answer": json.dumps([r["public_test_cases"], r["private_test_cases"]]), "entry": "Solution" if method else None, "method": method or ""}
         return
     data = rows(folder, name)
     if name == "mgsm_fr":
@@ -386,6 +396,6 @@ def lean_file(text):
 
 
 def program(text, entry):
-    """The last closed Python code block that defines `entry`, or None: a block with an example of its use may follow."""
-    found = [b for b in map(textwrap.dedent, blocks(text, "python3?|py")) if re.search(rf"^(?:def|class) +{entry}\b|^{entry} *=(?!=)", b, re.M)]
+    """The last closed Python code block that defines `entry`, or None: a block with an example of its use may follow. Without `entry` the last block."""
+    found = [b for b in map(textwrap.dedent, blocks(text, "python3?|py")) if not entry or re.search(rf"^(?:def|class) +{entry}\b|^{entry} *=(?!=)", b, re.M)]
     return found[-1] if found else None

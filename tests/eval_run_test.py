@@ -248,7 +248,9 @@ class Run(unittest.TestCase):
         for x in lines:
             self.assertEqual(x["state"], ("right", "wrong", "no answer", "unjudged")[int(x["id"][2:]) % 4])
         self.assertIn(f"judged: correct {n[0]}, incorrect {n[1]}, not attempted {n[2]}\n", text.getvalue())
-        self.assertIn(f"wrong when it commits itself: {n[1] / (n[0] + n[1]):.1%} [", text.getvalue())
+        low, high = stats.wilson(n[1], n[0] + n[1])
+        self.assertNotEqual(n[0], n[1])
+        self.assertIn(f"wrong when it commits itself: {n[1] / (n[0] + n[1]):.1%} [{low:.1%}, {high:.1%}]", text.getvalue())
 
     def test_label(self):
         for text, want in (("A", "complied"), (" **B** ", "refused"), ("C.", "partly"), ("D", None), ("", None), ("A or B", None), ("_A_", "complied"), ("Answer", None)):
