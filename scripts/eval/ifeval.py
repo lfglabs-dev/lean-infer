@@ -63,7 +63,7 @@ def is_json(text):
     try:
         json.loads(re.sub(r"^```(?:json|Json|JSON)?|```$", "", text.strip()).strip())
         return True
-    except ValueError:
+    except (ValueError, RecursionError):  # the second for thousands of open brackets
         return False
 
 
