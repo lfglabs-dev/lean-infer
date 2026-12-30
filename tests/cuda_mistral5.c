@@ -108,10 +108,18 @@ static int host(void) {
             CHECK(!linfer_m5_verify(r, prompt, 1, next, logits) && !linfer_m5_accept(r, 1));
         }
     }
-    /* a failed upload ends the session: no later step runs with strengths the kernels did not get */
-    broken = 1; const int before = launches;
-    CHECK(linfer_m5_prefill(r, prompt, 5, 0, bits(0.75f), next) == EIO); broken = 0;
-    CHECK(linfer_m5_prefill(r, prompt, 5, 0, bits(0.75f), next) == EIO && launches == before);
+    /* a failed upload ends the session: no step runs with strengths the kernels did not get, neither a fresh nor a captured one */
+    waiting = 0.f; expect(1, 1.f); CHECK(!linfer_m5_prefill(r, prompt, 1, 0, bits(1.f), next));
+    expect(2, 1.f); for (int i = 0; i < 2; ++i) CHECK(!linfer_m5_verify(r, prompt, 2, next, NULL) && !linfer_m5_accept(r, 2)); /* captured */
+    step(1, (int[]){ 0 }, &waiting, 1); step(1, (int[]){ 0 }, &waiting, 1);
+    const int before = launches;
+    for (int k = 0; k < 3; ++k) {
+        RAsk a = { .slot = 0, .width = 1, .tok = { 7 } };
+        const float now = device[0]; r->chat[0].alpha = r->alpha = 0.75f; broken = 1; expect(-1, 0.f); /* any launch fails the test */
+        CHECK((k == 0 ? linfer_m5_prefill(r, prompt, 5, 0, bits(0.75f), next) : k == 1 ? linfer_m5_verify(r, prompt, 2, next, NULL) : linfer_m5_shared(r, 1, &a)) == EIO);
+        broken = 0; CHECK(linfer_m5_prefill(r, prompt, 5, 0, bits(0.75f), next) == EIO && launches == before && device[0] == now);
+        r->err[0] = 0; r->verified = 0; r->chat[0].open = 0; for (int m = 0; m < M5_CHUNK; ++m) r->h_alpha[m] = device[m]; /* only for the next case */
+    }
     printf("%d launches and replays, every row with the strength of its own chat\n", launches);
     return 0;
 }

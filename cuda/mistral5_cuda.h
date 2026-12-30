@@ -278,19 +278,21 @@ static inline float m5_alpha(uint32_t alpha_bits) {
 }
 
 // Strengths of rows `0..M-1`: one per row, or `all` for every row. `h_alpha` is pinned and equals `d_alpha` once the stream has run.
-// It may only change while the stream is idle; every step and every call of `between` leaves it idle.
+// A value may only change while the stream is idle; every step and every call of `between` leaves it idle.
 static inline void m5_sync_alpha(LinferMistral5 *r, const float *row, float all, int M) {
     int same = 1;
     for (int m = 0; m < M; ++m) {
         const float a = row ? row[m] : all;
-        same &= r->h_alpha[m] == a;
+        if (r->h_alpha[m] == a) continue; // an unchanged value may still be read by an earlier copy
         r->h_alpha[m] = a;
+        same = 0;
     }
     if (!same) M5C(cuMemcpyHtoDAsync_v2(r->d_alpha, r->h_alpha, (size_t)M * 4, r->s));
 }
 
 static inline int m5_graph_replay(LinferMistral5 *r, int kind, int M, int *recording) {
     *recording = 0;
+    if (r->err[0]) return 1; // nothing runs after an error, e.g. a failed upload of this step's inputs
     for (int i = 0; i < r->ngraphs; ++i) {
         if (r->graphs[i].kind == kind && r->graphs[i].M == M) {
             M5C(cuGraphLaunch(r->graphs[i].exec, r->s));

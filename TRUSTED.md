@@ -344,7 +344,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `cuda/resident.h`, 1321 lines, fnv1a64=0x5bc21e2d58e02628
 `cuda/mistral5_format.h`, 151 lines, fnv1a64=0x07fbe52d53e664a3
 `cuda/mistral5_cuda.cu`, 3246 lines, fnv1a64=0xb0c3dd987ecedee6
-`cuda/mistral5_cuda.h`, 1724 lines, fnv1a64=0xb27e450b79088692
+`cuda/mistral5_cuda.h`, 1726 lines, fnv1a64=0xe5b209351c1363dc
 `cuda/cohere_asr.cu`, 1015 lines, fnv1a64=0x1f99f0b0dba37733
 `cuda/cohere_asr.h`, 2035 lines, fnv1a64=0x493aedcd16d7d45c
 `cuda/qwen35_ocr.cu`, 1616 lines, fnv1a64=0xf5897f5465f4192e
@@ -357,7 +357,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `tests/cuda_attention.c`, 41 lines, fnv1a64=0xb465abd81ae62525
 `tests/cuda_experts.c`, 101 lines, fnv1a64=0xcf7d35bb40ab8282
 `tests/cuda_parallel.c`, 83 lines, fnv1a64=0x02329b88ba79db48
-`tests/cuda_mistral5.c`, 155 lines, fnv1a64=0x45a4226ca63c5684
+`tests/cuda_mistral5.c`, 163 lines, fnv1a64=0x5f94f99352d15917
 
 Excluded unless `LINFER_ENABLE_CUDA` is defined, and idle unless
 `LINFER_CUDA_RESIDENT=1`. Trust the kernels, Clang NVPTX, the driver JIT and the
