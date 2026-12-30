@@ -1062,6 +1062,73 @@ def runtimeChecks (dir : System.FilePath) : IO (Array Bool) := do
         cResp.status == 200 && (cStr.splitOn "\"linfer_telemetry\"").length > 1))
     finally
       rtPre.close
+    -- Test `--lazy-load`, `--idle-unload-sec`, canonical `qwen4-35b-a3b-heretic-v3` aliases & mobile telemetry
+    Qwen4Runtime.validateModelPaths linferPath.toString (some hqPagePath.toString)
+    let openCountRef ← IO.mkRef 0
+    let lazyCtrl ← LazyRuntimeController.createUnloaded 1 none fun () => do
+      openCountRef.modify (· + 1)
+      Qwen4Runtime.openModel linferPath.toString (some hqPagePath.toString) 0 false none 0 false
+    let lazyState : ServeState := {
+      prefixEntries := 32
+      mtpWidth := 3
+      lazyRuntime? := some lazyCtrl
+      servedModelName? := some serveHereticModelId
+    }
+    try
+      let h0 ← dispatchServe lazyState (httpReq "GET" "/health" "")
+      let h0Str := String.fromUTF8! h0.body
+      let m0 ← dispatchServe lazyState (httpReq "GET" "/v1/models" "")
+      let m0Str := String.fromUTF8! m0.body
+      let badLazy ← dispatchServe lazyState (httpReq "POST" "/v1/chat/completions" "not-json")
+      let c0 ← openCountRef.get
+      results := results.push (← check "lazy-load initial /health idle + canonical Heretic-v3 aliases + 400 skips wake" (
+        h0.status == 200 &&
+        (h0Str.splitOn "\"model\":\"qwen4-35b-a3b-heretic-v3\"").length > 1 &&
+        (h0Str.splitOn "\"model_ready\":false").length > 1 &&
+        (h0Str.splitOn "\"state\":\"idle\"").length > 1 &&
+        m0.status == 200 &&
+        (m0Str.splitOn "\"id\":\"qwen4-35b-a3b-heretic-v3\"").length > 1 &&
+        (m0Str.splitOn "\"id\":\"heretic-v3\"").length > 1 &&
+        (m0Str.splitOn "\"id\":\"qwen4-35b-a3b-linfer\"").length > 1 &&
+        (m0Str.splitOn "\"id\":\"qwen4-35b-a3b-tri\"").length > 1 &&
+        (m0Str.splitOn "\"id\":\"ternary-bonsai-2.5-27b\"").length > 1 &&
+        badLazy.status == 400 && c0 == 0))
+      let wakeResp ← dispatchServe lazyState (httpReq "POST" "/v1/chat/completions"
+        "{\"model\":\"ternary-bonsai-2.5-27b\",\"max_tokens\":2}")
+      let wakeStr := String.fromUTF8! wakeResp.body
+      let h1 ← dispatchServe lazyState (httpReq "GET" "/health" "")
+      let h1Str := String.fromUTF8! h1.body
+      let c1 ← openCountRef.get
+      results := results.push (← check "lazy-load transparent wake on first chat + alias echo" (
+        wakeResp.status == 200 && c1 == 1 &&
+        (wakeStr.splitOn "\"model\":\"ternary-bonsai-2.5-27b\"").length > 1 &&
+        (h1Str.splitOn "\"model_ready\":true").length > 1 &&
+        (h1Str.splitOn "\"state\":\"ready\"").length > 1))
+      IO.sleep 1150
+      let hIdle ← dispatchServe lazyState (httpReq "GET" "/health" "")
+      let hIdleStr := String.fromUTF8! hIdle.body
+      let wake2 ← dispatchServe lazyState (httpReq "POST" "/v1/chat/completions" "{\"max_tokens\":2,\"stream\":true}")
+      let wake2Str := String.fromUTF8! wake2.body
+      let c2 ← openCountRef.get
+      results := results.push (← check "idle-unload releases runtime after 1s & re-wakes on second SSE chat" (
+        hIdle.status == 200 &&
+        (hIdleStr.splitOn "\"model_ready\":false").length > 1 &&
+        (hIdleStr.splitOn "\"state\":\"idle\"").length > 1 &&
+        wake2.status == 200 && c2 == 2 &&
+        (wake2Str.splitOn "\"model\":\"qwen4-35b-a3b-heretic-v3\"").length > 1 &&
+        (wake2Str.splitOn "data: [DONE]").length > 1))
+      let mobEco := healthJsonWithMobile lazyState { state := "idle", phase := "idle" }
+        { battTenths? := some 342, thermalStatus? := some 0 } (some false)
+      let mobBurst := healthJsonWithMobile lazyState { state := "ready", phase := "decoding", tokPerSecTenths := 184 }
+        { battTenths? := some 358, thermalStatus? := some 0 } (some true)
+      let mobGuard := healthJsonWithMobile lazyState { state := "ready", phase := "decoding" }
+        { battTenths? := some 468, thermalStatus? := some 3 } (some true)
+      results := results.push (← check "mobile /health batt_c & thermal_tier (eco / burst / guard)" (
+        (mobEco.splitOn "\"batt_c\":34.2,\"thermal_tier\":\"eco\"").length > 1 &&
+        (mobBurst.splitOn "\"batt_c\":35.8,\"thermal_tier\":\"burst\"").length > 1 &&
+        (mobGuard.splitOn "\"batt_c\":46.8,\"thermal_tier\":\"guard\"").length > 1))
+    finally
+      lazyCtrl.shutdown
   finally
     for f in [linferPath, hqPagePath] do
       try IO.FS.removeFile f catch _ => pure ()
