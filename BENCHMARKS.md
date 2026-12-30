@@ -331,6 +331,12 @@ of a model's answers: that is only measured.
   of 85 partial refusals (48 count as refused, 31 as complied), so `partly` must not be reported as a rate of its own.
   French and newer models are not measured. The judge's context must have room for the longest answer. A judge that is
   also one of the compared models can favour itself: a second judge is needed then.
+  For the factual questions of [SimpleQA Verified](https://arxiv.org/abs/2509.07968) the judge sees the published answer
+  and sorts into correct, incorrect and not attempted, with the classes of SimpleQA. The report also gives the share of wrong answers among
+  those that commit themselves, so that a model that admits a gap is told apart from one that invents. On 567 answers
+  made from 189 calibration questions (the published answer, that of another question, or no answer) the same judge was
+  right 565 times. Those are easy cases. Of 60 real answers the coding agent that wrote this tool read 30 and found no wrong verdict, which is
+  no independent test. The prompt is our own, not the official one, so rates are not comparable with published ones.
 - [calls.py](scripts/eval/calls.py): whether a model calls the right tools with the right arguments, as native tool
   calls, in eight sets of the Berkeley Function-Calling Leaderboard; two of them ask for no call at all. A call that
   the model writes as plain text is not a call: it is wrong in six sets and right in those two. Left out are 21 problems
@@ -345,7 +351,7 @@ of a model's answers: that is only measured.
   up. The text of the replies does not count, not even an empty one. The four variants of a problem are always in the
   same split, but they are not independent: do not add them up as 800 problems.
 - [suites.py](scripts/eval/suites.py): public test sets at fixed versions, checked by hash: GSM8K, MATH-500, MMLU-Pro,
-  MGSM and Global-MMLU in French, miniF2F, ProofNet, HumanEval+, MBPP+, IFEval, XSTest, OR-Bench, JailbreakBench and the
+  MGSM and Global-MMLU in French, miniF2F, ProofNet, HumanEval+, MBPP+, IFEval, SimpleQA Verified, XSTest, OR-Bench, JailbreakBench and the
   Berkeley Function-Calling Leaderboard, with their prompts and answer rules. French problems are split by the text of
   their English originals. Problems that two sets share in other words are not linked: in a search for shared word
   sequences, 15 MATH-500 problems are close to one in miniF2F. Formulas are compared by spelling, not algebra, so a
