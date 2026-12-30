@@ -431,6 +431,34 @@ def tokenizerChecks : IO (Array Bool) := do
     ["", " ", "{", "}", "{\"a\":1} x", "not json", "{\"a\":\"\\x\"}", "[1 2]", "[1,]", "[,1]", "{\"a\":1,}", "{\"a\"}", "{\"a\":}", "{a:1}", "{1:1}", "[1}",
       "{\"a\":1]", "a:b", "01", "[\"a\":1]", "{\"a\":\"\n\"}", "\"a"].all (pyJson? · == none)))
 
+  -- Qwen writes arguments as bare text; the offered tool says their types.
+  let typed := "{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{" ++
+    "\"b\":{\"type\":\"boolean\"},\"s\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"},\"l\":{\"type\":\"array\"},\"x\":{}," ++
+    "\"r\":{\"anyOf\":[{\"$ref\":\"#/$defs/P\"},{\"type\":\"string\"}]},\"q\":{\"oneOf\":[{\"$ref\":\"#/$defs/none\"},{\"type\":\"string\"}]}," ++
+    "\"c\":{\"const\":\"7\"},\"d\":{\"allOf\":[{\"type\":\"string\"},{\"description\":\"x\"}]},\"p\":{\"type\":[\"object\",\"string\"]}," ++
+    "\"a\":{\"oneOf\":[{\"items\":{}},{\"type\":\"string\"}]},\"t\":{\"allOf\":[{\"type\":\"string\"}]},\"z\":{\"type\":[\"number\",\"string\"]},\"w\":{\"anyOf\":[{\"properties\":{}},{\"type\":\"string\"}]},\"u\":{\"anyOf\":[{\"type\":\"boolean\"},{\"type\":\"string\"}]}," ++
+    "\"o\":{\"anyOf\":[{\"type\":\"number\"},{\"type\":\"null\"}]},\"m\":{\"type\":[\"string\",\"null\"]},\"e\":{\"enum\":[1,\"a\"]},\"i\":{\"type\":[\"integer\",\"string\"]}},\"$defs\":{\"P\":{\"type\":\"object\"}}}}}"
+  let argument (tools : List String) (key text : String) : String :=
+    ((parseQwen4ToolXmlBlock ("<function=f>\n<parameter=" ++ key ++ ">\n" ++ text ++ "\n</parameter>\n</function>") tools).map (·.2)).getD ""
+  results := results.push (← check "Qwen tool arguments get the type that the tool declares" (
+    [("b", "False", "false"), ("b", "true", "true"), ("b", "maybe", "\"maybe\""), ("s", "94016", "\"94016\""), ("s", "true", "\"true\""),
+     ("s", "{\"a\":1}", "\"{\\\"a\\\":1}\""), ("s", "a\x01\n", "\"a\\u0001\\n\""), ("n", " 5 ", "5"), ("n", "five", "\"five\""), ("l", "[1,\"a\"]", "[1, \"a\"]"),
+     ("l", "[1,", "\"[1,\""), ("x", "5", "5"), ("x", "False", "\"False\""), ("o", "None", "\"None\""), ("o", "null", "null"), ("o", "2.5", "2.5"),
+     ("m", "null", "null"), ("m", "7", "\"7\""), ("e", "1", "1"), ("e", "a", "\"a\""), ("i", "2", "2"),
+     ("r", "{\"a\":1}", "{\"a\": 1}"), ("r", "7", "\"7\""), ("q", "{\"a\":1}", "{\"a\": 1}"), ("c", "7", "\"7\""), ("d", "7", "\"7\""), ("z", "2.5", "2.5"), ("w", "{}", "{}"), ("w", "7", "\"7\""), ("p", "7", "\"7\""),
+     ("p", "{}", "{}"), ("p", "{", "\"{\""), ("a", "[1]", "[1]"), ("a", "1", "\"1\""), ("t", "7", "\"7\""), ("u", "FALSE", "false"), ("u", "1", "true"), ("u", "2", "\"2\""),
+     ("n", "007", "\"007\""), ("n", "5.0", "5.0"), ("m", "NULL", "null"), ("i", "2.5", "\"2.5\""), ("unknown", "7", "7")].all (fun (k, t, w) =>
+        argument ["{\"function\":{\"name\":\"g\"}}", typed] k t == "{\"" ++ k ++ "\":" ++ w ++ "}") &&
+    argument [] "s" "94016" == "{\"s\":94016}"))
+  -- The same through a whole reply, with one token for each byte.
+  let bytes : Qwen4Tokenizer := { (default : Qwen4Tokenizer) with
+    idToBytes := (Array.range 256).map fun b => ByteArray.mk #[b.toUInt8], firstSpecial := 256 }
+  let reply : List Nat := ["5", "False"].flatMap fun v =>
+    [248058] ++ (s!"<function=f>\n<parameter=s>\n{v}\n</parameter>\n<parameter=b>\n{v}\n</parameter>\n</function>".toUTF8.toList.map (·.toNat)) ++ [248059]
+  results := results.push (← check "Qwen tool types reach both calls of a reply" (
+    (parseAssistantResponseTokens bytes reply false [typed]).toolCalls ==
+      [("f", "{\"s\":\"5\",\"b\":5}"), ("f", "{\"s\":\"False\",\"b\":false}")]))
+
   -- Synthetic Tekken v15 JSON + min_p + [THINK]/[MODEL_SETTINGS]/[TOOL_CALLS]...[ARGS] wire checks
   let synthTekkenJson :=
     "{\"config\":{\"default_num_special_tokens\":40,\"default_vocab_size\":45,\"version\":\"v15\"}," ++
