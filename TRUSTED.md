@@ -367,7 +367,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `tests/cuda_attention.c`, 41 lines, fnv1a64=0xb465abd81ae62525
 `tests/cuda_experts.c`, 101 lines, fnv1a64=0xcf7d35bb40ab8282
 `tests/cuda_parallel.c`, 83 lines, fnv1a64=0x02329b88ba79db48
-`tests/cuda_mistral5.c`, 448 lines, fnv1a64=0x0441808a3e216e97
+`tests/cuda_mistral5.c`, 449 lines, fnv1a64=0xd5261f906eba9df8
 `scripts/eval/steer_record.c`, 91 lines, fnv1a64=0x695e027df9757d2e
 `scripts/eval/steer_cost.c`, 79 lines, fnv1a64=0x9989d01d59a856d2
 

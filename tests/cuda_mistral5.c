@@ -399,17 +399,18 @@ static void crowd(void) {
     Dev dtok = room(sizeof tok), dpw = room(sizeof pw), id = room(4), off = room(4), cnt = room(4), dm = room(sizeof mid[0]), dms = room(sizeof ms[0]), dsum = room(sizeof sum[0]), none = 0;
     CHECK(!r->cuMemcpyHtoD_v2(dw1, w1, sizeof w1) && !r->cuMemcpyHtoD_v2(ds1, s1, sizeof s1) && !r->cuMemcpyHtoD_v2(dw2, w2, sizeof w2) && !r->cuMemcpyHtoD_v2(ds2, s2, sizeof s2));
     CHECK(!r->cuMemcpyHtoD_v2(dx, x, sizeof x) && !r->cuMemcpyHtoD_v2(dxs, xs, sizeof xs) && !r->cuMemcpyHtoD_v2(dtok, tok, sizeof tok) && !r->cuMemcpyHtoD_v2(dpw, pw, sizeof pw) && !r->cuMemcpyHtoD_v2(id, &(int32_t){ 0 }, 4));
-    for (int again = 0; again < 20; ++again) for (int k = again ? 1 : 0; k < 3; ++k) { /* 0: in parts, 1: at once, 2: at once with the wide W2 */
+    static const int size[] = { 65, 96, 128, 129, 193, T };
+    for (int z = 0; z < 6; ++z) for (int again = 0; again < 20; ++again) for (int k = again ? 1 : 0; k < 3; ++k) { /* 0: in parts, 1: at once, 2: at once with the wide W2 */
         CHECK(!r->cuMemsetD8_v2(dm, 0x55, sizeof mid[0]) && !r->cuMemsetD8_v2(dms, 0x55, sizeof ms[0]) && !r->cuMemsetD8_v2(dsum, 0, sizeof sum[0]));
-        for (int a = 0, n; a < T; a += n) {
-            n = k ? T : T - a < 64 ? T - a : 64;
+        for (int a = 0, n, N = size[z]; a < N; a += n) {
+            n = k ? N : N - a < 64 ? N - a : 64;
             CHECK(!r->cuMemcpyHtoD_v2(off, &a, 4) && !r->cuMemcpyHtoD_v2(cnt, &n, 4));
             RUN(moe_w1_prefill_tc, 256, 32, 1, P(dw1), P(ds1), P(dx), P(dxs), P(id), P(off), P(cnt), P(dtok), &none, P(dm), P(dms), &(int32_t){ 2 });
             RUN(moe_w2_tc, 256, 6, 1, P(dw2), P(ds2), P(dm), P(dms), P(id), P(off), P(cnt), P(dtok), P(dpw), P(dsum), &(int32_t){ 1 }, &(int32_t){ k == 1 ? T : 64 });
             if (k != 1) RUN(moe_w2_wide, 512, 6, 1, P(dw2), P(ds2), P(dm), P(dms), P(id), P(off), P(cnt), P(dtok), P(dpw), P(dsum));
         }
         CHECK(!r->cuMemcpyDtoH_v2(mid[k], dm, sizeof mid[0]) && !r->cuMemcpyDtoH_v2(ms[k], dms, sizeof ms[0]) && !r->cuMemcpyDtoH_v2(sum[k], dsum, sizeof sum[0]));
-        if (k) CHECK(!memcmp(mid[0], mid[1], sizeof mid[0]) && !memcmp(ms[0], ms[1], sizeof ms[0]) && !memcmp(sum[0], sum[1], sizeof sum[0]));
+        if (k) CHECK(!memcmp(mid[0], mid[k], sizeof mid[0]) && !memcmp(ms[0], ms[k], sizeof ms[0]) && !memcmp(sum[0], sum[k], sizeof sum[0]));
     }
     int busy = 0; for (int i = 0; i < T * 768; ++i) busy += sum[0][i] != 0 && sum[0][i] < 1ll << 54;
     CHECK(busy > T * 768 * 9 / 10);
