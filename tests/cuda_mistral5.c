@@ -422,7 +422,7 @@ static void few(void) {
     static uint16_t w[MAXN * MAXK]; static float x[MAXM * MAXK], first[OUT], y[2][OUT];
     for (int i = 0; i < MAXN * MAXK; ++i) w[i] = (uint16_t)(bits(rnd()) >> 16);
     const uint32_t upper = 0xffff0000u;
-    for (int i = 0; i < MAXM * MAXK; ++i) { uint32_t u = bits(rnd()) & upper; memcpy(x + i, &u, 4); }
+    for (int i = 0; i < MAXM * MAXK; ++i) x[i] = rnd(); /* both round them to BF16 */
     for (int i = 0; i < OUT; ++i) { uint32_t u = bits(rnd()) & upper; memcpy(first + i, &u, 4); }
     Dev dw = room(sizeof w), dx = room(sizeof x), dy = room(sizeof first);
     CHECK(!r->cuMemcpyHtoD_v2(dw, w, sizeof w) && !r->cuMemcpyHtoD_v2(dx, x, sizeof x));
@@ -439,7 +439,7 @@ static void few(void) {
         for (int i = 0; i < N * M; ++i) { /* and is the product */
             double s = add ? first[i] : 0, size = fabs(s); const int m = i / N, n = i % N;
             for (int c = 0; c < K; ++c) { const uint32_t u = (uint32_t)w[n * K + c] << 16; float f; memcpy(&f, &u, 4); s += (double)f * x[m * K + c]; size += fabs((double)f * x[m * K + c]); }
-            CHECK(fabs(y[1][i] - s) <= size * 1e-5 + fabs(s) * 0.0040); moved += y[1][i] != first[i];
+            CHECK(fabs(y[1][i] - s) <= size * 0.002 + fabs(s) * 0.0040); moved += y[1][i] != first[i];
         }
         CHECK(moved > N * M / 2);
     }

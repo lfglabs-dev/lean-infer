@@ -1230,11 +1230,12 @@ __global__ __launch_bounds__(64, 2) void k_m5_gemm_bf16_few(
             w[j] = uint4{0, 0, 0, 0};
             if (bn0 + row < N && k0 + col < K) w[j] = *(const uint4 *)(w_bf16 + (size_t)(bn0 + row) * K + k0 + col);
         }
-        UNROLL for (int j = 0; j < LOADS; ++j) { // the floats hold BF16 values: their upper halves are exact
+        UNROLL for (int j = 0; j < LOADS; ++j) {
             const int e = j * 64 + tid;
+            const uint32_t u[4] = {x[j].x, x[j].y, x[j].z, x[j].w};
             uint32_t *to = (uint32_t *)&smem_x[e >> 6][(e & 63) * 4];
-            to[0] = (x[j].x >> 16) | (x[j].y & 0xffff0000u);
-            to[1] = (x[j].z >> 16) | (x[j].w & 0xffff0000u);
+            UNROLL for (int h = 0; h < 2; ++h)
+                to[h] = (uint32_t)f32_to_bf16(__builtin_bit_cast(float, u[h * 2])) | (uint32_t)f32_to_bf16(__builtin_bit_cast(float, u[h * 2 + 1])) << 16;
         }
         UNROLL for (int j = 0; j < LOADS / 2; ++j) {
             const int e = j * 64 + tid;
