@@ -376,9 +376,10 @@ static void product(void) {
     CHECK(!r->cuMemcpyDtoH_v2(a, da, sizeof a) && !r->cuMemcpyDtoH_v2(b, db, sizeof b) && !memcmp(a, b, sizeof a));
     int busy = 0; for (int i = 0; i < M * N; ++i) busy += a[i] != 0.f && isfinite(a[i]);
     CHECK(busy > M * N * 9 / 10);
-    for (int small = 0; small < 2; ++small) for (int n = 1; n <= 8; ++n) { // the kernels of a writing step, for every number of rows
+    for (int kind = 0; kind < 3; ++kind) for (int n = 1; n <= (kind == 2 ? 16 : 8); ++n) { // the kernels of a writing step, for every number of rows
         memset(b, 0x55, sizeof b); CHECK(!r->cuMemcpyHtoD_v2(db, b, sizeof b));
-        if (small) RUN(gemm_mxfp4_m8_small, 128, (N + 63) / 64, 1, P(dw), P(dws), P(dx), P(dxs), P(db), &(int32_t){ N }, &(int32_t){ K }, &(int32_t){ n });
+        if (kind == 2) RUN(gemm_mxfp4_m16, 128, (N + 63) / 64, 1, P(dw), P(dws), P(dx), P(dxs), P(db), &(int32_t){ N }, &(int32_t){ K }, &(int32_t){ n });
+        else if (kind) RUN(gemm_mxfp4_m8_small, 128, (N + 63) / 64, 1, P(dw), P(dws), P(dx), P(dxs), P(db), &(int32_t){ N }, &(int32_t){ K }, &(int32_t){ n });
         else RUN(gemm_mxfp4_m8, 128, (N + 63) / 64, 1, P(dw), P(dws), P(dx), P(dxs), P(db), &(int32_t){ N }, &(int32_t){ K }, &(int32_t){ n });
         CHECK(!r->cuMemcpyDtoH_v2(b, db, sizeof b) && !memcmp(a, b, (size_t)n * N * 4));
         uint32_t next; memcpy(&next, b + n * N, 4); CHECK(next == 0x55555555u); // nothing written past the last row
@@ -414,6 +415,29 @@ static void crowd(void) {
     }
     int busy = 0; for (int i = 0; i < T * 768; ++i) busy += sum[0][i] != 0 && sum[0][i] < 1ll << 54;
     CHECK(busy > T * 768 * 9 / 10);
+}
+
+/* the first screen of the output list for up to 32 rows at once: every row as if it were screened 8 at a time, nothing past the last row */
+static void screen(void) {
+    enum { BLOCKS = 8, TILES = BLOCKS * 8, ROWS = 33, V = 262144 };
+    static uint32_t codes[TILES * 48 * 64], scales[TILES * 48 * 16]; static float h[ROWS * 3072], y[2][ROWS][TILES * 16];
+    for (size_t i = 0; i < sizeof codes / 4; ++i) codes[i] = bits(rnd()) * 2654435761u;
+    for (size_t i = 0; i < sizeof scales / 4; ++i) scales[i] = (0x2c00u + (uint32_t)(i * 7 % 512)) | (0xb000u + (uint32_t)(i * 5 % 512)) << 16; /* step about 0.3, offset about -0.13 */
+    for (int i = 0; i < ROWS * 3072; ++i) h[i] = rnd();
+    Dev dc = room(sizeof codes), ds = room(sizeof scales), dh = room(sizeof h), dy = room((size_t)ROWS * V * 4);
+    CHECK(!r->cuMemcpyHtoD_v2(dc, codes, sizeof codes) && !r->cuMemcpyHtoD_v2(ds, scales, sizeof scales) && !r->cuMemcpyHtoD_v2(dh, h, sizeof h));
+    const int count[] = { 9, 16, 17, 24, 31, 32 };
+    for (int z = 0; z < 6; ++z) {
+        const int n = count[z];
+        for (int k = 0; k < 2; ++k) {
+            CHECK(!r->cuMemsetD8_v2(dy, 0x55, (size_t)ROWS * V * 4) && !r->cuStreamSynchronize(NULL));
+            if (k) RUN(q2_screen_wide, 256, BLOCKS, 1, P(dh), P(dc), P(ds), P(dy), &(int32_t){ n });
+            else for (int o = 0; o < n; o += 8) RUN(q2_screen, 256, BLOCKS, 1, P(dh + (uint64_t)o * 3072 * 4), P(dc), P(ds), P(dy + (uint64_t)o * V * 4), &(int32_t){ n - o < 8 ? n - o : 8 });
+            for (int m = 0; m < ROWS; ++m) CHECK(!r->cuMemcpyDtoH_v2(y[k][m], dy + (uint64_t)m * V * 4, sizeof y[k][m]));
+        }
+        CHECK(!memcmp(y[0], y[1], sizeof y[0]));
+        for (int m = 0; m < ROWS; ++m) for (int i = 0; i < TILES * 16; ++i) CHECK((bits(y[1][m][i]) == 0x55555555u) == (m >= n));
+    }
 }
 
 /* the BF16 product in small blocks has the bits of the one in large blocks, writes nothing else, and adds to its output if told to */
@@ -470,7 +494,7 @@ static int gpu(void) {
         const int s = memcmp(h[0] + m * S, h[2] + m * S, S), o = memcmp(h[0] + ROWS * S + m * H * 4, h[2] + ROWS * S + m * H * 4, H * 4);
         CHECK(a[m] == 0.f ? !s && !o : s && o);
     }
-    shortlist(); sums(); product(); crowd(); few();
+    shortlist(); sums(); product(); crowd(); few(); screen();
     puts("rows of mixed strength equal single rows, strength 0 equals no steering");
     return 0;
 }

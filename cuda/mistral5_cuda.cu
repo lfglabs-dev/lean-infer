@@ -814,32 +814,22 @@ __global__ __launch_bounds__(256, 3) void k_m5_gemv_mxfp4(
 }
 
 // 8c. Bank-Conflict-Free Small/Medium-Batch Tensor Core MXFP4 x MXFP8 GEMMs:
-//     - k_m5_gemm_mxfp4_m8  (M = 2..8  MTP Verify!): BN=64, BM=8,  BK=128 (6.5 KiB SMEM -> 6 CTAs/SM, M=2..8 in M=1 time!)
-//     - k_m5_gemm_mxfp4_m16 (M = 9..16 Parallel c8!): BN=64, BM=16, BK=128 (7.6 KiB SMEM -> 6 CTAs/SM!)
+//     k_m5_gemm_mxfp4_m8 for up to 8 tokens, k_m5_gemm_mxfp4_m8_small the same for matrices of few rows, k_m5_gemm_mxfp4_m16 for up to 16.
+//     Blocks of 64 weight rows, tiles of 128 columns.
 // AHEAD: 0 or 2 tiles of 128 columns loaded before they are needed. Matrices of few rows run in few blocks, which then wait for memory
 // most of the time (4096 x 3072 on a GB10: 83 us with 0, 51 with 2). With many blocks the larger buffers cost more than they save.
-extern "C++" { template <int AHEAD> DEV void gemm_mxfp4_m8(
+extern "C++" { template <int TOK, int AHEAD> DEV void gemm_mxfp4_few(
     const uint8_t *w_e2m1, const uint8_t *w_ue8m0,
     const uint8_t *x_e4m3, const uint8_t *x_ue8m0,
     float *y_out, int N, int K, int M) {
     __shared__ __align__(16) uint8_t smem_w[AHEAD + 1][64][80];
     __shared__ __align__(16) uint8_t smem_ws[AHEAD + 1][64][4];
-    __shared__ __align__(16) uint8_t smem_x[AHEAD + 1][8][144];
-    __shared__ __align__(16) uint8_t smem_xs[AHEAD + 1][8][4];
-
-    int tid = threadIdx.x;
-    int warp = tid >> 5;
-    int lane = tid & 31;
-    int g = lane >> 2;
-    int t = lane & 3;
-    int bn0 = blockIdx.x * 64;
-    int k_blks = K >> 5;
-    int k_bytes = K >> 1;
-    int r_lo = warp * 16 + g;
-    int r_hi = r_lo + 8;
-
-    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
-
+    __shared__ __align__(16) uint8_t smem_x[AHEAD + 1][TOK][144];
+    __shared__ __align__(16) uint8_t smem_xs[AHEAD + 1][TOK][4];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int bn0 = blockIdx.x * 64, k_blks = K >> 5, k_bytes = K >> 1, r_lo = warp * 16 + g, r_hi = r_lo + 8;
+    float acc[TOK / 8][4];
+    UNROLL for (int im = 0; im < TOK / 8; ++im) UNROLL for (int r = 0; r < 4; ++r) acc[im][r] = 0.0f;
     const int nk = K >> 7;
     for (int k = -AHEAD; k < nk; ++k) {
         if (AHEAD ? k >= 0 : k > 0) {
@@ -853,149 +843,49 @@ extern "C++" { template <int AHEAD> DEV void gemm_mxfp4_m8(
                 const int rw = p * 32 + (tid >> 2), cw = (tid & 3) * 16;
                 cp16(&smem_w[sn][rw][cw], w_e2m1 + (size_t)(bn0 + rw) * k_bytes + kn * 64 + cw);
             }
-            if (tid < 64) {
-                const int rx = tid >> 3, cx = (tid & 7) * 16;
-                cp16z(&smem_x[sn][rx][cx], x_e4m3 + (size_t)rx * K + kn * 128 + cx, rx < M ? 16 : 0);
-                cp4z(smem_ws[sn][tid], w_ue8m0 + (size_t)(bn0 + tid) * k_blks + kn * 4, 4);
-            } else if (tid < 72) {
-                cp4z(smem_xs[sn][tid - 64], x_ue8m0 + (size_t)(tid - 64) * k_blks + kn * 4, tid - 64 < M ? 4 : 0);
-            }
+            const int rx = tid >> 3, cx = (tid & 7) * 16;
+            if (rx < TOK) cp16z(&smem_x[sn][rx][cx], x_e4m3 + (size_t)rx * K + kn * 128 + cx, rx < M ? 16 : 0);
+            if (tid < 64) cp4z(smem_ws[sn][tid], w_ue8m0 + (size_t)(bn0 + tid) * k_blks + kn * 4, 4);
+            else if (tid < 64 + TOK) cp4z(smem_xs[sn][tid - 64], x_ue8m0 + (size_t)(tid - 64) * k_blks + kn * 4, tid - 64 < M ? 4 : 0);
         }
         cp_commit();
         if (k < 0) continue;
-        if (!AHEAD) {
-            cp_wait(0);
-            __syncthreads();
-        }
-
+        if (!AHEAD) { cp_wait(0); __syncthreads(); }
         const int s = k % (AHEAD + 1);
         UNROLL for (int ks = 0; ks < 4; ++ks) {
-            int kbw = ks * 16;
-            int kbx = ks * 32;
-            uint32_t a0 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[s][r_lo][kbw + t * 2]));
-            uint32_t a1 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[s][r_hi][kbw + t * 2]));
-            uint32_t a2 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[s][r_lo][kbw + t * 2 + 8]));
-            uint32_t a3 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[s][r_hi][kbw + t * 2 + 8]));
-            uint32_t sfa = (t == 0) ? smem_ws[s][r_lo][ks] : ((t == 1) ? smem_ws[s][r_hi][ks] : 127u);
-
-            uint32_t b0 = *(const uint32_t *)(&smem_x[s][g][kbx + t * 4]);
-            uint32_t b1 = *(const uint32_t *)(&smem_x[s][g][kbx + t * 4 + 16]);
-            uint32_t sfb = (t == 0) ? smem_xs[s][g][ks] : 127u;
-            asm volatile(
-                "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e2m1.e4m3.f32.ue8m0 "
-                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};\n"
-                : "+f"(acc0), "+f"(acc1), "+f"(acc2), "+f"(acc3)
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb)
-            );
-        }
-    }
-
-    int n0 = bn0 + r_lo, n1 = bn0 + r_hi;
-    int m0 = t * 2;
-    if (m0 < M) {
-        if (n0 < N) y_out[(size_t)m0 * N + n0] = bf16_round(acc0);
-        if (n1 < N) y_out[(size_t)m0 * N + n1] = bf16_round(acc2);
-    }
-    if (m0 + 1 < M) {
-        if (n0 < N) y_out[(size_t)(m0 + 1) * N + n0] = bf16_round(acc1);
-        if (n1 < N) y_out[(size_t)(m0 + 1) * N + n1] = bf16_round(acc3);
-    }
-}
-} // extern "C++"
-__global__ __launch_bounds__(128, 6) void k_m5_gemm_mxfp4_m8(const uint8_t *w, const uint8_t *ws, const uint8_t *x, const uint8_t *xs, float *y, int N, int K, int M) {
-    gemm_mxfp4_m8<0>(w, ws, x, xs, y, N, K, M);
-}
-__global__ __launch_bounds__(128, 4) void k_m5_gemm_mxfp4_m8_small(const uint8_t *w, const uint8_t *ws, const uint8_t *x, const uint8_t *xs, float *y, int N, int K, int M) {
-    gemm_mxfp4_m8<2>(w, ws, x, xs, y, N, K, M);
-}
-
-__global__ __launch_bounds__(128, 6) void k_m5_gemm_mxfp4_m16(
-    const uint8_t *w_e2m1, const uint8_t *w_ue8m0,
-    const uint8_t *x_e4m3, const uint8_t *x_ue8m0,
-    float *y_out, int N, int K, int M) {
-    __shared__ __align__(16) uint8_t smem_w[64][80];
-    __shared__ uint8_t smem_ws[64][4];
-    __shared__ __align__(16) uint8_t smem_x[16][144];
-    __shared__ uint8_t smem_xs[16][4];
-
-    int tid = threadIdx.x;
-    int warp = tid >> 5;  // 0..3 -> 16 rows/warp = 64 rows/CTA
-    int lane = tid & 31;
-    int g = lane >> 2;    // 0..7
-    int t = lane & 3;     // 0..3
-    int bn0 = blockIdx.x * 64;
-    int k_blks = K >> 5;
-    int k_bytes = K >> 1;
-    int r_lo = warp * 16 + g;
-    int r_hi = r_lo + 8;
-
-    float acc[2][4];
-    UNROLL for (int im = 0; im < 2; ++im)
-        UNROLL for (int r = 0; r < 4; ++r) acc[im][r] = 0.0f;
-
-    for (int k0 = 0; k0 < K; k0 += 128) {
-        for (int idx = tid; idx < 64 * 4; idx += 128) {
-            int rw = idx >> 2;
-            int cw = (idx & 3) * 16;
-            uint4 zw = {0, 0, 0, 0};
-            if (bn0 + rw < N) zw = *(const uint4 *)(w_e2m1 + (size_t)(bn0 + rw) * k_bytes + (k0 >> 1) + cw);
-            *(uint4 *)(&smem_w[rw][cw]) = zw;
-        }
-        int rx = tid >> 3;
-        int cx = (tid & 7) * 16;
-        uint4 zx = {0, 0, 0, 0};
-        if (rx < M) zx = *(const uint4 *)(x_e4m3 + (size_t)rx * K + k0 + cx);
-        *(uint4 *)(&smem_x[rx][cx]) = zx;
-
-        if (tid < 64) {
-            *(uint32_t *)(&smem_ws[tid][0]) = (bn0 + tid < N)
-                ? *(const uint32_t *)(w_ue8m0 + (size_t)(bn0 + tid) * k_blks + (k0 >> 5))
-                : 0x7f7f7f7fu;
-        } else if (tid < 80) {
-            int sr = tid - 64;
-            *(uint32_t *)(&smem_xs[sr][0]) = (sr < M)
-                ? *(const uint32_t *)(x_ue8m0 + (size_t)sr * k_blks + (k0 >> 5))
-                : 0x7f7f7f7fu;
-        }
-        __syncthreads();
-
-        UNROLL for (int ks = 0; ks < 4; ++ks) {
-            int kbw = ks * 16;
-            int kbx = ks * 32;
-            uint32_t a0 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[r_lo][kbw + t * 2]));
-            uint32_t a1 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[r_hi][kbw + t * 2]));
-            uint32_t a2 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[r_lo][kbw + t * 2 + 8]));
-            uint32_t a3 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[r_hi][kbw + t * 2 + 8]));
-            uint32_t sfa = (t == 0) ? smem_ws[r_lo][ks] : ((t == 1) ? smem_ws[r_hi][ks] : 127u);
-
-            UNROLL for (int im = 0; im < 2; ++im) {
-                int mr = im * 8 + g;
-                uint32_t b0 = *(const uint32_t *)(&smem_x[mr][kbx + t * 4]);
-                uint32_t b1 = *(const uint32_t *)(&smem_x[mr][kbx + t * 4 + 16]);
-                uint32_t sfb = (t == 0) ? smem_xs[mr][ks] : 127u;
+            const int kbw = ks * 16, kbx = ks * 32;
+            const uint32_t a0 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[s][r_lo][kbw + t * 2]));
+            const uint32_t a1 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[s][r_hi][kbw + t * 2]));
+            const uint32_t a2 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[s][r_lo][kbw + t * 2 + 8]));
+            const uint32_t a3 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[s][r_hi][kbw + t * 2 + 8]));
+            const uint32_t sfa = (t == 0) ? smem_ws[s][r_lo][ks] : ((t == 1) ? smem_ws[s][r_hi][ks] : 127u);
+            UNROLL for (int im = 0; im < TOK / 8; ++im) {
+                const int mr = im * 8 + g;
+                const uint32_t b0 = *(const uint32_t *)(&smem_x[s][mr][kbx + t * 4]), b1 = *(const uint32_t *)(&smem_x[s][mr][kbx + t * 4 + 16]);
+                const uint32_t sfb = (t == 0) ? smem_xs[s][mr][ks] : 127u;
                 asm volatile(
                     "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e2m1.e4m3.f32.ue8m0 "
                     "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};\n"
                     : "+f"(acc[im][0]), "+f"(acc[im][1]), "+f"(acc[im][2]), "+f"(acc[im][3])
-                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb)
-                );
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
             }
         }
-        __syncthreads();
     }
+    UNROLL for (int im = 0; im < TOK / 8; ++im) UNROLL for (int i = 0; i < 4; ++i) {
+        const int m = im * 8 + t * 2 + (i & 1), n = bn0 + (i < 2 ? r_lo : r_hi);
+        if (m < M && n < N) y_out[(size_t)m * N + n] = bf16_round(acc[im][i]);
+    }
+} }
 
-    int n0 = bn0 + r_lo, n1 = bn0 + r_hi;
-    UNROLL for (int im = 0; im < 2; ++im) {
-        int m0 = im * 8 + t * 2;
-        if (m0 < M) {
-            if (n0 < N) y_out[(size_t)m0 * N + n0] = bf16_round(acc[im][0]);
-            if (n1 < N) y_out[(size_t)m0 * N + n1] = bf16_round(acc[im][2]);
-        }
-        if (m0 + 1 < M) {
-            if (n0 < N) y_out[(size_t)(m0 + 1) * N + n0] = bf16_round(acc[im][1]);
-            if (n1 < N) y_out[(size_t)(m0 + 1) * N + n1] = bf16_round(acc[im][3]);
-        }
-    }
+__global__ __launch_bounds__(128, 6) void k_m5_gemm_mxfp4_m8(const uint8_t *w, const uint8_t *ws, const uint8_t *x, const uint8_t *xs, float *y, int N, int K, int M) {
+    gemm_mxfp4_few<8, 0>(w, ws, x, xs, y, N, K, M);
+}
+__global__ __launch_bounds__(128, 4) void k_m5_gemm_mxfp4_m8_small(const uint8_t *w, const uint8_t *ws, const uint8_t *x, const uint8_t *xs, float *y, int N, int K, int M) {
+    gemm_mxfp4_few<8, 2>(w, ws, x, xs, y, N, K, M);
+}
+
+__global__ __launch_bounds__(128, 4) void k_m5_gemm_mxfp4_m16(const uint8_t *w, const uint8_t *ws, const uint8_t *x, const uint8_t *xs, float *y, int N, int K, int M) {
+    gemm_mxfp4_few<16, 2>(w, ws, x, xs, y, N, K, M);
 }
 
 // 8d. MXFP4 x MXFP8 product of M > 16 tokens: tiles of 128 weight rows, 128 tokens and 64 columns. The next tile is loaded while one is
@@ -3038,7 +2928,7 @@ __global__ __launch_bounds__(512, 1) void k_m5_moe_w2_wide(
     }
 }
 
-// 21. 2-Bit Group-64 Q2 Screening Head (SDK-free Clang port of screen.cu: 2048 CTAs x 256 threads, M = 1..8)
+// 21. 2-Bit Group-64 Q2 Screening Head (SDK-free Clang port of screen.cu: 2048 CTAs x 256 threads, M = 1..8, wide: ..32)
 DEV uint32_t q2_dequant_f16x2(uint32_t pair, uint32_t scale_h2, uint32_t off_h2) {
     uint32_t bits = 0x64006400u | (pair & 3u) | ((pair & 12u) << 14u);
     uint32_t base = 0x64006400u;
@@ -3051,20 +2941,22 @@ DEV uint32_t q2_dequant_f16x2(uint32_t pair, uint32_t scale_h2, uint32_t off_h2)
 DEV uint32_t lo_dup_h2(uint32_t h2) { uint32_t lo = h2 & 0xffffu; return lo | (lo << 16); }
 DEV uint32_t hi_dup_h2(uint32_t h2) { uint32_t hi = h2 >> 16;     return hi | (hi << 16); }
 
-__global__ __launch_bounds__(256, 2) void k_m5_q2_screen(
+extern "C++" { template <int GROUPS> DEV void q2_screen( // GROUPS of 8 rows share one reading of the codes
+
     const float *hidden_f32, const uint32_t *codes, const uint32_t *scales,
     float *approx_logits, int rows) {
-    __shared__ __align__(16) uint16_t act[8][520];
+    __shared__ __align__(16) uint16_t act[GROUPS * 8][520];
     int tid = threadIdx.x, lane = tid & 31;
     int row = lane >> 2, pair = lane & 3;
     int tile = blockIdx.x * 8 + (tid >> 5); // 0..16383 -> 16384 * 16 = 262144 vocab!
     const uint32_t *packed = codes + (size_t)tile * 48 * 64 + lane;
     const uint32_t *params = scales + (size_t)tile * 48 * 16 + row;
 
-    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    float acc[GROUPS][4];
+    UNROLL for (int q = 0; q < GROUPS; ++q) UNROLL for (int i = 0; i < 4; ++i) acc[q][i] = 0.f;
 
     for (int step = 0; step < 6; ++step) {
-        for (int item = tid; item < 8 * 512; item += 256) {
+        for (int item = tid; item < GROUPS * 8 * 512; item += 256) {
             int sample = item >> 9, col = item & 511;
             act[sample][col] = (sample < rows) ? f32_to_f16(hidden_f32[(size_t)sample * 3072 + step * 512 + col]) : 0;
         }
@@ -3085,14 +2977,16 @@ __global__ __launch_bounds__(256, 2) void k_m5_q2_screen(
                     uint32_t a2 = q2_dequant_f16x2(bits >> 8,  sc_lo, of_lo);
                     uint32_t a3 = q2_dequant_f16x2(bits >> 12, sc_hi, of_hi);
                     int col = grp * 64 + sub * 32 + part * 16 + 2 * pair;
-                    uint32_t b0 = *(const uint32_t *)(&act[row][col]);
-                    uint32_t b1 = *(const uint32_t *)(&act[row][col + 8]);
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                        : "+f"(acc0), "+f"(acc1), "+f"(acc2), "+f"(acc3)
-                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
-                    );
+                    UNROLL for (int q = 0; q < GROUPS; ++q) if (q == 0 || q * 8 < rows) {
+                        uint32_t b0 = *(const uint32_t *)(&act[q * 8 + row][col]);
+                        uint32_t b1 = *(const uint32_t *)(&act[q * 8 + row][col + 8]);
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                            : "+f"(acc[q][0]), "+f"(acc[q][1]), "+f"(acc[q][2]), "+f"(acc[q][3])
+                            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+                        );
+                    }
                 }
             }
         }
@@ -3100,14 +2994,17 @@ __global__ __launch_bounds__(256, 2) void k_m5_q2_screen(
     }
 
     int tok = tile * 16 + row;
-    if (2 * pair < rows) {
-        approx_logits[(size_t)(2 * pair) * 262144 + tok]     = acc0;
-        approx_logits[(size_t)(2 * pair) * 262144 + tok + 8] = acc2;
+    UNROLL for (int q = 0; q < GROUPS; ++q) UNROLL for (int i = 0; i < 4; ++i) {
+        const int m = q * 8 + 2 * pair + (i & 1);
+        if (m < rows) approx_logits[(size_t)m * 262144 + tok + (i >> 1) * 8] = acc[q][i];
     }
-    if (2 * pair + 1 < rows) {
-        approx_logits[(size_t)(2 * pair + 1) * 262144 + tok]     = acc1;
-        approx_logits[(size_t)(2 * pair + 1) * 262144 + tok + 8] = acc3;
-    }
+} }
+
+__global__ __launch_bounds__(256, 2) void k_m5_q2_screen(const float *hidden, const uint32_t *codes, const uint32_t *scales, float *logits, int rows) {
+    q2_screen<1>(hidden, codes, scales, logits, rows);
+}
+__global__ __launch_bounds__(256, 2) void k_m5_q2_screen_wide(const float *hidden, const uint32_t *codes, const uint32_t *scales, float *logits, int rows) {
+    q2_screen<4>(hidden, codes, scales, logits, rows);
 }
 
 // 22. Exact Rescore of Q2-Screened Candidates + Exact Greedy Argmax (256 candidates within margin 12.0 of Q2 best!)
