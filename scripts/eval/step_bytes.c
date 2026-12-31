@@ -1,6 +1,6 @@
 /* How many bytes of weights a writing step of 1 to 4 rows reads, by kind, and how long the step takes. The bytes divided by the speed of
    the memory are the least time a step can take with these weights. It counts what the kernels read of the matrices, not activations,
-   attention keys, norms or drafts, so the true limit is a little higher.
+   attention keys, norms, convolutions, the second look at the best output tokens or drafts, so the real least time is a little longer.
      cc -std=gnu2x -O2 -I.lake/build/cuda scripts/eval/step_bytes.c -o step_bytes -ldl -lm -pthread
      ./step_bytes model.lmn5 ids.bin [GB/s]   # ids.bin: at least 3,000 tokens of ordinary text as int32; needs a quiet GPU */
 #include <stdint.h>
@@ -63,7 +63,7 @@ static int sb_count(void *k, unsigned gx, unsigned gy, unsigned gz, unsigned bx,
     if (SB_IS(gemv_mxfp4) || SB_IS(gemm_mxfp4_m8) || SB_IS(gemm_mxfp4_m8_small)) sb_bytes[0] += SB_INT(5) * SB_INT(6) * 17 / 32;
     else if (SB_IS(gemv_mxfp8)) sb_bytes[1] += SB_INT(5) * SB_INT(6) * 33 / 32;
     else if (SB_IS(linear_bf16)) sb_bytes[2] += SB_INT(3) * SB_INT(4) * 2;
-    else if (SB_IS(q2_screen)) sb_bytes[5] += (double)LMN5_VOCAB * LMN5_HIDDEN / 4;
+    else if (SB_IS(q2_screen)) sb_bytes[5] += (double)LMN5_VOCAB * LMN5_HIDDEN * 5 / 16; /* 2 bits and a pair of 16-bit numbers per 64 */
     else if (SB_IS(moe_w2_sparse)) {
         if (r->cuStreamSynchronize(stream)) return 1;
         sb_expert_layer(a, (int)gy);
