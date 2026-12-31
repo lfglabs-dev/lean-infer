@@ -266,6 +266,13 @@ static void product(void) {
     CHECK(!r->cuMemcpyDtoH_v2(a, da, sizeof a) && !r->cuMemcpyDtoH_v2(b, db, sizeof b) && !memcmp(a, b, sizeof a));
     int busy = 0; for (int i = 0; i < M * N; ++i) busy += a[i] != 0.f && isfinite(a[i]);
     CHECK(busy > M * N * 9 / 10);
+    for (int small = 0; small < 2; ++small) for (int n = 1; n <= 8; ++n) { // the kernels of a writing step, for every number of rows
+        memset(b, 0x55, sizeof b); CHECK(!r->cuMemcpyHtoD_v2(db, b, sizeof b));
+        if (small) RUN(gemm_mxfp4_m8_small, 128, (N + 63) / 64, 1, P(dw), P(dws), P(dx), P(dxs), P(db), &(int32_t){ N }, &(int32_t){ K }, &(int32_t){ n });
+        else RUN(gemm_mxfp4_m8, 128, (N + 63) / 64, 1, P(dw), P(dws), P(dx), P(dxs), P(db), &(int32_t){ N }, &(int32_t){ K }, &(int32_t){ n });
+        CHECK(!r->cuMemcpyDtoH_v2(b, db, sizeof b) && !memcmp(a, b, (size_t)n * N * 4));
+        uint32_t next; memcpy(&next, b + n * N, 4); CHECK(next == 0x55555555u); // nothing written past the last row
+    }
 }
 
 /* one expert with 200 tokens, which both kernels take 64 at a time, against the same tokens in separate calls, bit for bit */
