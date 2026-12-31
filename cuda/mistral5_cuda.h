@@ -39,6 +39,7 @@ enum {
     X(gemm_mxfp8_tc,      "k_m5_gemm_mxfp8_tc") \
     X(gemv_mxfp4,         "k_m5_gemv_mxfp4") \
     X(gemm_mxfp4_m8,      "k_m5_gemm_mxfp4_m8") \
+    X(gemm_mxfp4_m8_small, "k_m5_gemm_mxfp4_m8_small") \
     X(gemm_mxfp4_m16,     "k_m5_gemm_mxfp4_m16") \
     X(gemm_mxfp4_tc,      "k_m5_gemm_mxfp4_tc") \
     X(gemm_bf16_tc,       "k_m5_gemm_bf16_tc") \
@@ -259,7 +260,8 @@ static inline void m5_linear_mxfp(LinferMistral5 *r, void *st, int is_fp4, Dev w
     } else if (M == 1) {
         M5GO(st, gemv_mxfp4, (N + 31) / 32, 1, 256, M5A(w), M5A(ws), M5A(xq), M5A(xs), M5A(y), M5I(N), M5I(K), M5I(M));
     } else if (M <= 8) {
-        M5GO(st, gemm_mxfp4_m8, (N + 63) / 64, 1, 128, M5A(w), M5A(ws), M5A(xq), M5A(xs), M5A(y), M5I(N), M5I(K), M5I(M));
+        if (N <= 4096) M5GO(st, gemm_mxfp4_m8_small, (N + 63) / 64, 1, 128, M5A(w), M5A(ws), M5A(xq), M5A(xs), M5A(y), M5I(N), M5I(K), M5I(M));
+        else M5GO(st, gemm_mxfp4_m8, (N + 63) / 64, 1, 128, M5A(w), M5A(ws), M5A(xq), M5A(xs), M5A(y), M5I(N), M5I(K), M5I(M));
     } else if (M <= 16) {
         M5GO(st, gemm_mxfp4_m16, (N + 63) / 64, 1, 128, M5A(w), M5A(ws), M5A(xq), M5A(xs), M5A(y), M5I(N), M5I(K), M5I(M));
     } else {

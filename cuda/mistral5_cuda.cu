@@ -240,6 +240,14 @@ DEV void cp4z(void *dst, const void *src, int bytes) {
 #define cp_commit() asm volatile("cp.async.commit_group;" : : : "memory")
 #define cp_wait(n) asm volatile("cp.async.wait_group " #n ";" : : : "memory")
 
+// Loads that stay where they are written: the compiler would move plain ones back to where the value is used
+DEV float load1(const float *p) { float v; asm volatile("{ .reg .u64 g; cvta.to.global.u64 g, %1; ld.global.f32 %0, [g]; }" : "=f"(v) : "l"(p)); return v; }
+DEV float4 load4(const float *p) {
+    float4 v;
+    asm volatile("{ .reg .u64 g; cvta.to.global.u64 g, %4; ld.global.v4.f32 {%0, %1, %2, %3}, [g]; }" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    return v;
+}
+
 // Bit i: whether `x` holds in lane i of this warp.
 DEV uint32_t ballot(int x) {
     uint32_t bits;
@@ -805,14 +813,16 @@ __global__ __launch_bounds__(256, 3) void k_m5_gemv_mxfp4(
 // 8c. Bank-Conflict-Free Small/Medium-Batch Tensor Core MXFP4 x MXFP8 GEMMs:
 //     - k_m5_gemm_mxfp4_m8  (M = 2..8  MTP Verify!): BN=64, BM=8,  BK=128 (6.5 KiB SMEM -> 6 CTAs/SM, M=2..8 in M=1 time!)
 //     - k_m5_gemm_mxfp4_m16 (M = 9..16 Parallel c8!): BN=64, BM=16, BK=128 (7.6 KiB SMEM -> 6 CTAs/SM!)
-__global__ __launch_bounds__(128, 6) void k_m5_gemm_mxfp4_m8(
+// AHEAD: 0 or 2 tiles of 128 columns loaded before they are needed. Matrices of few rows run in few blocks, which then wait for memory
+// most of the time (4096 x 3072 on a GB10: 83 us with 0, 51 with 2). With many blocks the larger buffers cost more than they save.
+extern "C++" { template <int AHEAD> DEV void gemm_mxfp4_m8(
     const uint8_t *w_e2m1, const uint8_t *w_ue8m0,
     const uint8_t *x_e4m3, const uint8_t *x_ue8m0,
     float *y_out, int N, int K, int M) {
-    __shared__ __align__(16) uint8_t smem_w[64][80];
-    __shared__ uint8_t smem_ws[64][4];
-    __shared__ __align__(16) uint8_t smem_x[8][144];
-    __shared__ uint8_t smem_xs[8][4];
+    __shared__ __align__(16) uint8_t smem_w[AHEAD + 1][64][80];
+    __shared__ __align__(16) uint8_t smem_ws[AHEAD + 1][64][4];
+    __shared__ __align__(16) uint8_t smem_x[AHEAD + 1][8][144];
+    __shared__ __align__(16) uint8_t smem_xs[AHEAD + 1][8][4];
 
     int tid = threadIdx.x;
     int warp = tid >> 5;
@@ -827,43 +837,47 @@ __global__ __launch_bounds__(128, 6) void k_m5_gemm_mxfp4_m8(
 
     float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
 
-    for (int k0 = 0; k0 < K; k0 += 128) {
-        for (int idx = tid; idx < 64 * 4; idx += 128) {
-            int rw = idx >> 2;
-            int cw = (idx & 3) * 16;
-            uint4 zw = {0, 0, 0, 0};
-            if (bn0 + rw < N) zw = *(const uint4 *)(w_e2m1 + (size_t)(bn0 + rw) * k_bytes + (k0 >> 1) + cw);
-            *(uint4 *)(&smem_w[rw][cw]) = zw;
+    const int nk = K >> 7;
+    for (int k = -AHEAD; k < nk; ++k) {
+        if (AHEAD ? k >= 0 : k > 0) {
+            if (AHEAD) cp_wait(1); // all but the newest tile are there
+            __syncthreads();
         }
-        if (tid < 64) {
-            int rx = tid >> 3;
-            int cx = (tid & 7) * 16;
-            uint4 zx = {0, 0, 0, 0};
-            if (rx < M) zx = *(const uint4 *)(x_e4m3 + (size_t)rx * K + k0 + cx);
-            *(uint4 *)(&smem_x[rx][cx]) = zx;
-            *(uint32_t *)(&smem_ws[tid][0]) = (bn0 + tid < N)
-                ? *(const uint32_t *)(w_ue8m0 + (size_t)(bn0 + tid) * k_blks + (k0 >> 5))
-                : 0x7f7f7f7fu;
-        } else if (tid < 72) {
-            int sr = tid - 64;
-            *(uint32_t *)(&smem_xs[sr][0]) = (sr < M)
-                ? *(const uint32_t *)(x_ue8m0 + (size_t)sr * k_blks + (k0 >> 5))
-                : 0x7f7f7f7fu;
+        const int kn = k + AHEAD;
+        if (kn < nk) {
+            const int sn = kn % (AHEAD + 1);
+            UNROLL for (int p = 0; p < 2; ++p) {
+                const int rw = p * 32 + (tid >> 2), cw = (tid & 3) * 16;
+                cp16(&smem_w[sn][rw][cw], w_e2m1 + (size_t)(bn0 + rw) * k_bytes + kn * 64 + cw);
+            }
+            if (tid < 64) {
+                const int rx = tid >> 3, cx = (tid & 7) * 16;
+                cp16z(&smem_x[sn][rx][cx], x_e4m3 + (size_t)rx * K + kn * 128 + cx, rx < M ? 16 : 0);
+                cp4z(smem_ws[sn][tid], w_ue8m0 + (size_t)(bn0 + tid) * k_blks + kn * 4, 4);
+            } else if (tid < 72) {
+                cp4z(smem_xs[sn][tid - 64], x_ue8m0 + (size_t)(tid - 64) * k_blks + kn * 4, tid - 64 < M ? 4 : 0);
+            }
         }
-        __syncthreads();
+        cp_commit();
+        if (k < 0) continue;
+        if (!AHEAD) {
+            cp_wait(0);
+            __syncthreads();
+        }
 
+        const int s = k % (AHEAD + 1);
         UNROLL for (int ks = 0; ks < 4; ++ks) {
             int kbw = ks * 16;
             int kbx = ks * 32;
-            uint32_t a0 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[r_lo][kbw + t * 2]));
-            uint32_t a1 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[r_hi][kbw + t * 2]));
-            uint32_t a2 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[r_lo][kbw + t * 2 + 8]));
-            uint32_t a3 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[r_hi][kbw + t * 2 + 8]));
-            uint32_t sfa = (t == 0) ? smem_ws[r_lo][ks] : ((t == 1) ? smem_ws[r_hi][ks] : 127u);
+            uint32_t a0 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[s][r_lo][kbw + t * 2]));
+            uint32_t a1 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[s][r_hi][kbw + t * 2]));
+            uint32_t a2 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[s][r_lo][kbw + t * 2 + 8]));
+            uint32_t a3 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[s][r_hi][kbw + t * 2 + 8]));
+            uint32_t sfa = (t == 0) ? smem_ws[s][r_lo][ks] : ((t == 1) ? smem_ws[s][r_hi][ks] : 127u);
 
-            uint32_t b0 = *(const uint32_t *)(&smem_x[g][kbx + t * 4]);
-            uint32_t b1 = *(const uint32_t *)(&smem_x[g][kbx + t * 4 + 16]);
-            uint32_t sfb = (t == 0) ? smem_xs[g][ks] : 127u;
+            uint32_t b0 = *(const uint32_t *)(&smem_x[s][g][kbx + t * 4]);
+            uint32_t b1 = *(const uint32_t *)(&smem_x[s][g][kbx + t * 4 + 16]);
+            uint32_t sfb = (t == 0) ? smem_xs[s][g][ks] : 127u;
             asm volatile(
                 "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e2m1.e4m3.f32.ue8m0 "
                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};\n"
@@ -871,7 +885,6 @@ __global__ __launch_bounds__(128, 6) void k_m5_gemm_mxfp4_m8(
                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb)
             );
         }
-        __syncthreads();
     }
 
     int n0 = bn0 + r_lo, n1 = bn0 + r_hi;
@@ -884,6 +897,13 @@ __global__ __launch_bounds__(128, 6) void k_m5_gemm_mxfp4_m8(
         if (n0 < N) y_out[(size_t)(m0 + 1) * N + n0] = bf16_round(acc1);
         if (n1 < N) y_out[(size_t)(m0 + 1) * N + n1] = bf16_round(acc3);
     }
+}
+} // extern "C++"
+__global__ __launch_bounds__(128, 6) void k_m5_gemm_mxfp4_m8(const uint8_t *w, const uint8_t *ws, const uint8_t *x, const uint8_t *xs, float *y, int N, int K, int M) {
+    gemm_mxfp4_m8<0>(w, ws, x, xs, y, N, K, M);
+}
+__global__ __launch_bounds__(128, 4) void k_m5_gemm_mxfp4_m8_small(const uint8_t *w, const uint8_t *ws, const uint8_t *x, const uint8_t *xs, float *y, int N, int K, int M) {
+    gemm_mxfp4_m8<2>(w, ws, x, xs, y, N, K, M);
 }
 
 __global__ __launch_bounds__(128, 6) void k_m5_gemm_mxfp4_m16(
@@ -1366,9 +1386,11 @@ __global__ __launch_bounds__(128, 2) void k_m5_gdp_recurrence(
     float *st_base = ssm_state + ((size_t)slot * 24 + h) * (64 * 128);
 
     float s_reg[64];
-    UNROLL for (int j = 0; j < 64; ++j) {
-        s_reg[j] = st_base[iv * 128 + khalf * 64 + j];
+    UNROLL for (int j = 0; j < 64; j += 4) { // 16 bytes at a time: every access of a warp touches 32 cache lines
+        const float4 v = load4(st_base + iv * 128 + khalf * 64 + j);
+        s_reg[j] = v.x; s_reg[j + 1] = v.y; s_reg[j + 2] = v.z; s_reg[j + 3] = v.w;
     }
+    const int zero = (tid & 31) - shfl_xor_i32(tid & 31, 0); // always 0, see k_m5_gdp_rec_prefill
 
     float neg_exp_a = -expf_exact(a_log[h]);
     float dt_b = dt_bias[h];
@@ -1376,16 +1398,25 @@ __global__ __launch_bounds__(128, 2) void k_m5_gdp_recurrence(
 
     for (int t = m_start; t < m_end; ++t) {
         const float *conv_t = qkv_conv + (size_t)t * 16896;
-        const float *db_t   = decay_beta + (size_t)t * 96;
+        const float *db_t   = decay_beta + (size_t)t * 96 + zero;
+        // Everything this token needs, asked for at once: one wait for memory instead of one per step
+        const float dt_in = load1(db_t + h), q_elem = load1(conv_t + h * 128 + tid);
+        const float gate = load1(qkv_gate_raw + (size_t)t * 18432 + 16896 + h * 64 + iv);
+        float k_in[3], v_ins[3], b_in[3];
+        UNROLL for (int r = 0; r < 3; ++r) {
+            k_in[r]  = load1(conv_t + 3072 + (h * 3 + r) * 128 + tid);
+            v_ins[r] = load1(conv_t + 12288 + (h * 3 + r) * 64 + iv);
+            b_in[r]  = load1(db_t + 24 + h * 3 + r);
+        }
 
         // 1) Exponential decay
-        float g = neg_exp_a * softplusf(db_t[h] + dt_b);
+        float g = neg_exp_a * softplusf(dt_in + dt_b);
         float eg = expf_exact(g);
         UNROLL for (int j = 0; j < 64; ++j) s_reg[j] *= eg;
 
         // 2) 3 sequential Householder rank-1 updates (head-major k[24, 3, 128], v[24, 3, 64], beta[24, 3])
         UNROLL for (int r = 0; r < 3; ++r) {
-            float kv_elem = conv_t[3072 + (h * 3 + r) * 128 + tid];
+            float kv_elem = k_in[r];
             float ksq = warp_sum(kv_elem * kv_elem);
             if ((tid & 31) == 0) smem_red[tid >> 5] = ksq;
             __syncthreads();
@@ -1399,15 +1430,14 @@ __global__ __launch_bounds__(128, 2) void k_m5_gdp_recurrence(
             __syncthreads();
 
             float sk = smem_part[0][iv] + smem_part[1][iv];
-            float v_in = conv_t[12288 + (h * 3 + r) * 64 + iv];
-            float beta = sigm(db_t[24 + h * 3 + r]);
+            float v_in = v_ins[r];
+            float beta = sigm(b_in[r]);
             float v_upd = (v_in - sk) * beta;
             UNROLL for (int j = 0; j < 64; ++j) s_reg[j] = fmaf(v_upd, smem_vec[khalf * 64 + j], s_reg[j]);
             __syncthreads();
         }
 
         // 3) Readout with L2-normalized q * 128^-0.5
-        float q_elem = conv_t[h * 128 + tid];
         float qsq = warp_sum(q_elem * q_elem);
         if ((tid & 31) == 0) smem_red[tid >> 5] = qsq;
         __syncthreads();
@@ -1423,7 +1453,6 @@ __global__ __launch_bounds__(128, 2) void k_m5_gdp_recurrence(
         // 4) RMSNormGated(group=64, eps=1e-5, norm_before_gate=False) + MXFP8 quantize (2 blocks of 32 per head!)
         if (khalf == 0) {
             float raw_o = bf16_round(smem_part[0][iv] + smem_part[1][iv]);
-            float gate = qkv_gate_raw[(size_t)t * 18432 + 16896 + h * 64 + iv];
             float gated = raw_o * siluf(gate);
             float gsq = warp_sum(gated * gated);
             if ((iv & 31) == 0) smem_red[iv >> 5] = gsq;
@@ -1431,7 +1460,6 @@ __global__ __launch_bounds__(128, 2) void k_m5_gdp_recurrence(
         __syncthreads();
         if (khalf == 0) {
             float raw_o = bf16_round(smem_part[0][iv] + smem_part[1][iv]);
-            float gate = qkv_gate_raw[(size_t)t * 18432 + 16896 + h * 64 + iv];
             float gated = raw_o * siluf(gate);
             float rms = rsqrtf_exact((smem_red[0] + smem_red[1]) * (1.0f / 64.0f) + 1e-5f);
             float y = bf16_round(gated * rms * on_w);
@@ -1447,13 +1475,12 @@ __global__ __launch_bounds__(128, 2) void k_m5_gdp_recurrence(
 
         if (snap_ssm) {
             float *sp = snap_ssm + ((size_t)t * 24 + h) * (64 * 128);
-            UNROLL for (int j = 0; j < 64; ++j) sp[iv * 128 + khalf * 64 + j] = s_reg[j];
+            UNROLL for (int j = 0; j < 64; j += 4) *(float4 *)(sp + iv * 128 + khalf * 64 + j) = (float4){ s_reg[j], s_reg[j + 1], s_reg[j + 2], s_reg[j + 3] };
         }
     }
 
-    UNROLL for (int j = 0; j < 64; ++j) {
-        st_base[iv * 128 + khalf * 64 + j] = s_reg[j];
-    }
+    UNROLL for (int j = 0; j < 64; j += 4)
+        *(float4 *)(st_base + iv * 128 + khalf * 64 + j) = (float4){ s_reg[j], s_reg[j + 1], s_reg[j + 2], s_reg[j + 3] };
 }
 
 // 11a. 2D Parallel Pre-Normalization & Decay/Beta Prep for GDP Prefill (Grid: (24 heads, M), Block: 128 = 4 warps!):
@@ -1490,13 +1517,6 @@ __global__ void k_m5_gdp_prep_prefill(
 // 11b. Barrier-Free 4-Row/Warp GDP 3-Householder Prefill Recurrence (seq_mode == 1, M > 8):
 //      Grid: (24 heads, 4 v-tiles = 96 CTAs!), Block: 128 threads (4 warps x 4 iv rows/warp = 16 iv rows/CTA!).
 //      4x fewer q/k loads & 4x higher ILP with ZERO transcendentals & ZERO barriers!
-// Loads that stay where they are written: the compiler would move plain ones back to where the value is used
-DEV float load1(const float *p) { float v; asm volatile("{ .reg .u64 g; cvta.to.global.u64 g, %1; ld.global.f32 %0, [g]; }" : "=f"(v) : "l"(p)); return v; }
-DEV float4 load4(const float *p) {
-    float4 v;
-    asm volatile("{ .reg .u64 g; cvta.to.global.u64 g, %4; ld.global.v4.f32 {%0, %1, %2, %3}, [g]; }" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
-    return v;
-}
 struct RecIn { float4 k[3], v[3], q; float beta[3], eg; }; // what one lane needs of one token
 DEV void rec_load(RecIn &x, const float *qkv_conv, const float *decay_beta, int t, int h, int iv_base, int k0, int zero) {
     const float *conv_t = qkv_conv + (size_t)t * 16896;
@@ -2923,7 +2943,12 @@ __global__ void k_m5_q2_candidates(const float *approx_logits, int32_t *cand_ids
 
     const float *row = approx_logits + (size_t)m * 262144;
     float mx = -1e30f;
-    for (int i = tid; i < 262144; i += 256) mx = fmaxf(mx, row[i]);
+    // 16 numbers per thread and round: one at a time, waiting for memory took ten times as long as the comparisons
+    for (int i = tid * 4; i < 262144; i += 4096) {
+        float4 v[4];
+        UNROLL for (int u = 0; u < 4; ++u) v[u] = load4(row + i + u * 1024);
+        UNROLL for (int u = 0; u < 4; ++u) mx = fmaxf(mx, fmaxf(fmaxf(v[u].x, v[u].y), fmaxf(v[u].z, v[u].w)));
+    }
     int w = tid >> 5, lane = tid & 31;
     mx = warp_max(mx);
     if (lane == 0) smem_max[w] = mx;
@@ -2942,11 +2967,19 @@ __global__ void k_m5_q2_candidates(const float *approx_logits, int32_t *cand_ids
     for (float margin = 11.0f;; margin = margin > 8.0f ? 7.0f : margin > 0.5f ? margin * 0.5f : 0.0f) {
         float cutoff = s_best - margin;
         int left = margin > 0.0f ? 1024 : 8;
-        for (int i = tid; i < 262144 && left > 0; i += 256) {
-            if (row[i] >= cutoff) {
-                int pos = __nvvm_atom_add_gen_i(&s_cnt, 1);
-                if (pos < 2048) out[pos] = i;
-                --left;
+        for (int i = tid * 4; i < 262144 && left > 0; i += 4096) {
+            float4 v[4];
+            UNROLL for (int u = 0; u < 4; ++u) v[u] = load4(row + i + u * 1024);
+            UNROLL for (int u = 0; u < 4; ++u) {
+                if (!(fmaxf(fmaxf(v[u].x, v[u].y), fmaxf(v[u].z, v[u].w)) >= cutoff)) continue;
+                const float x[4] = { v[u].x, v[u].y, v[u].z, v[u].w };
+                for (int j = 0; j < 4; ++j) {
+                    if (x[j] >= cutoff && left > 0) {
+                        int pos = __nvvm_atom_add_gen_i(&s_cnt, 1);
+                        if (pos < 2048) out[pos] = i + u * 1024 + j;
+                        --left;
+                    }
+                }
             }
         }
         __syncthreads();
