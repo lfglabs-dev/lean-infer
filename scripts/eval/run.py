@@ -149,7 +149,7 @@ def run(a):
             "suites": a.suites, "set": a.set, "count": a.count, "parallel": a.parallel, "timeout": a.timeout, "left out": len(chosen) - len(items),
             "ids": digest(i["id"] for i in items), "questions": digest(x for i in items for x in (i["prompt"], i["answer"])),
             "lean": [a.toolchain, a.libraries] if lean else None,
-            "code": digest((here / f).read_text() for f in ("run.py", "suites.py", "lean_check.py", "verdict.lean", "code_check.py", "contest_run.py", "sandbox.py", "ifeval.py", "calls.py", "turns.py", "replay.py")), "url": a.url}
+            "code": digest((here / f).read_text() for f in ("run.py", "suites.py", "lean_check.py", "verdict.lean", "code_check.py", "contest_run.py", "sandbox.py", "ifeval.py", "calls.py", "turns.py", "replay.py", "long.py")), "url": a.url}
     done = 0
     if a.resume:
         old, lines, whole = load(a.out)
