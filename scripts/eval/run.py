@@ -151,7 +151,8 @@ def run(a):
                                       ("length_constraints:number_sentences", "language:response_language")])  # stops here if nltk's data or langdetect is missing
     items = provable(chosen, checkers.get("lean"))
     here = Path(__file__).parent
-    head = {"settings": {"model": a.model, "max_tokens": a.max_tokens, "temperature": a.temperature, "seed": a.seed, "reasoning_effort": a.effort},
+    head = {"settings": {"model": a.model, "max_tokens": a.max_tokens, "temperature": a.temperature, "seed": a.seed, "reasoning_effort": a.effort}
+            | ({} if a.think is None else {"thinking_token_budget": a.think}),
             "suites": a.suites, "set": a.set, "count": a.count, "parallel": a.parallel, "timeout": a.timeout, "left out": len(chosen) - len(items),
             "ids": digest(i["id"] for i in items), "questions": digest(x for i in items for x in (i["prompt"], i["answer"])),
             "lean": [a.toolchain, a.libraries] if lean else None,
@@ -283,11 +284,14 @@ def versus(a):
 
 
 def comparable(ha, hb):
-    """Stops unless two runs differ in the model alone, or in the number of requests at once: the questions and settings of each request are then
+    """Stops unless two runs differ in the model or the limit on the reasoning alone, or in the number of requests at once: the questions and settings of each request are then
     the same, but not the load on the server, so the times cannot be compared."""
-    plain = [{k: v for k, v in h.items() if k not in ("settings", "url", "parallel")} | {k: v for k, v in h["settings"].items() if k != "model"} for h in (ha, hb)]
+    plain = [{k: v for k, v in h.items() if k not in ("settings", "url", "parallel")} | {k: v for k, v in h["settings"].items() if k not in ("model", "thinking_token_budget")} for h in (ha, hb)]
     if plain[0] != plain[1]:
         raise SystemExit("the runs differ in more than the model: " + ", ".join(sorted(k for k in plain[0].keys() | plain[1].keys() if plain[0].get(k) != plain[1].get(k))))
+    limits = [h["settings"].get("thinking_token_budget") for h in (ha, hb)]
+    if limits[0] != limits[1]:
+        print(f"  limits on the reasoning: {limits[0]} and {limits[1]}")
     if ha["parallel"] != hb["parallel"]:
         print(f"  {ha['parallel']} and {hb['parallel']} requests at once: compare the answers, not the seconds")
 
@@ -370,6 +374,7 @@ def main():
     q.add_argument("--set", choices=("calibration", "validation", "heldout"), required=True)
     q.add_argument("--effort", choices=("off", "low", "high", "xhigh"), default="high")
     q.add_argument("--temperature", type=float, default=0.0)
+    q.add_argument("--think", type=int, help="limit on the reasoning tokens of an answer (thinking_token_budget)")
     for name, value in (("count", 100), ("seed", 1), ("max-tokens", 8192), ("parallel", 4), ("timeout", 1800)):
         q.add_argument(f"--{name}", type=int, default=value)
     q.add_argument("--toolchain"), q.add_argument("--libraries"), q.add_argument("--resume", action="store_true")

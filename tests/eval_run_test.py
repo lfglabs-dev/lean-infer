@@ -125,7 +125,7 @@ class Run(unittest.TestCase):
 
     def ask(self, model, **k):
         a = SimpleNamespace(**{"url": f"http://127.0.0.1:{self.server.server_port}", "model": model, "suites": "s", "set": "heldout", "count": 70, "seed": 1, "data": None,
-                               "max_tokens": 99, "temperature": 0.0, "effort": "low", "parallel": 4, "timeout": 5, "toolchain": None, "libraries": None, "resume": False,
+                               "max_tokens": 99, "temperature": 0.0, "effort": "low", "think": None, "parallel": 4, "timeout": 5, "toolchain": None, "libraries": None, "resume": False,
                                "out": str(self.folder / model)} | k)
         with contextlib.redirect_stdout(io.StringIO()) as out:
             run.run(a)
@@ -185,6 +185,10 @@ class Run(unittest.TestCase):
             self.assertRaises(SystemExit, self.report, first, self.ask(name, **change)[0])
         self.assertIn("4 and 2 requests at once: compare the answers, not the seconds", self.report(first, self.ask("e", parallel=2)[0]))
         self.assertNotIn("at once", self.report(first, first))
+        limited = self.ask("t", think=9)[0]
+        self.assertEqual(run.load(limited)[0]["settings"]["thinking_token_budget"], 9)
+        self.assertNotIn("thinking_token_budget", run.load(first)[0]["settings"])
+        self.assertIn("limits on the reasoning: None and 9", self.report(first, limited))
         with contextlib.redirect_stdout(io.StringIO()) as text:
             self.assertRaises(SystemExit, run.report, [first, self.ask("h", parallel=2, seed=2)[0]])
         self.assertNotIn("at once", text.getvalue())  # no advice for a comparison that is refused

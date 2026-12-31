@@ -54,7 +54,7 @@ class Writing(unittest.TestCase):
             return "A" if bias[0] or text.index("secret good") < text.index("secret bad") else "B", 1, "judge", "stop"
 
         def ask(model, **k):
-            a = SimpleNamespace(**{"url": "u", "model": model, "suites": "writing", "set": "heldout", "count": 999, "seed": 1, "data": None, "max_tokens": 99, "temperature": 0.0, "effort": "low",
+            a = SimpleNamespace(**{"url": "u", "model": model, "suites": "writing", "set": "heldout", "count": 999, "seed": 1, "data": None, "max_tokens": 99, "temperature": 0.0, "effort": "low", "think": None,
                                    "parallel": 2, "timeout": 5, "toolchain": None, "libraries": None, "resume": False, "out": str(Path(folder.name, model + "".join(k)))} | k)
             with contextlib.redirect_stdout(io.StringIO()):
                 run.run(a)

@@ -2,6 +2,7 @@ import LeanInfer.Contracts.BankPreload
 import LeanInfer.Pack.LinferFormat
 import LeanInfer.Models.Qwen4
 import LeanInfer.Contracts.MtpTree
+import LeanInfer.Contracts.ThinkCap
 import LeanInfer.Contracts.TuneReceipts
 import LeanInfer.Host.OdirectFfi
 import LeanInfer.Host.EngramIo
@@ -1415,6 +1416,8 @@ structure SamplingParams where
   refusalAlpha     : Float := 0.0
   /-- Start from the kept state of an earlier prompt with the same beginning. -/
   reusePrompt      : Bool := true
+  /-- Limit on the reasoning tokens of the answer, if the request sets one. -/
+  thinkCap?        : Option ThinkCap := none
   deriving Repr, Inhabited
 
 namespace SamplingParams
@@ -1560,6 +1563,7 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
   let residentPositions ← getResidentPositions
   let whole : UInt32 := if sampling.reusePrompt then 0 else 2
   let t0 ← IO.monoMsNow
+  let mut cap? := sampling.thinkCap?
   if !greedy && top == 0 then
     -- Sampled decode: prefill `prompt[0..n-1)` (when `n >= 2` and last prompt token is text) so token #0 is sampled from true logits too.
     let mut rng := if sampling.seed == 0 then (t0.toUInt64 ^^^ 0x9E3779B97F4A7C15) else sampling.seed
@@ -1585,6 +1589,10 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
       let pk ← residentPrefillMm (u32ArrayToByteArray (promptIds.map (·.toUInt32))) imagesBlob whole
       expPromptLen := (pk >>> 32).toNat
       firstTok := pk.toUInt32.toNat
+    if let some c := cap? then
+      let (t, c1) := c.step firstTok
+      firstTok := t
+      cap? := some c1
     let reused := (← residentReused 0).toNat
     let t1 ← IO.monoMsNow
     let stats0 : RuntimeGenStats := {
@@ -1598,8 +1606,13 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
     while emitted.size < maxNewTokens && expPromptLen + emitted.size < residentPositions do
       let vOut ← residentVerify (u32ArrayToByteArray #[anchor.toUInt32]) 1
       residentAccept 1
-      let (nxt, rngNext) := sampleFromLogitsBa vOut 4 rt.dims.vocabSize sampling counts rng
+      let (drawn, rngNext) := sampleFromLogitsBa vOut 4 rt.dims.vocabSize sampling counts rng
       rng := rngNext
+      let mut nxt := drawn
+      if let some c := cap? then
+        let (t, c1) := c.step drawn
+        nxt := t
+        cap? := some c1
       if isStop nxt then break
       counts := bumpCount counts nxt
       emitted := emitted.push nxt
@@ -1611,7 +1624,7 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
   let crowded := imagesBlob.isEmpty && ((← residentCrowded 0) != 0)
   -- When sampling, the last prompt token is run by the first step, which returns the scores after it.
   let runIds := if top > 0 then promptIds.pop else promptIds
-  let (runLen, first) ←
+  let (runLen, first0) ←
     if imagesBlob.isEmpty then
       let f ← residentPrefill (u32ArrayToByteArray (runIds.map (·.toUInt32))) (whole + if width > 1 then 1 else 0)
       pure (runIds.size, f)
@@ -1619,6 +1632,12 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
       let pk ← residentPrefillMm (u32ArrayToByteArray (runIds.map (·.toUInt32))) imagesBlob (whole + if width > 1 then 1 else 0)
       pure ((pk >>> 32).toNat, pk.toUInt32)
   let expPromptLen := if top > 0 then runLen + 1 else runLen
+  let mut first := first0
+  if top == 0 then
+    if let some c := cap? then
+      let (t, c1) := c.step first0.toNat
+      first := t.toUInt32
+      cap? := some c1
   let reused := (← residentReused 0).toNat
   let t1 ← IO.monoMsNow
   let mut stats : RuntimeGenStats := {
@@ -1638,6 +1657,7 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
     let room := residentPositions + 1 - expPromptLen - emitted.size
     -- When sampling, the last prompt token is still to run: it may take the last position, and beyond that the engine reports the limit.
     if !emitted.isEmpty && expPromptLen + emitted.size ≥ residentPositions then break
+    -- Also while the server writes the end of a reasoning itself: the drafter of Qwen4 must follow every step.
     let w := min (min width (maxNewTokens - emitted.size + 1)) (max 1 room)
     let mut chain : Array Nat := #[anchor]
     let mut target : List Nat := []
@@ -1675,13 +1695,18 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
       { nodes := chain.size, parentIdx := (List.range chain.size).map fun i => i - 1 }
     let some r := verifyMtpDraft tree chain.toList target
       | throw (IO.userError "resident decode: malformed draft tree")
-    if top > 0 then rng := rngs[r.emittedTokens.length - 1]!
+    let mut kept := r.emittedTokens
+    if let some c := cap? then
+      let (ts, c1) := c.run kept
+      kept := ts
+      cap? := some c1
+    if top > 0 then rng := rngs[kept.length - 1]!
     match place with
-    | some slot => residentKeep slot r.emittedTokens.length.toUInt32
-    | none => residentAccept r.emittedTokens.length.toUInt32
-    stats := { stats with mtpSteps := stats.mtpSteps + 1, mtpAccepted := stats.mtpAccepted + r.emittedTokens.length - 1 }
+    | some slot => residentKeep slot kept.length.toUInt32
+    | none => residentAccept kept.length.toUInt32
+    stats := { stats with mtpSteps := stats.mtpSteps + 1, mtpAccepted := stats.mtpAccepted + kept.length - 1 }
     let mut stepValid : Array Nat := #[]
-    for tok in r.emittedTokens do
+    for tok in kept do
       if !stopped && emitted.size < maxNewTokens then
         if isStop tok then stopped := true
         else
@@ -1739,6 +1764,8 @@ def generateTokensStream (rt : Qwen4Runtime) (promptIds : Array UInt32) (maxNewT
     if publishTelemetry then
       telemetrySet 0 0 (← total result.1.length).toUInt32
     return result
+  if sampling.thinkCap?.isSome then
+    throw (IO.userError "thinking_token_budget needs LINFER_RESIDENT")
   let t0 ← IO.monoMsNow
   let mut cache := Qwen4CacheState.empty d
   let mut pos := 0
