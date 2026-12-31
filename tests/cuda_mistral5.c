@@ -422,7 +422,7 @@ static void screen(void) {
     enum { BLOCKS = 8, TILES = BLOCKS * 8, ROWS = 33, V = 262144 };
     static uint32_t codes[TILES * 48 * 64], scales[TILES * 48 * 16]; static float h[ROWS * 3072], y[2][ROWS][TILES * 16];
     for (size_t i = 0; i < sizeof codes / 4; ++i) codes[i] = bits(rnd()) * 2654435761u;
-    for (size_t i = 0; i < sizeof scales / 4; ++i) scales[i] = (0x2c00u + (uint32_t)(i * 7 % 512)) | (0xb000u + (uint32_t)(i * 5 % 512)) << 16; /* step about 0.3, offset about -0.13 */
+    for (size_t i = 0; i < sizeof scales / 4; ++i) scales[i] = (0x2c00u + (uint32_t)(i * 7 % 512)) | (0xb000u + (uint32_t)(i * 5 % 512)) << 16; /* step 0.06 to 0.09, offset -0.13 to -0.19 */
     for (int i = 0; i < ROWS * 3072; ++i) h[i] = rnd();
     Dev dc = room(sizeof codes), ds = room(sizeof scales), dh = room(sizeof h), dy = room((size_t)ROWS * V * 4);
     CHECK(!r->cuMemcpyHtoD_v2(dc, codes, sizeof codes) && !r->cuMemcpyHtoD_v2(ds, scales, sizeof scales) && !r->cuMemcpyHtoD_v2(dh, h, sizeof h));
