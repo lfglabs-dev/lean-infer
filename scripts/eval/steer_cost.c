@@ -34,6 +34,7 @@ int main(int argc, char **argv) {
     LinferMistral5 *r;
     if (argc != 2) { fprintf(stderr, "usage: %s model.lmn5\n", argv[0]); return 2; }
     if (linfer_m5_open(&r, argv[1])) { fprintf(stderr, "%s\n", r ? r->err : "no memory"); return 1; }
+    r->fresh = 1; /* read every prompt in full, also a repeated one */
     srand(1);
     for (int i = 0; i < SC_PROMPT; ++i) tok[i] = 1000 + rand() % 60000;
     for (int w = 0; w < SC_KINDS; ++w) {
