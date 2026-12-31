@@ -565,6 +565,22 @@ def parseSamplingParamsJson (body : String) : Qwen4Runtime.SamplingParams :=
     reusePrompt      := (compact.splitOn "\"cache_prompt\":false").length ≤ 1
     refusalAlpha     := if alpha > 0.0 then (if alpha < 1.0 then alpha else 1.0) else 0.0 }
 
+/-- The sentence that leads from a reasoning cut short to the answer. -/
+def thinkWrapUp : String := "\n\nI have to give the solution based on the reasoning directly now.\n"
+
+/-- The limit asked for with `"thinking_token_budget":N` (the name vLLM uses). None if the field is missing, `null` or negative.
+    `inside`: the prompt already starts the reasoning. -/
+def parseThinkCap (tok? : Option Qwen4Tokenizer) (body : String) (inside : Bool) : Option ThinkCap := do
+  let tok ← tok?
+  match (stripJsonWs body).splitOn "\"thinking_token_budget\":" with
+  | _ :: rest :: _ =>
+    let n ← (rest.takeWhile fun c => '0' ≤ c && c ≤ '9').toNat?
+    some { openId := (if tok.isTekken then tekkenThinkOId else qwen4ThinkOId).toNat
+           closeId := (if tok.isTekken then tekkenThinkCId else qwen4ThinkCId).toNat
+           wrapUp := (encodeSegment tok thinkWrapUp false).toList.map (·.toNat)
+           left := n, inside := inside }
+  | _ => none
+
 /-- Tokens requested for one loopback completion (capped at 32). -/
 def requestedTokens (body : String) : Nat :=
   let n := jsonMaxTokens body 8
@@ -1628,7 +1644,7 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
         | none =>
           (#[rt.dims.eosTokenId.toUInt32], [], [])
       let imagesBlob ← resolveImagesBlob imgUrls
-      let sampling := parseSamplingParamsJson body
+      let sampling := { parseSamplingParamsJson body with thinkCap? := parseThinkCap state.tokenizer body thinkPrefilled }
       let maxNew := requestedRuntimeTokens body
       let (tokens, stats) ← try
         rt.generateTokensStream promptIds maxNew state.mtpWidth state.tokenizer 64 8 true imagesBlob sampling none
@@ -1874,7 +1890,7 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
     let resp := HttpResponse.json 400 (errorJson (toString e))
     discard <| writeAll clientFd resp.toWireBytes false
     return
-  let sampling := parseSamplingParamsJson body
+  let sampling := { parseSamplingParamsJson body with thinkCap? := parseThinkCap state.tokenizer body thinkPrefilled }
   let maxNew := requestedRuntimeTokens body
   let sseHead :=
     "HTTP/1.1 200 OK\r\n" ++

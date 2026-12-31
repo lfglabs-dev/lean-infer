@@ -14,7 +14,7 @@ The following `linfer-serve` paths have been run by the maintainers on a single 
 | [LightOnOCR-3-4B](LeanInfer/Models/LightOnOcr3.lean) | Qwen3.5-VL document recognition with optional hot-swappable LoRA | `--ocr-model` ([`.locr`](scripts/pack_lighton_ocr3.py)), `--vit-model`, optional `--lora-adapter` | `/v1/ocr`, `/v1/lora/reload` |
 | [Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B-seq-cls](LeanInfer/Models/Qwen3EmbedRerank.lean) | Shared embedding and sequence-classification service | `--tei-model` ([`.ltei`](scripts/pack_qwen3_tei.py)) | `/v1/embeddings`, `/embed`, `/rerank` |
 
-See the [CLI options](LeanInfer/Host/ServeCli.lean) and [HTTP handlers](LeanInfer/Host/Serve.lean) for request formats. `GET /health` checks server availability; test the relevant task route to validate inference.
+See the [CLI options](LeanInfer/Host/ServeCli.lean) and [HTTP handlers](LeanInfer/Host/Serve.lean) for request formats. `thinking_token_budget` in a chat request [limits the reasoning](SPEC_CARDS/THINKING_LIMIT.md). `GET /health` checks server availability; test the relevant task route to validate inference.
 
 **Architecture declarations vs. serving.** The [registry](LeanInfer/Models/Registry.lean) also describes Qwen3-8B, Llama 3 8B, Llama 4 Scout, DeepSeek-V3 and Gemma 3 4B for graph validation and planning. These entries do not imply end-to-end serving support. See [packing policies](docs/MODEL_REGISTRY.md).
 

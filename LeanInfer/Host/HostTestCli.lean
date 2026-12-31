@@ -531,7 +531,8 @@ def tokenizerChecks : IO (Array Bool) := do
     let listAfter (text : List Nat) : List UInt32 :=
       let h := text.foldl (fun h t => (h * 31 + t + 7) % 1009) 1
       (List.range 5).flatMap fun k => [((h + k * k) % 9).toUInt32, (Float.ofNat (20 - k * (1 + h % 3)) / 4.0).toFloat32.toBits]
-    let write (seed width : Nat) : List Nat × Nat := Id.run do
+    let write (seed width : Nat) (limit : Option ThinkCap := none) : List Nat × Nat := Id.run do
+      let mut cap := limit
       let mut text := [3]
       let mut rng := seed.toUInt64
       let mut kept := 0
@@ -546,18 +547,35 @@ def tokenizerChecks : IO (Array Bool) := do
         let (target, rngs) := Qwen4Runtime.drawAfterChain lists 0 5 width { temperature := 1.0, minP := 0.01 } rng
         let tree : MtpTreeSpec := { nodes := width, parentIdx := (List.range width).map fun i => i - 1 }
         let some r := verifyMtpDraft tree chain target | return ([], 0)
-        rng := rngs[r.emittedTokens.length - 1]!
-        kept := kept + r.emittedTokens.length - 1
-        text := text ++ r.emittedTokens
+        let mut new := r.emittedTokens
+        if let some c := cap then
+          let (ts, c1) := c.run new
+          new := ts
+          cap := some c1
+        rng := rngs[new.length - 1]!
+        kept := kept + new.length - 1
+        text := text ++ new
       return (text.take 40, kept)
     let draftsOk := (List.range 40).all fun s =>
       let alone := write (s + 1) 1
       alone.1.length == 40 && [2, 3, 5].all fun w => let q := write (s + 1) w; q.1 == alone.1 && q.2 > 0
+    -- With a limit on the reasoning (token 1 opens, 2 ends it, 11 12 lead to the end) drafts must not change the answer either.
+    let limitsOk := (List.range 40).all fun s => [0, 1, 4, 9].all fun n =>
+      let cap : ThinkCap := { openId := 1, closeId := 2, wrapUp := [11, 12], left := n, inside := true }
+      let alone := (write (s + 1) 1 (some cap)).1
+      let first := (alone.drop 1).takeWhile (· != 2)
+      first.length ≤ n + 2 && (first.length < n + 2 || first.drop n == [11, 12]) &&
+        [2, 3, 5].all fun w => (write (s + 1) w (some cap)).1 == alone
+    let capOf (field : String) := parseThinkCap (some mtok) ("{" ++ field ++ "\"messages\":[]}") false
+    let limitFieldOk := (capOf "\"thinking_token_budget\" : 12,").map (fun c => (c.left, c.openId, c.closeId, c.inside)) == some (12, 34, 35, false) &&
+      (capOf "\"thinking_token_budget\":0,").map (·.left) == some 0 &&
+      ["", "\"thinking_token_budget\":null,", "\"thinking_token_budget\":-1,", "\"user\":\"\\\"thinking_token_budget\\\":5\","].all fun f => (capOf f).isNone
     let smallNumbers := ([("5e-3", 0.005), ("1E-06", 1.0e-6), ("2.5e-1", 0.25), ("1e-999", 0.0), ("0.5", 0.5), ("1e999", 1.0), ("3e+0", 1.0), ("1e", 0.0), ("0e999", 0.0), ("0.0e400", 0.0)]).all
       fun (txt, want) => ((parseSamplingParamsJson ("{\"min_p\":" ++ txt ++ ",\"n\":1}")).minP - want).abs < 1.0e-9
     let hot := (parseSamplingParamsJson "{\"temperature\":1e999}").temperature == 1.0e6
     let mHealth := healthJson { prefixEntries := 0, tokenizer := some mtok }
-    results := results.push (← check "synthetic Tekken v15 parse, InstructTokenizerV15, [THINK]/[TOOL_CALLS] & min_p" (
+    results := results.push (← check "synthetic Tekken v15 parse, InstructTokenizerV15, [THINK]/[TOOL_CALLS] & min_p, limit on reasoning" (
+      limitsOk && limitFieldOk &&
       mtok.isTekken && mtok.idToBytes.size == 45 && abIds == #[43] &&
       chatHigh[0]! == 1 && chatHigh.contains 17 && chatHigh.contains 36 && chatHigh.contains 37 &&
       !chatOff.contains 36 && toolsOk &&
