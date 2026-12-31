@@ -81,7 +81,38 @@ typedef struct { RHyper a, m; int sa; RMat qkv, z, da, db, out, q, k, v, o, gate
 typedef struct { int32_t tok[RCHUNK]; int64_t rows[RCHUNK * 16]; RStep st; RRow row[RCHATS]; } RSlot; // pinned staging
 
 typedef struct { int used, pos, np, base, open, hid; int32_t last[2], t[RSTEP]; } RChat; // last: newest first. open: tokens of a step that waits for keep. hid: rows in chid that the drafter has not seen, 0 if the chat cannot draft; t: the tokens after them, all but the newest (with an open step: its tokens)
-typedef struct { int slot, width, n, drafted; int32_t tok[RSTEP], next[RSTEP]; void *top; } RAsk; // top: NULL, or room for the best tokens after each (Mistral only)
+// The best RTOP tokens after a row for a sampler on the host: highest score first, equal scores by token.
+// What is not a number or -inf is left out; the rest of `out` is then filled with token 0 at -inf.
+enum { RTOP = 256 };
+typedef struct { uint32_t tok; float score; } RTop;
+static inline int r_top_after(RTop a, RTop b) { return a.score < b.score || (a.score == b.score && a.tok > b.tok); }
+static inline void r_top_sink(RTop *h, int n, RTop x) { // heap with the worst on top: x takes its place
+    int i = 0;
+    for (int c; (c = 2 * i + 1) < n; i = c) {
+        if (c + 1 < n && r_top_after(h[c + 1], h[c])) ++c;
+        if (!r_top_after(h[c], x)) break;
+        h[i] = h[c];
+    }
+    h[i] = x;
+}
+static inline void r_top(const float *x, int n, RTop *out) {
+    typedef float V __attribute__((vector_size(16)));
+    typedef int64_t W __attribute__((vector_size(16)));
+    for (int i = 0; i < RTOP; ++i) out[i] = (RTop){ 0, -INFINITY };
+    for (int i = 0; i < n; i += 16) {
+        float worst = out[0].score;
+        if (i + 16 <= n) { // most blocks hold nothing better
+            V v[4];
+            memcpy(v, x + i, sizeof v);
+            W any = (W)((v[0] > worst) | (v[1] > worst) | (v[2] > worst) | (v[3] > worst));
+            if (!(any[0] | any[1])) continue;
+        }
+        for (int j = i; j < n && j < i + 16; ++j) // tokens come in rising order, so an equal score never replaces one
+            if (x[j] > out[0].score) r_top_sink(out, RTOP, (RTop){ (uint32_t)j, x[j] });
+    }
+    for (int k = RTOP - 1; k > 0; --k) { RTop t = out[k]; out[k] = out[0]; r_top_sink(out, k, t); }
+}
+typedef struct { int slot, width, n, drafted; int32_t tok[RSTEP], next[RSTEP]; RTop *top; } RAsk; // top: NULL, or room for the best RTOP tokens after each
 
 typedef struct {
     Dev in_norm, post_norm, qn, kn, ac_base, mc_base, K, V;
@@ -112,7 +143,7 @@ typedef struct LinferResident {
     Dev G, E, emb, headc, pnk, pnq, pnc, pcw, nemb, nhid, st, rope, part;
     Dev hy, nr, dn, up, inj, bufA, bufZ, b32a, b32b, br, att, exg, exo, shg, shu, sho, shw, rl, lg, wt, gv, kp, vp, qnm, knm, plecv, mhy, emb1, embp;
     Dev qn4, qs, qp, qr, qe, qsh, qo, qh, sel, tok, amax, rows, ub, ba, bv, bi, thr, cnt, list, items;
-    RSlot *slot; int32_t *out; unsigned nslot;
+    RSlot *slot; int32_t *out; unsigned nslot; float *scores; // scores: pinned, RSTEP x RVOCAB, made for the first sampled step
     uint64_t mult[3], vs[16], vo[16], launches;
     int32_t hist[RMAXPOS]; int len;       // tokens whose state is committed
     int verified, pbase, npend;           // tokens of the open step; pending recurrent updates
@@ -803,6 +834,17 @@ static inline void r_head(LinferResident *r, int n, int logits) {
     const int step = (!logits && n <= RSTEP) ? 4 : RSTEP;
     for (int i = 0; i < n; i += step) r_head8(r, n - i < step ? n - i : step, logits, r->qp + (uint64_t)i * 32 * RQA, r->amax + i * 4);
 } // more than RSTEP only without logits
+// For sampling, after a step has run: the best tokens after row m go to to[m], unless it is NULL. Reads the whole output matrix again, for RSTEP rows at a time.
+static inline void r_tops(LinferResident *r, int n, RTop *const *to) {
+    for (int i = 0; i < n; i += RSTEP) {
+        const int m = n - i < RSTEP ? n - i : RSTEP; int any = 0; for (int k = 0; k < m; ++k) any |= to[i + k] != NULL;
+        if (!any || r->err[0]) continue;
+        if (!r->scores) { void *h = NULL; RC(cuMemHostAlloc(&h, 4ull * RSTEP * RVOCAB, 0)); if (r->err[0]) return; r->scores = h; }
+        GEMM(m, 4, JOB(r->head, r->qp + (uint64_t)i * 32 * RQA, 32, r->lg, RVOCAB));
+        RC(cuMemcpyDtoHAsync_v2(r->scores, r->lg, 4ull * m * RVOCAB, r->s)); RC(cuStreamSynchronize(r->s)); if (r->err[0]) return;
+        for (int k = 0; k < m; ++k) if (to[i + k]) r_top(r->scores + (size_t)k * RVOCAB, RVOCAB, to[i + k]);
+    }
+}
 static inline void r_backbone(LinferResident *r, int M, int n, int logits) { // the last n of M tokens reach the output head
     const Dev hy = r->par ? r->phy : r->hy;
     GO(embed, (M * RH + 255) / 256, 1, 256, A(r->emb), A(r->tok), I(M), A(hy), I(RHC));
@@ -1242,13 +1284,17 @@ static inline int linfer_resident_draft(LinferResident *r, int32_t tok, int32_t 
     ++r->chain; *next = r->out[0]; memcpy(prob, r->out + 1, 4); return r_leave(r);
 }
 // Run 1..8 tokens and return the greedy token after each. `logits`, if set, receives n x RVOCAB floats. Must be followed by an accept.
-static inline int linfer_resident_verify(LinferResident *r, const int32_t *tok, int n, int32_t *next, float *logits) {
+// `top`, if set, receives the best RTOP tokens after each.
+static inline int linfer_resident_verify_top(LinferResident *r, const int32_t *tok, int n, int32_t *next, float *logits, RTop *top) {
     if (n < 1 || n > RSTEP) return EINVAL;
     if (r_enter(r)) return EIO;
     if (!r_tokens_ok(r, tok, n)) return r_refuse(r);
     r_run(r, tok, n, 1, logits != NULL); RC(cuMemcpyDtoHAsync_v2(r->out, r->amax, 4 * n, r->s)); RC(cuStreamSynchronize(r->s));
-    memcpy(next, r->out, 4 * n); if (logits) RC(cuMemcpyDtoH_v2(logits, r->lg, 4ull * n * RVOCAB)); return r_leave(r);
+    memcpy(next, r->out, 4 * n); if (logits) RC(cuMemcpyDtoH_v2(logits, r->lg, 4ull * n * RVOCAB));
+    if (top) { RTop *to[RSTEP]; for (int i = 0; i < n; ++i) to[i] = top + (size_t)i * RTOP; r_tops(r, n, to); }
+    return r_leave(r);
 }
+static inline int linfer_resident_verify(LinferResident *r, const int32_t *tok, int n, int32_t *next, float *logits) { return linfer_resident_verify_top(r, tok, n, next, logits, NULL); }
 // Keep the first n verified tokens.
 static inline int linfer_resident_accept(LinferResident *r, int n) {
     if (r->err[0]) return EIO;
@@ -1358,6 +1404,8 @@ static inline int linfer_resident_shared(LinferResident *r, int n, RAsk *a) {
     RC(cuMemcpyHtoDAsync_v2(r->rows, h->rows, 128 * M, r->s)); r_same(r, G_PAR, M, r_pstep); RC(cuMemcpyDtoHAsync_v2(r->out, r->amax, 4 * M, r->s));
     for (int i = 0, m = 0; i < n; m += a[i++].n) if (r->chat[a[i].slot].hid && n <= RDCHATS) COPY(HROW(r->chid, a[i].slot * RSTEP), HROW(r->phy, m), a[i].n * RHW);
     RC(cuStreamSynchronize(r->s)); if (r->err[0]) return r_leave(r);
+    RTop *to[RCHATS]; for (int i = 0, m = 0; i < n; ++i) for (int k = 0; k < a[i].n; ++k) to[m++] = a[i].top ? a[i].top + (size_t)k * RTOP : NULL;
+    r_tops(r, M, to); if (r->err[0]) return r_leave(r); // greedy chats keep the tokens found above
     for (int i = 0, m = 0; i < n; m += a[i++].n) { RChat *c = r->chat + a[i].slot; memcpy(a[i].next, r->out + m, 4 * a[i].n); memcpy(c->t, a[i].tok, 4 * a[i].n); c->open = a[i].n; if (n > RDCHATS || a[i].width < 2) c->hid = 0; }
     return r_leave(r);
 }
