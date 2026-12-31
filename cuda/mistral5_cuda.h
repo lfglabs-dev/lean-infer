@@ -44,6 +44,7 @@ enum {
     X(gemm_mxfp4_m16,     "k_m5_gemm_mxfp4_m16") \
     X(gemm_mxfp4_tc,      "k_m5_gemm_mxfp4_tc") \
     X(gemm_bf16_tc,       "k_m5_gemm_bf16_tc") \
+    X(gemm_bf16_few,      "k_m5_gemm_bf16_few") \
     X(linear_bf16,        "k_m5_linear_bf16") \
     X(gdp_conv,           "k_m5_gdp_conv") \
     X(gdp_conv_prefill,   "k_m5_gdp_conv_prefill") \
@@ -288,7 +289,9 @@ static inline void m5_linear_mxfp(LinferMistral5 *r, void *st, int is_fp4, Dev w
 }
 
 static inline void m5_linear_bf16(LinferMistral5 *r, void *st, Dev w_bf16, Dev x_f32, Dev y_f32, int N, int K, int M, int accum) {
-    if (M > 8 && (K & 31) == 0) {
+    if (M > 4 && M <= 32 && (K & 31) == 0) { // with fewer rows whole steps were up to 4% slower than with linear_bf16
+        M5GO(st, gemm_bf16_few, (N + 15) / 16, (M + 15) / 16, 64, M5A(w_bf16), M5A(x_f32), M5A(y_f32), M5I(N), M5I(K), M5I(M), M5I(accum));
+    } else if (M > 8 && (K & 31) == 0) {
         M5GO(st, gemm_bf16_tc, (N + 63) / 64, (M + 63) / 64, 256, M5A(w_bf16), M5A(x_f32), M5A(y_f32), M5I(N), M5I(K), M5I(M), M5I(accum));
     } else {
         M5GO(st, linear_bf16, (N + 7) / 8, (M + 7) / 8, 256, M5A(w_bf16), M5A(x_f32), M5A(y_f32), M5I(N), M5I(K), M5I(M), M5I(accum));

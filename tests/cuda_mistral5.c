@@ -416,6 +416,35 @@ static void crowd(void) {
     CHECK(busy > T * 768 * 9 / 10);
 }
 
+/* the BF16 product in small blocks has the bits of the one in large blocks, writes nothing else, and adds to its output if told to */
+static void few(void) {
+    enum { MAXN = 200, MAXK = 800, MAXM = 32, OUT = MAXN * MAXM + 64 };
+    static uint16_t w[MAXN * MAXK]; static float x[MAXM * MAXK], first[OUT], y[2][OUT];
+    for (int i = 0; i < MAXN * MAXK; ++i) w[i] = (uint16_t)(bits(rnd()) >> 16);
+    const uint32_t upper = 0xffff0000u;
+    for (int i = 0; i < MAXM * MAXK; ++i) { uint32_t u = bits(rnd()) & upper; memcpy(x + i, &u, 4); }
+    for (int i = 0; i < OUT; ++i) { uint32_t u = bits(rnd()) & upper; memcpy(first + i, &u, 4); }
+    Dev dw = room(sizeof w), dx = room(sizeof x), dy = room(sizeof first);
+    CHECK(!r->cuMemcpyHtoD_v2(dw, w, sizeof w) && !r->cuMemcpyHtoD_v2(dx, x, sizeof x));
+    const int size[][3] = { { 200, 800, 5 }, { 96, 768, 16 }, { 100, 736, 17 }, { 16, 32, 32 }, { 7, 288, 1 } }; /* N, K, M */
+    for (int z = 0; z < 5; ++z) for (int add = 0; add < 2; ++add) {
+        const int N = size[z][0], K = size[z][1], M = size[z][2]; int moved = 0;
+        for (int k = 0; k < 2; ++k) {
+            CHECK(!r->cuMemcpyHtoD_v2(dy, first, sizeof first));
+            if (k) RUN(gemm_bf16_few, 64, (N + 15) / 16, (M + 15) / 16, P(dw), P(dx), P(dy), &(int32_t){ N }, &(int32_t){ K }, &(int32_t){ M }, &(int32_t){ add });
+            else RUN(gemm_bf16_tc, 256, (N + 63) / 64, (M + 63) / 64, P(dw), P(dx), P(dy), &(int32_t){ N }, &(int32_t){ K }, &(int32_t){ M }, &(int32_t){ add });
+            CHECK(!r->cuMemcpyDtoH_v2(y[k], dy, sizeof y[k]));
+        }
+        CHECK(!memcmp(y[0], y[1], sizeof y[0]) && !memcmp(y[1] + N * M, first + N * M, (size_t)(OUT - N * M) * 4));
+        for (int i = 0; i < N * M; ++i) { /* and is the product */
+            double s = add ? first[i] : 0, size = fabs(s); const int m = i / N, n = i % N;
+            for (int c = 0; c < K; ++c) { const uint32_t u = (uint32_t)w[n * K + c] << 16; float f; memcpy(&f, &u, 4); s += (double)f * x[m * K + c]; size += fabs((double)f * x[m * K + c]); }
+            CHECK(fabs(y[1][i] - s) <= size * 1e-5 + fabs(s) * 0.0040); moved += y[1][i] != first[i];
+        }
+        CHECK(moved > N * M / 2);
+    }
+}
+
 static int gpu(void) {
     enum { H = LMN5_HIDDEN, ROWS = 24, S = 3 * H * 4, Q = H + H / 32 };
     int dev; r = calloc(1, sizeof *r); CHECK(r && (r->lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL)));
@@ -441,7 +470,7 @@ static int gpu(void) {
         const int s = memcmp(h[0] + m * S, h[2] + m * S, S), o = memcmp(h[0] + ROWS * S + m * H * 4, h[2] + ROWS * S + m * H * 4, H * 4);
         CHECK(a[m] == 0.f ? !s && !o : s && o);
     }
-    shortlist(); sums(); product(); crowd();
+    shortlist(); sums(); product(); crowd(); few();
     puts("rows of mixed strength equal single rows, strength 0 equals no steering");
     return 0;
 }

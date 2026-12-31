@@ -1205,6 +1205,60 @@ __global__ __launch_bounds__(256, 4) void k_m5_gemm_bf16_tc(
     }
 }
 
+// 9c. The same product, bit for bit, for few tokens. With M <= 16 k_m5_gemm_bf16_tc has one block per 64 weight rows, so most processors
+//     idle while each block waits for 32 columns at a time. Here: blocks of 16 weight rows and 16 tokens that load 256 columns at once.
+__global__ __launch_bounds__(64, 2) void k_m5_gemm_bf16_few(
+    const uint16_t *w_bf16, const float *x_in, float *y_out,
+    int N, int K, int M, int accum) {
+    enum { COLS = 256, LOADS = 16 }; // 16 rows x 256 floats and 16 rows x 256 weights: 16 + 8 loads of 16 bytes per thread
+    __shared__ __align__(16) uint16_t smem_x[16][COLS + 8];
+    __shared__ __align__(16) uint16_t smem_w[16][COLS + 8];
+    const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int wn = (tid >> 5) * 8; // two warps: 8 weight rows each, all 16 tokens
+    const int bn0 = blockIdx.x * 16, bm0 = blockIdx.y * 16;
+
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int k0 = 0; k0 < K; k0 += COLS) {
+        uint4 x[LOADS], w[LOADS / 2];
+        UNROLL for (int j = 0; j < LOADS; ++j) {
+            const int e = j * 64 + tid, row = e >> 6, col = (e & 63) * 4;
+            x[j] = uint4{0, 0, 0, 0};
+            if (bm0 + row < M && k0 + col < K) x[j] = *(const uint4 *)(x_in + (size_t)(bm0 + row) * K + k0 + col);
+        }
+        UNROLL for (int j = 0; j < LOADS / 2; ++j) {
+            const int e = j * 64 + tid, row = e >> 5, col = (e & 31) * 8;
+            w[j] = uint4{0, 0, 0, 0};
+            if (bn0 + row < N && k0 + col < K) w[j] = *(const uint4 *)(w_bf16 + (size_t)(bn0 + row) * K + k0 + col);
+        }
+        UNROLL for (int j = 0; j < LOADS; ++j) { // the floats hold BF16 values: their upper halves are exact
+            const int e = j * 64 + tid;
+            uint32_t *to = (uint32_t *)&smem_x[e >> 6][(e & 63) * 4];
+            to[0] = (x[j].x >> 16) | (x[j].y & 0xffff0000u);
+            to[1] = (x[j].z >> 16) | (x[j].w & 0xffff0000u);
+        }
+        UNROLL for (int j = 0; j < LOADS / 2; ++j) {
+            const int e = j * 64 + tid;
+            *(uint4 *)&smem_w[e >> 5][(e & 31) * 8] = w[j];
+        }
+        __syncthreads();
+        for (int c = 0; c < COLS && k0 + c < K; c += 16) {
+            const uint32_t a0 = *(const uint32_t *)&smem_x[g][c + t * 2], a1 = *(const uint32_t *)&smem_x[g + 8][c + t * 2];
+            const uint32_t a2 = *(const uint32_t *)&smem_x[g][c + t * 2 + 8], a3 = *(const uint32_t *)&smem_x[g + 8][c + t * 2 + 8];
+            const uint32_t b0 = *(const uint32_t *)&smem_w[wn + g][c + t * 2], b1 = *(const uint32_t *)&smem_w[wn + g][c + t * 2 + 8];
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+        __syncthreads();
+    }
+    UNROLL for (int i = 0; i < 4; ++i) {
+        const int m = bm0 + g + (i >> 1) * 8, n = bn0 + wn + t * 2 + (i & 1);
+        if (m < M && n < N) {
+            float *y = y_out + (size_t)m * N + n;
+            *y = bf16_round(accum ? *y + d[i] : d[i]);
+        }
+    }
+}
+
 // 9. Barrier-Free Warp-Per-Row Exact BF16 Linear Projection (8 rows/CTA x 32 lanes/row, 512B coalesced loads, 0 SMEM, 0 barriers!)
 //    y[M, N] = x[M, K] @ w_bf16[N, K]^T (+ optional residual add onto y when accum != 0)
 __global__ __launch_bounds__(256, 3) void k_m5_linear_bf16(
