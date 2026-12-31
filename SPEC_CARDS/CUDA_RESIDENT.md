@@ -88,7 +88,8 @@ in another order, so shared steps never use them, not even with more than 8 rows
 
 ## Limits
 
-- 2,048 positions for prompt and output together. A longer request is an error.
+- 65,536 positions for prompt and output together, or `LINFER_MAX_CONTEXT` from 2,048 to 131,072, also for each parallel
+  chat. A longer request is an error.
 - One session per process, greedy decoding only. One request at a time unless `--parallel` is set.
 - Engram page checksums are not verified on this path. The CPU path verifies them.
 - `evalPerplexity` writes no trace on this path.
