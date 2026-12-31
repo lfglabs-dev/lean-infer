@@ -362,7 +362,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `cuda/qwen3_tei.cu`, 656 lines, fnv1a64=0x70fc530b84cb95bf
 `cuda/qwen3_tei.h`, 1113 lines, fnv1a64=0x27dc93ccc13d69b5
 `cuda/share.h`, 61 lines, fnv1a64=0xab4790e3c9a3f4e3
-`tests/cuda_resident.c`, 309 lines, fnv1a64=0x58aa5d3a0ade3acb
+`tests/cuda_resident.c`, 313 lines, fnv1a64=0x03d762df9d916457
 `tests/cuda_head.c`, 99 lines, fnv1a64=0x02daa88a4edf33a6
 `tests/cuda_attention.c`, 41 lines, fnv1a64=0xb465abd81ae62525
 `tests/cuda_experts.c`, 101 lines, fnv1a64=0xcf7d35bb40ab8282

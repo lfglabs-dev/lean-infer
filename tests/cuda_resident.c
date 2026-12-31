@@ -176,15 +176,19 @@ static void order(void) {
 }
 
 /* Sampled rows get the best tokens of their own row, RSTEP rows at a time; groups without a sampled row are not computed. */
-static int groups, group[8], rooms;
+static int groups, group[8], rooms, seen, seen_rows; /* seen: the group whose activations the last matrix product read */
+static int t_launch(void *f, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned g, unsigned h, void *s, void **p, void **x) {
+    (void)f; (void)a; (void)b; (void)c; (void)d; (void)e; (void)g; (void)h; (void)s; (void)x; const RJobs *J = p[0]; const Dev o = J->j[0].q - r->qp, size = RSTEP * 32 * RQA;
+    CHECK(J->n == 1 && J->j[0].y == r->lg && J->j[0].ystride == RVOCAB && J->j[0].m.w == r->head.w && o % size == 0); seen = (int)(o / size); seen_rows = J->M; return 0;
+}
 static int t_out(void *d, Dev s, size_t n, void *q) {
-    (void)q; CHECK(s == r->lg && d == r->scores && n % (4 * RVOCAB) == 0 && n <= 4ull * RSTEP * RVOCAB); memset(d, 0, n);
-    for (size_t m = 0; m < n / 4 / RVOCAB; ++m) for (int k = 0; k < 2; ++k) r->scores[m * RVOCAB + 1000 * k + group[groups] * RSTEP + m] = 9.f - k; /* tokens name the row */
+    (void)q; CHECK(s == r->lg && d == r->scores && n % (4 * RVOCAB) == 0 && n <= 4ull * RSTEP * RVOCAB && seen == group[groups] && seen_rows == (int)(n / 4 / RVOCAB)); memset(d, 0, n);
+    for (size_t m = 0; m < n / 4 / RVOCAB; ++m) for (int k = 0; k < 2; ++k) r->scores[m * RVOCAB + 1000 * k + seen * RSTEP + m] = 9.f - k; /* tokens name the row */
     ++groups; return 0;
 }
 static int t_room(void **p, size_t n, unsigned f) { (void)f; ++rooms; return !(*p = malloc(n)); }
 static void sampled(void) {
-    fresh(); r->cuMemcpyDtoHAsync_v2 = t_out; r->cuMemHostAlloc = t_room; r->lg = 4096; r->head = (RMat){ .rows = RVOCAB, .bits = 4 };
+    fresh(); r->cuMemcpyDtoHAsync_v2 = t_out; r->cuMemHostAlloc = t_room; r->cuLaunchKernel = t_launch; r->lg = 4096; r->qp = 1 << 20; r->head = (RMat){ .rows = RVOCAB, .bits = 4, .w = 77 };
     RTop *best = malloc(RCHATS * RTOP * sizeof *best); CHECK(best);
     for (int c = 0; c < 200; ++c) {
         RTop *to[RCHATS]; const int n = 1 + c * 7 % RCHATS; int want = 0, k = 0; memset(best, 0xee, RCHATS * RTOP * sizeof *best);

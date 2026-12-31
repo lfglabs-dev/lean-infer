@@ -40,12 +40,12 @@ its weights.
 - **Sampled requests** use the same drafts and shared steps. The engine returns the best 256 tokens after
   every token of a step, the host draws one after each, and a draft stays only if it is what was drawn
   (`drawAfterChain`). The k-th token of an answer gets the k-th random number whatever was drafted. On the
-  real model (GB10, 35B-A3B, 4-bit), 12 requests of 60 tokens with fixed seeds gave the answers of the old
+  real model (GB10, 35B-A3B, 4-bit), 12 requests of 60 tokens with fixed seeds and `top_k` 50 gave the answers of the old
   one-token loop, all 12: without drafts, with drafts, and with 4, 6 or 12 requests at once. One, four and
   eight chats write 85, 142 and 194 tokens/s in total (means of three runs) instead of 52 (one run each). A
   step with sampled rows reads the whole output matrix once more for every 8 rows. Tokens beyond the best 256
-  are never drawn. A presence or frequency penalty selects the old loop, one token per step and one chat at
-  a time.
+  are never drawn (the old loop: 64, or `top_k` up to 128). A presence or frequency penalty, a prompt of one
+  token and one that ends with an image select the old loop, one token per step and one chat at a time.
 - **Greedy token without full logits.** A scan of the high four bits gives every row a
   logit estimate and an upper bound on its error (Cauchy-Schwarz over the dropped bits).
   Rows that could still win are recomputed from all eight bits. The bound includes float
