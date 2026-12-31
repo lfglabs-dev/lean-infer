@@ -370,6 +370,11 @@ of a model's answers: that is only measured.
   server needs a larger context for the longest. Look up a value, find the latest one, follow a chain, count; half in
   English, half in French. A question has the same relevant lines at every length, and only the rest of the log grows.
   It measures finding and combining facts in uniform text, not understanding of long documents.
+- [writing.py](scripts/eval/writing.py): 30 made-up situations, each as a letter, a message to a friend, a news item and the opening
+  of a story, in English and in French. A program checks language and length. `run.py versus` lets a model compare the texts
+  of two runs in pairs, without names and in both orders; if its choice changes with the order, the pair counts as equal.
+  The report shows how often the text shown first won, and the mean lengths, because judges tend to favour both. The
+  interval treats a situation, not a text, as the unit. The verdict is that of one model, not of human readers.
 - [run.py](scripts/eval/run.py): asks a model the same questions with the same settings as every other model and
   compares two runs in pairs. Empty, cut-off, failed and unjudged answers are counted apart and never as solved. The
   answers go to a private file; the report prints totals only. It refuses unfinished runs and runs whose questions,

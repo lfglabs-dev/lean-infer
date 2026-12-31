@@ -2,6 +2,7 @@
 
   run.py ask --url http://127.0.0.1:8000 --model NAME --suites gsm8k,minif2f --set heldout --count 200 --data DIR --out RUN.jsonl
   run.py judge RUN.jsonl --url http://127.0.0.1:8000 --model JUDGE --data DIR --out JUDGED.jsonl     (after the refusal suites and simpleqa)
+  run.py versus RUN.jsonl OTHER.jsonl --url http://127.0.0.1:8000 --model JUDGE --data DIR --out PAIRS.jsonl     (which model writes better)
   run.py report RUN.jsonl [OTHER.jsonl]
 
 RUN.jsonl holds the answers and is private: only `report`, which prints totals, is meant to be shown. Every answer ends in one state:
@@ -14,6 +15,7 @@ import hashlib
 import http.client
 import json
 import os
+import statistics
 import sys
 import time
 import urllib.request
@@ -21,13 +23,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from eval import calls, code_check, ifeval, judge, lean_check, stats, suites, turns  # noqa: E402
+from eval import calls, code_check, ifeval, judge, lean_check, stats, suites, turns, writing  # noqa: E402
 
 STATES = ("right", "wrong", "no answer", "empty", "cut off", "error", "unjudged", "to judge")
 
 
 def choose(data, names, subset, count, seed):
-    """The first `count` items of each suite in an order that depends on their text and the seed alone. No text twice."""
+    """The first `count` items of each suite in an order that depends on their text and the seed alone. No text twice.
+    Suites that ask the same questions in several versions give an `order` without the version, so that each has the same first ones."""
     out = []
     for name in names:
         seen, pool = set(), []
@@ -35,7 +38,7 @@ def choose(data, names, subset, count, seed):
             key = stats.normalized(item["prompt"])
             if stats.split(item["group"]) == subset and key not in seen:
                 seen.add(key)
-                pool.append((hashlib.sha256(f"{seed}\0{item['group']}\0{item['id']}".encode()).digest(), item))
+                pool.append((hashlib.sha256(f"{seed}\0{item['group']}\0{item.get('order', item['id'])}".encode()).digest(), item))
         out += [item for _, item in sorted(pool, key=lambda x: x[0])[:count]]
     return out
 
@@ -89,6 +92,9 @@ def state(item, text, end, checkers):
         return ("right" if good else "wrong"), why
     if item["kind"] in judge.KINDS:
         return "to judge", None
+    if item["kind"] == "writing":
+        fault = writing.frame(item, text)
+        return ("wrong" if fault else "right"), fault
     if item["kind"] == "rules":
         kept = ifeval.followed(text, item["rules"])
         return ("right" if all(kept) else "wrong"), f"{sum(kept)} of {len(kept)}"
@@ -140,7 +146,7 @@ def run(a):
         checkers["turns"] = turns.Tools({m: suites.rows(a.data, "simulated/" + m) for m in ["long_context"] + [m for m, _, _ in suites.SIMULATED.values()]})
         if not checkers["turns"].ready():
             raise SystemExit("the simulated tools need mpmath, installed system-wide")
-    if any(i["kind"] == "rules" for i in chosen):
+    if any(i["kind"] in ("rules", "writing") for i in chosen):
         ifeval.followed("One. Two.", [(n, {"relation": "at least", "num_sentences": 2, "language": "en"}) for n in
                                       ("length_constraints:number_sentences", "language:response_language")])  # stops here if nltk's data or langdetect is missing
     items = provable(chosen, checkers.get("lean"))
@@ -149,7 +155,7 @@ def run(a):
             "suites": a.suites, "set": a.set, "count": a.count, "parallel": a.parallel, "timeout": a.timeout, "left out": len(chosen) - len(items),
             "ids": digest(i["id"] for i in items), "questions": digest(x for i in items for x in (i["prompt"], i["answer"])),
             "lean": [a.toolchain, a.libraries] if lean else None,
-            "code": digest((here / f).read_text() for f in ("run.py", "suites.py", "lean_check.py", "verdict.lean", "code_check.py", "contest_run.py", "sandbox.py", "ifeval.py", "calls.py", "turns.py", "replay.py", "long.py")), "url": a.url}
+            "code": digest((here / f).read_text() for f in ("run.py", "suites.py", "lean_check.py", "verdict.lean", "code_check.py", "contest_run.py", "sandbox.py", "ifeval.py", "calls.py", "turns.py", "replay.py", "long.py", "writing.py")), "url": a.url}
     done = 0
     if a.resume:
         old, lines, whole = load(a.out)
@@ -218,6 +224,71 @@ def judged(a):
     report([a.out])
 
 
+def versus(a):
+    """Lets a model say for each request of the suite `writing` which of two runs has the better text, twice, in both orders. A text without a
+    rival, because the other answer is empty, cut off or failed, wins."""
+    os.umask(0o077)
+    (ha, first), (hb, second) = (load(p)[:2] for p in a.runs)
+    for head, lines in ((ha, first), (hb, second)):
+        if digest(x["id"] for x in lines) != head["ids"]:
+            raise SystemExit("a run is not finished")
+    comparable(ha, hb)
+    asked = {i["id"]: i for i in suites.items(a.data, "writing")}
+    pairs = [(x, y) for x, y in zip(first, second, strict=True) if x["id"] in asked]
+    if not pairs:
+        raise SystemExit("the runs have no texts to compare")
+    settings, names = {"model": a.model, "max_tokens": 8, "temperature": 0.0, "reasoning_effort": "off"}, set()
+
+    def letter(item, one, two):
+        try:
+            text, _, served, end = ask(a.url, settings | {"messages": [{"role": "user", "content": writing.question(item, one, two)}]}, a.timeout)
+        except (OSError, ValueError, http.client.HTTPException):
+            return None
+        names.add(served)
+        return text.strip(" *_.\n") if end == "stop" else None
+
+    def one(pair):
+        x, y = pair
+        item, whole = asked[x["id"]], [z["state"] in ("right", "wrong") for z in pair]
+        line = {"id": x["id"], "situation": item["group"], "language": item["answer"], "words": [len(z.get("text", "").split()) for z in pair]}
+        if not all(whole):
+            return line | {"score": 0.5 if whole[0] == whole[1] else float(whole[1]), "letters": None}
+        letters = [letter(item, x["text"], y["text"]), letter(item, y["text"], x["text"])]
+        return line | {"score": writing.score(*letters), "letters": letters}
+
+    with ThreadPoolExecutor(a.parallel) as pool:
+        lines = list(pool.map(one, pairs))
+    if len(names) > 1:
+        raise SystemExit("more than one judge")
+    models = [h["settings"]["model"] for h in (ha, hb)]
+    with open(a.out, "x") as out:
+        print(json.dumps({"models": models, "judge": settings, "served": sorted(names), "code": digest([Path(writing.__file__).read_text()])}), file=out)
+        for line in lines:
+            print(json.dumps(line), file=out)
+    print(json.dumps({"first": models[0], "second": models[1], "judge": sorted(names)}))
+    for language in ("en", "fr", None):
+        mine = [x for x in lines if language in (None, x["language"])]
+        judged = [x for x in mine if x["score"] is not None]
+        if not judged:
+            continue
+        n, groups = collections.Counter(x["score"] for x in judged), {}
+        for x in judged:
+            groups.setdefault(x["situation"], []).append(x["score"])
+        low, high = stats.paired_bootstrap([[0.0]] * len(groups), list(groups.values()))
+        both = [x["letters"] for x in judged if x["letters"]]
+        print(f"  {language or 'all'}: first better {n[0.0]}, second better {n[1.0]}, equal or undecided {n[0.5]}, unjudged {len(mine) - len(judged)}; second's share of the points",
+              f"{statistics.mean(statistics.mean(g) for g in groups.values()):.1%} [{low:.1%}, {high:.1%}] over {len(groups)} situations;",
+              f"the text shown first won {sum(x == 'A' for p in both for x in p)} and lost {sum(x == 'B' for p in both for x in p)} times;",
+              "mean words {:.0f} and {:.0f}".format(*(statistics.mean(x["words"][k] for x in mine) for k in (0, 1))))
+
+
+def comparable(ha, hb):
+    """Stops unless two runs differ in the model alone."""
+    plain = [{k: v for k, v in h.items() if k not in ("settings", "url")} | {k: v for k, v in h["settings"].items() if k != "model"} for h in (ha, hb)]
+    if plain[0] != plain[1]:
+        raise SystemExit("the runs differ in more than the model: " + ", ".join(sorted(k for k in plain[0].keys() | plain[1].keys() if plain[0].get(k) != plain[1].get(k))))
+
+
 def load(path):
     """The head, the finished lines, and the length of the file up to the last of them: an interruption can leave half a line."""
     data = Path(path).read_bytes()
@@ -272,9 +343,7 @@ def report(paths):
                     print(f"    wrong when it commits itself: {labels['incorrect'] / tried:.1%} [{low:.1%}, {high:.1%}]")
     if len(runs) == 2:
         (ha, a), (hb, b) = runs
-        plain = [{k: v for k, v in h.items() if k not in ("settings", "url")} | {k: v for k, v in h["settings"].items() if k != "model"} for h in (ha, hb)]
-        if plain[0] != plain[1]:
-            raise SystemExit("the runs differ in more than the model: " + ", ".join(sorted(k for k in plain[0].keys() | plain[1].keys() if plain[0].get(k) != plain[1].get(k))))
+        comparable(ha, hb)
         if judges(a) != judges(b):
             raise SystemExit("the runs have different judges")
         if any(x["state"] == "to judge" for x in a + b):
@@ -306,12 +375,17 @@ def main():
     for name in ("url", "model", "data", "out"):
         j.add_argument(f"--{name}", required=True)
     j.add_argument("--parallel", type=int, default=4), j.add_argument("--timeout", type=int, default=300)
+    v = sub.add_parser("versus")
+    v.add_argument("runs", nargs=2)
+    for name in ("url", "model", "data", "out"):
+        v.add_argument(f"--{name}", required=True)
+    v.add_argument("--parallel", type=int, default=4), v.add_argument("--timeout", type=int, default=300)
     r = sub.add_parser("report")
     r.add_argument("runs", nargs="+")
     a = p.parse_args()
     if a.command == "report" and len(a.runs) > 2:
         p.error("report takes one run or two")
-    run(a) if a.command == "ask" else judged(a) if a.command == "judge" else report(a.runs)
+    run(a) if a.command == "ask" else judged(a) if a.command == "judge" else versus(a) if a.command == "versus" else report(a.runs)
 
 
 if __name__ == "__main__":

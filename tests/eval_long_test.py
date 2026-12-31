@@ -1,7 +1,7 @@
 import re
 import unittest
 
-from eval import long, stats, suites
+from eval import long, run, stats, suites
 
 LINE = re.compile(r"\w+ (?:(?P<weigh>weighed crate|a pesé la caisse)|(?P<move>moved crate|a déplacé la caisse)|(?P<pack>packed crate|a mis la caisse)) (?P<a>[A-Z]{2}-\d{4})"
                   r"(?: ?: (?P<kg>\d+) kg| to hall (?P<h>\d+)| vers le hall (?P<g>\d+)| (?:into crate|dans la caisse) (?P<b>[A-Z]{2}-\d{4}))\.")
@@ -40,6 +40,12 @@ class Long(unittest.TestCase):
             a = re.findall(r"[A-Z]{2}-\d{4}", versions[0][2])[-1]
             self.assertEqual(len({tuple(x for x in p.split("\n") if a in x) for _, _, p, _ in versions}), 1)
             self.assertEqual(versions[0], long.question(i, long.LENGTHS["long_2k"]))
+
+    def test_part_of_a_suite(self):
+        """The first few questions are the same ones at every length."""
+        few = [[x["group"] for x in run.choose(None, [name], "heldout", 12, 1)] for name in ("long_2k", "long_8k")]
+        self.assertEqual(few[0], few[1])
+        self.assertEqual(len(set(few[0])), 12)
 
     def test_suite(self):
         short, longer = (list(suites.items(None, n)) for n in ("long_2k", "long_8k"))

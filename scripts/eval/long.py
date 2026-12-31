@@ -110,4 +110,4 @@ def items(name):
     for i in range(QUESTIONS):
         task, lang, prompt, answer = question(i, LENGTHS[name])
         # the group is the same at every length, so that a question is in the same set at all of them
-        yield {"id": f"{name}/{task}-{lang}-{i}", "suite": name, "group": f"long text question {i}", "kind": "number", "prompt": prompt, "answer": answer}
+        yield {"id": f"{name}/{task}-{lang}-{i}", "suite": name, "group": f"long text question {i}", "order": str(i), "kind": "number", "prompt": prompt, "answer": answer}
