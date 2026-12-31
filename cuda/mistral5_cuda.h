@@ -92,10 +92,11 @@ typedef struct {
     int32_t t[M5_STEP];
 } M5Chat;
 
-// The main session's state after the first `n` tokens of a prompt, a multiple of M5_CHUNK. The drafter's last entry depends on the
-// next token, so `tok` has n + 1. `mtp`: with the drafter's cache. `alpha`: the strength it was read with. d: 0 if free.
-enum { M5_KEPT = 16, M5_KEPT_TAIL = 16 }; // TAIL: the end of a prompt opens the answer and differs in the next one, so it is not kept
-typedef struct { Dev d; int32_t *tok; int n, mtp; float alpha; uint64_t bytes, used; } M5Kept;
+// The main session's state after the first `n` tokens of a prompt. The drafter's entry for the last of them depends on the token that
+// follows, so it is made later, from the last hidden row, which is kept as well. `mtp`: with the drafter's cache. `alpha`: the strength
+// it was read with. `next`, `hoff`: the token after it and the place of the hidden row if the prompt ended here, else -1. d: 0 if free.
+enum { M5_KEPT = 16, M5_KEPT_MIN = 256 };
+typedef struct { Dev d; int32_t *tok; int n, mtp, next, hoff; float alpha; uint64_t bytes, used; } M5Kept;
 
 typedef struct {
     void *lib, *ctx, *mod, *s, *s_moe, *ev_fork, *ev_join;
@@ -179,7 +180,7 @@ typedef struct {
     Dev d_moe_lat_norm;           // F32[M5_CHUNK, 768]
     Dev d_routed_out;             // F32[M5_CHUNK, 3072]
     // Final hidden, logits, Q2 screen & MTP workspace
-    Dev d_final_h;                // F32[M5_CHUNK, 3072]
+    Dev d_final_h;                // F32[M5_CHUNK, 3072], and one row before it: the last one of a kept state
     Dev d_final_q, d_final_s;     // E4M3[M5_CHUNK, 3072], UE8M0[M5_CHUNK, 96]
     Dev d_logits;                 // F32[M5_STEP * 4, LMN5_VOCAB]
     Dev d_cand_ids, d_cand_cnt;   // I32[M5_STEP * 4, 2048], I32[M5_STEP * 4]
@@ -998,7 +999,7 @@ static inline int linfer_m5_open(LinferMistral5 **out, const char *model_path) {
     r->d_moe_lat_norm= m5_alloc(r, (size_t)M5_CHUNK * LMN5_LATENT * 4);
     r->d_routed_out  = m5_alloc(r, (size_t)M5_CHUNK * LMN5_HIDDEN * 4);
 
-    r->d_final_h     = m5_alloc(r, (size_t)M5_CHUNK * LMN5_HIDDEN * 4);
+    r->d_final_h     = m5_alloc(r, (size_t)(M5_CHUNK + 1) * LMN5_HIDDEN * 4) + LMN5_HIDDEN * 4;
     r->d_final_q     = m5_alloc(r, (size_t)M5_CHUNK * LMN5_HIDDEN);
     r->d_final_s     = m5_alloc(r, (size_t)M5_CHUNK * (LMN5_HIDDEN / 32));
     r->d_logits      = m5_alloc(r, (size_t)M5_CHATS * M5_STEP * LMN5_VOCAB * 4);
@@ -1077,7 +1078,8 @@ static inline void m5_stage_seq(LinferMistral5 *r, const int32_t *tok, int pos0,
 }
 
 // All state after k->n tokens, in one order: 0 counts the bytes, 1 saves into k->d, 2 loads from it. The same state as in linfer_m5_move.
-static inline uint64_t m5_kept_copy(LinferMistral5 *r, const M5Kept *k, int mode) {
+// `row`: where the last hidden row is or shall be.
+static inline uint64_t m5_kept_copy(LinferMistral5 *r, const M5Kept *k, int mode, Dev row) {
     const uint64_t n = (uint64_t)k->n;
     uint64_t at = 0;
 #define KEPT(state, bytes) do { \
@@ -1096,10 +1098,11 @@ static inline uint64_t m5_kept_copy(LinferMistral5 *r, const M5Kept *k, int mode
         KEPT(r->dsa_iks[d], n);
     }
     if (k->mtp) {
-        KEPT(r->mtp_kv_bf16, n * 512 * 2);
-        KEPT(r->mtp_ik, n * 128);
-        KEPT(r->mtp_iks, n);
+        KEPT(r->mtp_kv_bf16, (n - 1) * 512 * 2);
+        KEPT(r->mtp_ik, (n - 1) * 128);
+        KEPT(r->mtp_iks, n - 1);
     }
+    KEPT(row, LMN5_HIDDEN * 4);
 #undef KEPT
     return at;
 }
@@ -1112,11 +1115,12 @@ static inline void m5_kept_free(LinferMistral5 *r, M5Kept *k) {
     *k = (M5Kept){ 0 };
 }
 
-// Keep the state at `len`, before the end of the prompt. The least recently used ones make room. Without memory nothing is kept.
-static inline void m5_kept_save(LinferMistral5 *r, const int32_t *tok, int mtp) {
-    M5Kept z = { .n = r->len, .mtp = mtp, .alpha = r->alpha, .used = ++r->kept_clock };
-    z.bytes = m5_kept_copy(r, &z, 0);
-    if (z.bytes > r->kept_cap || r->err[0]) return;
+// Keep the state at `len`. The least recently used ones make room. Without memory nothing is kept.
+static inline M5Kept *m5_kept_save(LinferMistral5 *r, const int32_t *tok, int mtp) {
+    const Dev row = r->d_final_h + (uint64_t)r->hoff * LMN5_HIDDEN * 4;
+    M5Kept z = { .n = r->len, .mtp = mtp, .next = -1, .hoff = r->hoff, .alpha = r->alpha, .used = ++r->kept_clock };
+    z.bytes = m5_kept_copy(r, &z, 0, row);
+    if (z.bytes > r->kept_cap || r->err[0]) return NULL;
     M5Kept *to;
     for (;;) {
         M5Kept *old = NULL;
@@ -1130,17 +1134,26 @@ static inline void m5_kept_save(LinferMistral5 *r, const int32_t *tok, int mtp) 
         }
         if (to && sum <= r->kept_cap) break;
         m5_kept_free(r, old);
-        if (r->err[0]) return;
+        if (r->err[0]) return NULL;
     }
-    if (!(z.tok = (int32_t *)malloc(4 * ((size_t)z.n + 1)))) return;
-    if (r->cuMemAlloc_v2(&z.d, z.bytes)) { free(z.tok); return; }
-    memcpy(z.tok, tok, 4 * ((size_t)z.n + 1));
+    if (!(z.tok = (int32_t *)malloc(4 * (size_t)z.n))) return NULL;
+    if (r->cuMemAlloc_v2(&z.d, z.bytes)) { free(z.tok); return NULL; }
+    memcpy(z.tok, tok, 4 * (size_t)z.n);
     *to = z;
-    m5_kept_copy(r, to, 1);
+    m5_kept_copy(r, to, 1, row);
+    return to;
 }
 
-// The longest kept start of this prompt with the same next token and strength, NULL if none. `fork`: the last whole chunk that this
-// prompt shares with another kept one, if that is later; otherwise 0.
+// The bits of a result do not depend on where a prompt is cut into pieces, except that pieces of up to 64 tokens run other kernels.
+// So no piece is that short, unless the prompt is: then a kept state changes nothing but the time.
+enum { M5_SHORT = 64 };
+static inline int m5_piece(int left, int most) {
+    if (left <= most) return left;
+    return left - most > M5_SHORT ? most : left - M5_SHORT - 1;
+}
+
+// The longest kept start of this prompt with the same strength that leaves nothing or a whole piece to run, NULL if none.
+// `fork`: how many tokens this prompt shares with another kept one, if it is worth a cut there; otherwise 0.
 static inline M5Kept *m5_kept_find(LinferMistral5 *r, const int32_t *tok, int n, int mtp, int *fork) {
     M5Kept *best = NULL;
     *fork = 0;
@@ -1148,16 +1161,16 @@ static inline M5Kept *m5_kept_find(LinferMistral5 *r, const int32_t *tok, int n,
         M5Kept *k = r->kept + i;
         int same = 0;
         if (!k->d || (mtp && !k->mtp) || k->alpha != r->alpha) continue;
-        while (same <= k->n && same < n && k->tok[same] == tok[same]) ++same;
-        if (same > k->n) { if (!best || k->n > best->n) best = k; }
-        else if (same && (same - 1) / M5_CHUNK * M5_CHUNK > *fork) *fork = (same - 1) / M5_CHUNK * M5_CHUNK;
+        while (same < k->n && same < n && k->tok[same] == tok[same]) ++same;
+        if (same == k->n && (n == k->n ? k->next >= 0 : n - k->n > M5_SHORT)) { if (!best || k->n > best->n) best = k; }
+        else if (n - same > M5_SHORT && same > *fork) *fork = same;
     }
-    if (best && *fork <= best->n) *fork = 0;
+    if (*fork < (best ? best->n : 0) + M5_KEPT_MIN) *fork = 0;
     return best;
 }
 
-// Reset, run the prompt, return the token after it. A start that an earlier prompt shares is loaded instead. Kept states end on a
-// chunk, so the rest runs in the same chunks as without them. Prompts with images are always run in full: their tokens do not name the image.
+// Reset, run the prompt, return the token after it. A start that an earlier prompt shares is loaded instead.
+// Prompts with images are always run in full: their tokens do not name the image.
 static inline int linfer_m5_prefill_ext(LinferMistral5 *r, const int32_t *tok, int n,
                                         Dev vis_emb, const int32_t *host_vis_map,
                                         int mtp, uint32_t alpha_bits, int32_t *next) {
@@ -1167,19 +1180,30 @@ static inline int linfer_m5_prefill_ext(LinferMistral5 *r, const int32_t *tok, i
     r->alpha = m5_alpha(alpha_bits);
 
     const int keep = r->kept_cap && !r->fresh && !vis_emb;
-    const int tail = n > M5_KEPT_TAIL ? (n - M5_KEPT_TAIL) / M5_CHUNK * M5_CHUNK : 0;
-    int fork = 0;
+    const Dev before = r->d_final_h - LMN5_HIDDEN * 4;
+    int fork = 0, lead = 0; // lead: 1 if the drafter still has to take in the last token of the kept state
     M5Kept *k0 = keep ? m5_kept_find(r, tok, n, mtp, &fork) : NULL;
     if (k0) {
-        m5_kept_copy(r, k0, 2);
+        const int whole = k0->n == n;
+        m5_kept_copy(r, k0, 2, whole ? r->d_final_h + (uint64_t)k0->hoff * LMN5_HIDDEN * 4 : before);
         k0->used = ++r->kept_clock;
         memcpy(r->hist, tok, (size_t)k0->n * 4);
         r->len = r->reused = k0->n;
-        if (mtp) r->mtpos = k0->n;
+        if (mtp) r->mtpos = k0->n - 1;
+        if (whole) {
+            r->hpos = n - 1;
+            r->hoff = k0->hoff;
+            r->hcount = 1;
+            M5C(cuStreamSynchronize(r->s));
+            *next = k0->next;
+            return m5_leave(r);
+        }
+        lead = mtp != 0;
     }
 
-    for (int p = r->reused; p < n; p += M5_CHUNK) {
-        int M = (n - p < M5_CHUNK) ? (n - p) : M5_CHUNK;
+    M5Kept *end = NULL;
+    for (int p = r->reused, M; p < n; p += M) {
+        M = m5_piece((fork > p ? fork : n) - p, M5_CHUNK - lead);
         m5_sync_alpha(r, NULL, r->alpha, M); // chats may have stepped since the last chunk
         int is_tail = (p + M == n);
         m5_stage_seq(r, tok + p, p, M, 0);
@@ -1196,19 +1220,21 @@ static inline int linfer_m5_prefill_ext(LinferMistral5 *r, const int32_t *tok, i
             M5C(cuMemcpyDtoHAsync_v2(r->h_out_tok, r->d_best_tok, 4, r->s));
         }
 
-        int k_mtp = is_tail ? (M - 1) : M;
+        int k_mtp = (is_tail ? (M - 1) : M) + lead;
         if (mtp && k_mtp > 0) {
-            m5_stage_seq(r, tok + p + 1, p, k_mtp, 0);
-            m5_mtp_forward(r, r->d_final_h, k_mtp, p + k_mtp, 0);
-            r->mtpos = p + k_mtp;
+            const int q = p - lead;
+            m5_stage_seq(r, tok + q + 1, q, k_mtp, 0);
+            m5_mtp_forward(r, lead ? before : r->d_final_h, k_mtp, q + k_mtp, 0);
+            r->mtpos = q + k_mtp;
         }
+        lead = 0;
 
         r->len = p + M;
         r->hpos = p + M - 1;
         r->hoff = M - 1;
         r->hcount = 1;
         r->chain = 0;
-        if (keep && !is_tail && (r->len == tail || r->len == fork)) m5_kept_save(r, tok, mtp);
+        if (keep && r->len >= M5_KEPT_MIN && (is_tail || r->len == fork)) end = m5_kept_save(r, tok, mtp);
 
         if (r->between && !is_tail) {
             M5C(cuStreamSynchronize(r->s));
@@ -1217,6 +1243,7 @@ static inline int linfer_m5_prefill_ext(LinferMistral5 *r, const int32_t *tok, i
     }
     M5C(cuStreamSynchronize(r->s));
     *next = r->h_out_tok[0];
+    if (end && end->n == n && !r->err[0]) end->next = *next;
     return m5_leave(r);
 }
 

@@ -354,7 +354,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `cuda/resident.h`, 1380 lines, fnv1a64=0x33445837f8019192
 `cuda/mistral5_format.h`, 151 lines, fnv1a64=0x07fbe52d53e664a3
 `cuda/mistral5_cuda.cu`, 3353 lines, fnv1a64=0x9d495cf6afaf2546
-`cuda/mistral5_cuda.h`, 1872 lines, fnv1a64=0xd83cb5c69e8288af
+`cuda/mistral5_cuda.h`, 1899 lines, fnv1a64=0x891f53a82833cc3a
 `cuda/cohere_asr.cu`, 1015 lines, fnv1a64=0x1f99f0b0dba37733
 `cuda/cohere_asr.h`, 2035 lines, fnv1a64=0x493aedcd16d7d45c
 `cuda/qwen35_ocr.cu`, 1616 lines, fnv1a64=0xf5897f5465f4192e
@@ -367,7 +367,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `tests/cuda_attention.c`, 41 lines, fnv1a64=0xb465abd81ae62525
 `tests/cuda_experts.c`, 101 lines, fnv1a64=0xcf7d35bb40ab8282
 `tests/cuda_parallel.c`, 83 lines, fnv1a64=0x02329b88ba79db48
-`tests/cuda_mistral5.c`, 408 lines, fnv1a64=0xa94a4d782caa4f2f
+`tests/cuda_mistral5.c`, 441 lines, fnv1a64=0x56f83c809875a021
 `scripts/eval/steer_record.c`, 88 lines, fnv1a64=0x8fcfb82d1de5db0a
 `scripts/eval/steer_cost.c`, 78 lines, fnv1a64=0xbd08bd7b2420b219
 
