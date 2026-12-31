@@ -568,19 +568,6 @@ def parseSamplingParamsJson (body : String) : Qwen4Runtime.SamplingParams :=
 /-- The sentence that leads from a reasoning cut short to the answer. -/
 def thinkWrapUp : String := "\n\nI have to give the solution based on the reasoning directly now.\n"
 
-/-- The limit asked for with `"thinking_token_budget":N` (the name vLLM uses). None if the field is missing, `null` or negative.
-    `inside`: the prompt already starts the reasoning. -/
-def parseThinkCap (tok? : Option Qwen4Tokenizer) (body : String) (inside : Bool) : Option ThinkCap := do
-  let tok ← tok?
-  match (stripJsonWs body).splitOn "\"thinking_token_budget\":" with
-  | _ :: rest :: _ =>
-    let n ← (rest.takeWhile fun c => '0' ≤ c && c ≤ '9').toNat?
-    some { openId := (if tok.isTekken then tekkenThinkOId else qwen4ThinkOId).toNat
-           closeId := (if tok.isTekken then tekkenThinkCId else qwen4ThinkCId).toNat
-           wrapUp := (encodeSegment tok thinkWrapUp false).toList.map (·.toNat)
-           left := n, inside := inside }
-  | _ => none
-
 /-- Tokens requested for one loopback completion (capped at 32). -/
 def requestedTokens (body : String) : Nat :=
   let n := jsonMaxTokens body 8
@@ -1407,6 +1394,29 @@ private def teiLookupField? (fields : Array (String × Nat)) (name : String) : O
     if k == name then return some v
   return none
 
+/-- The limit in the field `"thinking_token_budget"` of a chat request (the name vLLM uses). None if the field is missing, `null` or
+    negative; an error if it is anything else than a whole number. Only the request's own fields count, not those of tools or texts. -/
+def parseThinkLimit (body : String) : Except String (Option Nat) := do
+  let b := body.toUTF8
+  if (body.splitOn "thinking_token_budget").length ≤ 1 then return none
+  let some at_ := teiLookupField? (← teiTopLevelFields b) "thinking_token_budget" | return none
+  let value := (String.fromUTF8? (b.extract at_ ((teiSkipJsonValue? b at_).getD at_))).getD "" |>.trimAscii.toString
+  if value == "null" then return none
+  if let some n := value.toInt? then
+    if value.all fun c => ('0' ≤ c && c ≤ '9') || c == '-' then return if n < 0 then none else some n.toNat
+  throw "thinking_token_budget must be a whole number"
+
+/-- The limit on the reasoning of an answer; an error if this server cannot keep it. `inside`: the prompt already starts the reasoning. -/
+def requestThinkCap (tok? : Option Qwen4Tokenizer) (resident : Bool) (body : String) (inside : Bool) : Except String (Option ThinkCap) := do
+  let some n ← parseThinkLimit body | return none
+  let some tok := tok? | throw "thinking_token_budget needs a model with a tokenizer"
+  if !resident then throw "thinking_token_budget needs LINFER_RESIDENT"
+  return some {
+    openId := (if tok.isTekken then tekkenThinkOId else qwen4ThinkOId).toNat
+    closeId := (if tok.isTekken then tekkenThinkCId else qwen4ThinkCId).toNat
+    wrapUp := (encodeSegment tok thinkWrapUp false).toList.map (·.toNat)
+    left := n, inside := inside }
+
 private def teiMatchesLitAt (b : ByteArray) (idx : Nat) (lit : String) : Bool := Id.run do
   let lb := lit.toUTF8
   if idx + lb.size > b.size then return false
@@ -1632,11 +1642,17 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
     let trimmed := body.trimAscii.toString
     if trimmed.isEmpty || !trimmed.startsWith "{" || !trimmed.endsWith "}" then
       return HttpResponse.json 400 (errorJson "malformed body")
+    if state.runtime.isNone && state.lazyRuntime?.isNone then
+      if let .error e := requestThinkCap none false body false then
+        return HttpResponse.json 400 (errorJson e)
     let respModelId := responseModelIdFor state body
     let runWithRt (rt : Qwen4Runtime) : IO HttpResponse := do
       let effort := jsonReasoningEffort body
       let isTek := state.tokenizer.any (·.isTekken)
       let thinkPrefilled := !isTek && effort != "off"
+      let thinkCap? ← match requestThinkCap state.tokenizer rt.resident body thinkPrefilled with
+        | .ok cap? => pure cap?
+        | .error e => return HttpResponse.json 400 (errorJson e)
       let (promptIds, imgUrls, tools) : Array UInt32 × List String × List String := match state.tokenizer with
         | some tok =>
           let (msgs, urls, tools) := parseChatRequestFullJson body
@@ -1644,7 +1660,7 @@ def handleRequest (state : ServeState) (req : HttpRequest) : IO HttpResponse := 
         | none =>
           (#[rt.dims.eosTokenId.toUInt32], [], [])
       let imagesBlob ← resolveImagesBlob imgUrls
-      let sampling := { parseSamplingParamsJson body with thinkCap? := parseThinkCap state.tokenizer body thinkPrefilled }
+      let sampling := { parseSamplingParamsJson body with thinkCap? := thinkCap? }
       let maxNew := requestedRuntimeTokens body
       let (tokens, stats) ← try
         rt.generateTokensStream promptIds maxNew state.mtpWidth state.tokenizer 64 8 true imagesBlob sampling none
@@ -1877,6 +1893,11 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
   let effort := jsonReasoningEffort body
   let isTek := state.tokenizer.any (·.isTekken)
   let thinkPrefilled := !isTek && effort != "off"
+  let thinkCap? ← match requestThinkCap state.tokenizer rt.resident body thinkPrefilled with
+    | .ok cap? => pure cap?
+    | .error e =>
+      discard <| writeAll clientFd (HttpResponse.json 400 (errorJson e)).toWireBytes false
+      return
   let includeUsage := jsonIncludeUsageFlag body
   let (promptIds, imgUrls, tools) : Array UInt32 × List String × List String := match state.tokenizer with
     | some tok =>
@@ -1890,7 +1911,7 @@ private def streamChatCompletionFd (clientFd : Fd) (state : ServeState) (rt : Qw
     let resp := HttpResponse.json 400 (errorJson (toString e))
     discard <| writeAll clientFd resp.toWireBytes false
     return
-  let sampling := { parseSamplingParamsJson body with thinkCap? := parseThinkCap state.tokenizer body thinkPrefilled }
+  let sampling := { parseSamplingParamsJson body with thinkCap? := thinkCap? }
   let maxNew := requestedRuntimeTokens body
   let sseHead :=
     "HTTP/1.1 200 OK\r\n" ++

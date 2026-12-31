@@ -274,12 +274,13 @@ def serveChecks : IO (Array Bool) := do
   results := results.push (← check "POST /v1/chat/completions" (chat.status == 200 &&
     (chatBody.splitOn "chat.completion").length > 1 && (chatBody.splitOn "[1,5,1,7]").length > 1))
   let sse ← dispatchServe state (httpReq "POST" "/v1/chat/completions" "{\"stream\":true,\"max_tokens\":2}")
+  let limitRefused ← dispatchServe state (httpReq "POST" "/v1/chat/completions" "{\"thinking_token_budget\":5}")
   let sseBody := String.fromUTF8! sse.body
   results := results.push (← check "POST SSE stream" (sse.status == 200 &&
     sse.contentType == "text/event-stream" && (sseBody.splitOn "data: [DONE]").length > 1 &&
     (sseBody.splitOn "[1]").length > 1))
   let bad ← dispatchServe state (httpReq "POST" "/v1/chat/completions" "not-json")
-  results := results.push (← check "malformed body is 400" (bad.status == 400))
+  results := results.push (← check "malformed body and a limit that cannot be kept are 400" (bad.status == 400 && limitRefused.status == 400))
   let missing ← dispatchServe state (httpReq "GET" "/nope" "")
   results := results.push (← check "unknown path is 404" (missing.status == 404))
   let wrong ← dispatchServe state (httpReq "POST" "/health" "")
@@ -566,16 +567,30 @@ def tokenizerChecks : IO (Array Bool) := do
       let first := (alone.drop 1).takeWhile (· != 2)
       first.length ≤ n + 2 && (first.length < n + 2 || first.drop n == [11, 12]) &&
         [2, 3, 5].all fun w => (write (s + 1) w (some cap)).1 == alone
-    let capOf (field : String) := parseThinkCap (some mtok) ("{" ++ field ++ "\"messages\":[]}") false
-    let limitFieldOk := (capOf "\"thinking_token_budget\" : 12,").map (fun c => (c.left, c.openId, c.closeId, c.inside)) == some (12, 34, 35, false) &&
-      (capOf "\"thinking_token_budget\":0,").map (·.left) == some 0 &&
-      ["", "\"thinking_token_budget\":null,", "\"thinking_token_budget\":-1,", "\"user\":\"\\\"thinking_token_budget\\\":5\","].all fun f => (capOf f).isNone
+    let limitOf (fields : String) : String := match parseThinkLimit ("{" ++ fields ++ "\"messages\":[]}") with
+      | .ok (some n) => toString n
+      | .ok none => "none"
+      | .error _ => "error"
+    let limitFieldOk := ([("\"thinking_token_budget\" : 12 ,", "12"), ("\"thinking_token_budget\":0,", "0"), ("", "none"),
+        ("\"thinking_token_budget\":null,", "none"), ("\"thinking_token_budget\":-1,", "none"), ("\"thinking_token_budget\":1e3,", "error"),
+        ("\"thinking_token_budget\":1.5,", "error"), ("\"thinking_token_budget\":\"12\",", "error"), ("\"thinking_token_budget\":true,", "error"),
+        ("\"thinking_token_budget\":-,", "error"), ("\"thinking_token_budget\":{},", "error"),
+        ("\"user\":\"\\\"thinking_token_budget\\\":5,\",", "none"), ("\"metadata\":{\"thinking_token_budget\":5},", "none"),
+        ("\"tools\":[{\"thinking_token_budget\":{\"type\":\"integer\"}}],\"thinking_token_budget\":100,", "100")]).all
+      fun (fields, want) => limitOf fields == want
+    let capKind (tok? : Option Qwen4Tokenizer) (resident : Bool) (body : String) := match requestThinkCap tok? resident body false with
+      | .ok (some c) => some (some (c.left, c.openId, c.closeId, c.inside, c.wrapUp.isEmpty))
+      | .ok none => some none
+      | .error _ => none
+    let limited := "{\"thinking_token_budget\":12}"
+    let limitRequestOk := capKind (some mtok) true limited == some (some (12, 34, 35, false, false)) &&
+      capKind (some mtok) false limited == none && capKind none true limited == none && capKind none false "{}" == some none
     let smallNumbers := ([("5e-3", 0.005), ("1E-06", 1.0e-6), ("2.5e-1", 0.25), ("1e-999", 0.0), ("0.5", 0.5), ("1e999", 1.0), ("3e+0", 1.0), ("1e", 0.0), ("0e999", 0.0), ("0.0e400", 0.0)]).all
       fun (txt, want) => ((parseSamplingParamsJson ("{\"min_p\":" ++ txt ++ ",\"n\":1}")).minP - want).abs < 1.0e-9
     let hot := (parseSamplingParamsJson "{\"temperature\":1e999}").temperature == 1.0e6
     let mHealth := healthJson { prefixEntries := 0, tokenizer := some mtok }
     results := results.push (← check "synthetic Tekken v15 parse, InstructTokenizerV15, [THINK]/[TOOL_CALLS] & min_p, limit on reasoning" (
-      limitsOk && limitFieldOk &&
+      limitsOk && limitFieldOk && limitRequestOk &&
       mtok.isTekken && mtok.idToBytes.size == 45 && abIds == #[43] &&
       chatHigh[0]! == 1 && chatHigh.contains 17 && chatHigh.contains 36 && chatHigh.contains 37 &&
       !chatOff.contains 36 && toolsOk &&
