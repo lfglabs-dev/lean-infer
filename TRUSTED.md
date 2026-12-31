@@ -318,7 +318,7 @@ addressing. PTX compilation alone leaves GPU execution and parity unverified.
 ## Optional Linux CUDA driver adapter
 
 `cuda/driver.h`, 239 lines, fnv1a64=0x840bcce2ec4f7702
-`cuda/embed.py`, 90 lines, fnv1a64=0x1044421c9728c007
+`cuda/embed.py`, 90 lines, fnv1a64=0x1c4661dd1be2c8e4
 `tests/cuda_driver.c`, 207 lines, fnv1a64=0x55342fb95f3f9520
 
 The driver adapter is excluded unless `LINFER_ENABLE_CUDA` is defined. The
@@ -353,7 +353,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `cuda/resident.cu`, 1883 lines, fnv1a64=0x6e97a77f778a18e8
 `cuda/resident.h`, 1380 lines, fnv1a64=0x33445837f8019192
 `cuda/mistral5_format.h`, 151 lines, fnv1a64=0x07fbe52d53e664a3
-`cuda/mistral5_cuda.cu`, 3475 lines, fnv1a64=0xe99f9a99b1e6e666
+`cuda/mistral5_cuda.cu`, 3478 lines, fnv1a64=0x533ff625e5d48a09
 `cuda/mistral5_cuda.h`, 1912 lines, fnv1a64=0x9740e8116363dae3
 `cuda/cohere_asr.cu`, 1015 lines, fnv1a64=0x1f99f0b0dba37733
 `cuda/cohere_asr.h`, 2035 lines, fnv1a64=0x493aedcd16d7d45c
@@ -367,7 +367,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `tests/cuda_attention.c`, 41 lines, fnv1a64=0xb465abd81ae62525
 `tests/cuda_experts.c`, 101 lines, fnv1a64=0xcf7d35bb40ab8282
 `tests/cuda_parallel.c`, 83 lines, fnv1a64=0x02329b88ba79db48
-`tests/cuda_mistral5.c`, 449 lines, fnv1a64=0xd5261f906eba9df8
+`tests/cuda_mistral5.c`, 449 lines, fnv1a64=0x587ada6a2db4f17e
 `scripts/eval/steer_record.c`, 91 lines, fnv1a64=0x695e027df9757d2e
 `scripts/eval/steer_cost.c`, 79 lines, fnv1a64=0x9989d01d59a856d2
 

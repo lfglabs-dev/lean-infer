@@ -401,7 +401,7 @@ static void crowd(void) {
     CHECK(!r->cuMemcpyHtoD_v2(dx, x, sizeof x) && !r->cuMemcpyHtoD_v2(dxs, xs, sizeof xs) && !r->cuMemcpyHtoD_v2(dtok, tok, sizeof tok) && !r->cuMemcpyHtoD_v2(dpw, pw, sizeof pw) && !r->cuMemcpyHtoD_v2(id, &(int32_t){ 0 }, 4));
     static const int size[] = { 65, 96, 128, 129, 193, T };
     for (int z = 0; z < 6; ++z) for (int again = 0; again < 20; ++again) for (int k = again ? 1 : 0; k < 3; ++k) { /* 0: in parts, 1: at once, 2: at once with the wide W2 */
-        CHECK(!r->cuMemsetD8_v2(dm, 0x55, sizeof mid[0]) && !r->cuMemsetD8_v2(dms, 0x55, sizeof ms[0]) && !r->cuMemsetD8_v2(dsum, 0, sizeof sum[0]));
+        CHECK(!r->cuMemsetD8_v2(dm, 0x55, sizeof mid[0]) && !r->cuMemsetD8_v2(dms, 0x55, sizeof ms[0]) && !r->cuMemsetD8_v2(dsum, 0, sizeof sum[0]) && !r->cuStreamSynchronize(NULL)); /* the kernels do not wait for these */
         for (int a = 0, n, N = size[z]; a < N; a += n) {
             n = k ? N : N - a < 64 ? N - a : 64;
             CHECK(!r->cuMemcpyHtoD_v2(off, &a, 4) && !r->cuMemcpyHtoD_v2(cnt, &n, 4));

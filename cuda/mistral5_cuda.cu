@@ -239,6 +239,9 @@ DEV void cp4z(void *dst, const void *src, int bytes) {
 }
 #define cp_commit() asm volatile("cp.async.commit_group;" : : : "memory")
 #define cp_wait(n) asm volatile("cp.async.wait_group " #n ";" : : : "memory")
+// With two tiles loaded ahead: wait for all but the newest one. The last tile has no newer one, only an empty group, which counts as
+// complete (PTX ISA, cp.async.wait_group): the tile itself could then be the one group still allowed to be pending.
+#define cp_wait_ahead(last) do { if (last) cp_wait(0); else cp_wait(1); } while (0)
 
 // Loads that stay where they are written: the compiler would move plain ones back to where the value is used
 DEV float load1(const float *p) { float v; asm volatile("{ .reg .u64 g; cvta.to.global.u64 g, %1; ld.global.f32 %0, [g]; }" : "=f"(v) : "l"(p)); return v; }
@@ -840,7 +843,7 @@ extern "C++" { template <int AHEAD> DEV void gemm_mxfp4_m8(
     const int nk = K >> 7;
     for (int k = -AHEAD; k < nk; ++k) {
         if (AHEAD ? k >= 0 : k > 0) {
-            if (AHEAD) cp_wait(1); // all but the newest tile are there
+            if (AHEAD) cp_wait_ahead(k == nk - 1);
             __syncthreads();
         }
         const int kn = k + AHEAD;
@@ -2782,7 +2785,7 @@ __global__ __launch_bounds__(256, 2) void k_m5_moe_w2_tc(
         int kp_l = tid >> 3, rc_l = (tid & 7) * 16; // 32 pairs of columns, 128 rows
         for (int kc = -AHEAD; kc < 64; ++kc) {
             if (kc >= 0) {
-                cp_wait(1);
+                cp_wait_ahead(kc == 63);
                 __syncthreads();
             }
             int kn = kc + AHEAD;
@@ -2904,7 +2907,7 @@ __global__ __launch_bounds__(512, 1) void k_m5_moe_w2_wide(
         int kp_l = tid >> 3, rc_l = (tid & 7) * 16; // 32 pairs of columns, 128 rows
         for (int kc = -AHEAD; kc < 64; ++kc) {
             if (kc >= 0) {
-                cp_wait(1);
+                cp_wait_ahead(kc == 63);
                 __syncthreads();
             }
             int kn = kc + AHEAD;
