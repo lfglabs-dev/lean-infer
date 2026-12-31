@@ -31,7 +31,10 @@ static int sr_record(LinferMistral5 *r, const int32_t *tok, int n) {
     sr.r = r; sr.launch = r->cuLaunchKernel; sr.seen = sr.failed = 0;
     memset(sr.out, 0, sizeof sr.out);
     r->cuLaunchKernel = sr_launch;
+    const int fresh = r->fresh;
+    r->fresh = 1; /* a prompt that begins like an earlier one must run as well */
     const int rc = linfer_m5_prefill(r, tok, n, 0, 0u, &next);
+    r->fresh = fresh;
     r->cuLaunchKernel = sr.launch;
     return rc ? rc : sr.failed || !sr.seen ? EIO : 0;
 }

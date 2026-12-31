@@ -83,6 +83,7 @@ static void recorder(const int32_t *prompt) {
     r->cuMemcpyDtoH_v2 = download; r->cuStreamSynchronize = wait_idle; r->hdr.off_refusal_dirs = 1 << 20;
     r->d_mix_out = 3ull << 41; r->d_shared_out = 5ull << 41; r->d_routed_out = 7ull << 41;
     for (int b = 0; b < LMN5_NUM_BLOCKS; ++b) r->blks[b].ffn_kind = b % 3 == 0 ? LMN5_FFN_NONE : b % 3 == 1 ? LMN5_FFN_DENSE : LMN5_FFN_LATENT_MOE;
+    r->kept_cap = 1 << 30;
     for (int k = 0; k < 2; ++k) {
         const int n = k ? M5_CHUNK + 5 : 9; const Dev last = (k ? M5_SHORT : 8) * LMN5_HIDDEN * 4ull; /* no short piece at the end */
         __typeof__(r->cuLaunchKernel) before = r->cuLaunchKernel;
@@ -97,6 +98,7 @@ static void recorder(const int32_t *prompt) {
                 CHECK(sr.out[b * 2 + 1][i] == (b % 3 ? at(r->d_shared_out + last + i * 4, w) : 0.f) + (b % 3 == 2 ? at(r->d_routed_out + last + i * 4, w) : 0.f));
         }
     }
+    CHECK(!r->kept_clock && !r->fresh); r->kept_cap = 0; /* it keeps and uses no kept states */
     broken = 1; expect(9, 0.f); CHECK(sr_record(r, prompt, 9) == EIO && r->cuLaunchKernel != sr_launch); broken = 0;
     const struct { const char *text; size_t n; int want; } file[] = { { "1 2 3 4 5 6 7 8 9\n9 8 7 6 5 4 3 2 1\n", 36, 2 }, { "1 2 3 4 5 6 7 8 9\n\n", 19, -1 }, { "1 2\0bad\n", 8, -1 }, { "", 0, 0 } };
     for (int k = 0; k < 4; ++k) {
