@@ -238,11 +238,16 @@ static inline int m5_enter(LinferMistral5 *r) { if (!r->err[0]) M5C(cuCtxPushCur
 static inline int m5_leave(LinferMistral5 *r) { void *c; if (r->ctx) r->cuCtxPopCurrent_v2(&c); return r->err[0] ? EIO : 0; }
 static inline int m5_refuse(LinferMistral5 *r) { int e = m5_leave(r); return e ? e : EINVAL; }
 
+// Clears and copies without a stream only start on the default stream, and `s` and `s_moe` are non-blocking: they do not wait for it.
+// So wait here before either of them touches that memory.
+static inline void m5_settle(LinferMistral5 *r) { M5C(cuStreamSynchronize(NULL)); }
+
 static inline Dev m5_alloc(LinferMistral5 *r, size_t n) {
     Dev p = 0;
     if (r->err[0] || !n) return 0;
     M5C(cuMemAlloc_v2(&p, n));
     if (!r->err[0]) M5C(cuMemsetD8_v2(p, 0, n));
+    if (!r->err[0]) m5_settle(r);
     return p;
 }
 
@@ -934,6 +939,7 @@ static inline int linfer_m5_open(LinferMistral5 **out, const char *model_path) {
             M5C(cuMemcpyHtoD_v2(r->G + o, pbuf, n));
         }
         free(pbuf);
+        m5_settle(r);
     }
     close(fd);
     if (r->err[0]) return m5_leave(r);
@@ -1029,6 +1035,7 @@ static inline int linfer_m5_reset(LinferMistral5 *r) {
         M5C(cuMemsetD8_v2(r->gdp_conv[g], 0, 16896 * 3 * 2));
         M5C(cuMemsetD8_v2(r->gdp_ssm[g],  0, 24 * 64 * 128 * 4));
     }
+    m5_settle(r);
     return m5_leave(r);
 }
 

@@ -24,8 +24,10 @@ static int broken, idle;
 /* copies read their source late: at the next wait it must still hold what it held when the copy was asked for */
 static struct { const uint8_t *from; uint8_t *was; size_t n; } copy[64];
 static int copies;
+static int clearing; /* a clear without a stream runs on the default stream, for which the engine's own streams do not wait */
+static int clear(Dev d, unsigned char v, size_t n) { (void)d; (void)v; (void)n; clearing = 1; return 0; }
 static int settle(void *s) {
-    (void)s;
+    if (!s) clearing = 0;
     for (int i = 0; i < copies; ++i) { CHECK(!memcmp(copy[i].from, copy[i].was, copy[i].n)); free(copy[i].was); }
     copies = 0; return 0;
 }
@@ -39,11 +41,11 @@ static int upload(Dev to, const void *from, size_t n, void *s) {
 static int launch(void *k, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned f, unsigned g, void *s, void **args, void **x) {
     (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)s; (void)x;
     if (k == r->k[M5K_wide_write_read] && *(int32_t *)args[17]) { CHECK(*(Dev *)args[6] == r->d_alpha); same(*(int32_t *)args[18]); }
-    idle = 0;
+    idle = 0; CHECK(!clearing);
     return 0;
 }
 static int any(void *k, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned f, unsigned g, void *s, void **args, void **x) {
-    (void)k; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)s; (void)args; (void)x; idle = 0; return 0;
+    (void)k; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)s; (void)args; (void)x; idle = 0; CHECK(!clearing); return 0;
 }
 static int replay(void *exec, void *s) { /* a captured step reads the strengths of this launch; drafting has none */
     (void)s; const int kind = r->graphs[(char *)exec - (char *)r].kind;
@@ -110,7 +112,7 @@ static struct { uint8_t *p; size_t row; int drafter; } painted[STATES]; /* row 0
 static int no_memory, allocs, frees, copies_left, first_pos;
 static int k_alloc(Dev *d, size_t n) { if (no_memory) return 2; ++allocs; return !(*d = (Dev)(uintptr_t)malloc(n)); }
 static int k_free(Dev d) { ++frees; free((void *)(uintptr_t)d); return 0; }
-static int k_copy(Dev to, Dev from, size_t n, void *s) { (void)s; if (copies_left && !--copies_left) return 1; memcpy((void *)(uintptr_t)to, (void *)(uintptr_t)from, n); return 0; }
+static int k_copy(Dev to, Dev from, size_t n, void *s) { (void)s; CHECK(!clearing); if (copies_left && !--copies_left) return 1; memcpy((void *)(uintptr_t)to, (void *)(uintptr_t)from, n); return 0; }
 static int k_upload(Dev to, const void *from, size_t n, void *s) { if (to == r->d_pos && first_pos < 0) first_pos = ((const M5SlotPosH *)from)->pos; return upload(to, from, n, s); }
 static size_t whole(int i) { return i < 64 ? (i % 2 ? 24 * 64 * 128 * 4 : 16896 * 3 * 2) : painted[i].row * KMAX; }
 static void paint(int v) { for (int i = 0; i < STATES; ++i) memset(painted[i].p, v, whole(i)); }
@@ -126,7 +128,7 @@ static int kept(void) { int n = 0; for (int i = 0; i < M5_KEPT; ++i) n += r->kep
 static void none(void) { for (int i = 0; i < M5_KEPT; ++i) m5_kept_free(r, r->kept + i); CHECK(!r->err[0]); }
 static int start(const int32_t *t, int n, int mtp, float a, int v) { /* returns where the prompt started */
     int32_t next; paint(v); first_pos = -1;
-    CHECK(!linfer_m5_prefill(r, t, n, mtp, bits(a), &next) && r->len == n && r->hpos == n - 1 && (!mtp || r->mtpos == n - 1) && !memcmp(r->hist, t, 4 * (size_t)n));
+    CHECK(!linfer_m5_prefill(r, t, n, mtp, bits(a), &next) && r->len == n && r->hpos == n - 1 && r->mtpos == (mtp ? n - 1 : 0) && !memcmp(r->hist, t, 4 * (size_t)n));
     CHECK(first_pos == r->reused); return r->reused;
 }
 static void reuse(void) {
@@ -179,7 +181,7 @@ static int host(void) {
     RDRIVER(X)
 #undef X
     r->cuEventRecord = ok_event; r->cuStreamWaitEvent = ok_wait;
-    r->cuMemcpyHtoDAsync_v2 = upload; r->cuLaunchKernel = launch; r->cuStreamSynchronize = settle; r->cuGraphLaunch = replay; r->cuGraphInstantiateWithFlags = instantiate;
+    r->s = r; r->s_moe = &r->s_moe; r->cuMemsetD8_v2 = clear; r->cuMemcpyHtoDAsync_v2 = upload; r->cuLaunchKernel = launch; r->cuStreamSynchronize = settle; r->cuGraphLaunch = replay; r->cuGraphInstantiateWithFlags = instantiate;
     for (int i = 0; i < M5K_COUNT; ++i) r->k[i] = (char *)r + i + 1;
     r->G = 1ull << 40; r->d_alpha = 1ull << 41; r->d_streams = 1ull << 42; r->maxpos = MAXPOS; r->chats = 8; r->num_slots_alloc = 9; r->par_cn_width = 4;
     r->score_rows_cap = 64;
