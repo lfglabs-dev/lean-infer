@@ -393,10 +393,11 @@ static inline void m5_run_routed_moe(LinferMistral5 *r, void *st, const Lmn5Bloc
 }
 
 // Run DSA Sparse MQA on stream `st` (works for both 8 trunk FP8-KV layers and 1 MTP BF16-KV layer!)
+// `cache_only`: write the tokens' keys and values and stop, d_mix_out is then not valid
 static inline void m5_run_dsa(LinferMistral5 *r, void *st, const Lmn5BlockOffsets *bo,
                               Dev norm_f, Dev norm_q, Dev norm_s,
                               Dev kv_fp8, Dev kv_s, Dev kv_bf16, Dev ik_fp8, Dev ik_s,
-                              int is_fp8_kv, int max_seq_hint, int M) {
+                              int is_fp8_kv, int max_seq_hint, int M, int cache_only) {
     Dev B = r->G, zero = 0;
     m5_linear_mxfp8(r, st, B + bo->mix_qkv_w, B + bo->mix_qkv_s, norm_q, norm_s, r->d_qkvg, 4608, LMN5_HIDDEN, M);
 
@@ -412,6 +413,7 @@ static inline void m5_run_dsa(LinferMistral5 *r, void *st, const Lmn5BlockOffset
          M5A(kv_fp8), M5A(kv_s), M5A(kv_bf16),
          M5A(ik_fp8), M5A(ik_s), M5A(r->d_dsa_iq8), M5A(r->d_dsa_iw),
          M5A(r->d_pos), M5I(r->maxpos), M5I(is_fp8_kv), M5I(M));
+    if (cache_only) return;
 
     // Score & top-2048 in sub-batches of score_rows_cap so prefill M=256 never needs 256*64K*4B = 64MB*8!
     int score_grid_x = (max_seq_hint + 15) / 16;
@@ -530,7 +532,7 @@ static inline void m5_trunk_forward(LinferMistral5 *r, int M, int seq_mode, int 
             int di = r->dsa_idx[bi];
             m5_run_dsa(r, r->s, bo, r->d_norm1_f, r->d_norm1_q, r->d_norm1_s,
                        r->dsa_kv[di], r->dsa_kvs[di], 0, r->dsa_ik[di], r->dsa_iks[di],
-                       1, max_seq_hint, M);
+                       1, max_seq_hint, M, 0);
         }
 
         // Reversible refusal vector address for block `bi` (slot 0 = post-attn, slot 1 = post-ffn)
@@ -641,6 +643,7 @@ static inline void m5_trunk_forward(LinferMistral5 *r, int M, int seq_mode, int 
 }
 
 // Forward pass through built-in mtp_layers.0 (single-stream residual DSA + Shortcut LatentMoE + 40,704 shortlist head!)
+// `emit_draft`: 0 only takes the tokens into the attention cache, 1 drafts after the last row, 2 after every row
 static inline void m5_mtp_forward(LinferMistral5 *r, Dev target_h, int M, int max_seq_hint, int emit_draft) {
     Dev B = r->G, zero = 0;
     const Lmn5MtpOffsets *mo = &r->mtp_off;
@@ -663,7 +666,8 @@ static inline void m5_mtp_forward(LinferMistral5 *r, Dev target_h, int M, int ma
 
     // DSA Sparse MQA (BF16 KV cache!)
     m5_run_dsa(r, r->s, bo, r->d_norm1_f, r->d_norm1_q, r->d_norm1_s,
-               0, 0, r->mtp_kv_bf16, r->mtp_ik, r->mtp_iks, 0, max_seq_hint, M);
+               0, 0, r->mtp_kv_bf16, r->mtp_ik, r->mtp_iks, 0, max_seq_hint, M, !emit_draft);
+    if (!emit_draft) return; // later drafts read only this layer's keys and values of these tokens, nothing else of this pass
 
     // d_mtp_h += d_mix_out, then shortcut_moe_pre_norm(d_mtp_h) -> d_norm2_f AND ffn_norm(d_mtp_h) -> d_norm1_{q,s}
     M5GO(r->s, rmsnorm_q, M, 1, 256,

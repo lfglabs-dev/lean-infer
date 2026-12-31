@@ -354,7 +354,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `cuda/resident.h`, 1380 lines, fnv1a64=0x33445837f8019192
 `cuda/mistral5_format.h`, 151 lines, fnv1a64=0x07fbe52d53e664a3
 `cuda/mistral5_cuda.cu`, 3320 lines, fnv1a64=0xe5cc694c6a1d0f7e
-`cuda/mistral5_cuda.h`, 1743 lines, fnv1a64=0x54ecaf499077e3be
+`cuda/mistral5_cuda.h`, 1747 lines, fnv1a64=0x0a15bb4d3fe0788f
 `cuda/cohere_asr.cu`, 1015 lines, fnv1a64=0x1f99f0b0dba37733
 `cuda/cohere_asr.h`, 2035 lines, fnv1a64=0x493aedcd16d7d45c
 `cuda/qwen35_ocr.cu`, 1616 lines, fnv1a64=0xf5897f5465f4192e
