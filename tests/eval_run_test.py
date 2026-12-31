@@ -184,6 +184,9 @@ class Run(unittest.TestCase):
             self.assertRaises(SystemExit, self.report, first, self.ask(name, **change)[0])
         self.assertIn("4 and 2 requests at once: compare the answers, not the seconds", self.report(first, self.ask("e", parallel=2)[0]))
         self.assertNotIn("at once", self.report(first, first))
+        with contextlib.redirect_stdout(io.StringIO()) as text:
+            self.assertRaises(SystemExit, run.report, [first, self.ask("h", parallel=2, seed=2)[0]])
+        self.assertNotIn("at once", text.getvalue())  # no advice for a comparison that is refused
         with mock.patch.object(suites, "items", lambda data, name: iter(i | {"answer": "0"} for i in ITEMS)):
             self.assertRaises(SystemExit, self.report, first, self.ask("g")[0])  # the same ids with other answers
 
