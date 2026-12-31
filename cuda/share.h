@@ -43,11 +43,11 @@ static inline void s_run(RShare *s) { // one shared step for all chats, if all h
     for (int i = 0; i < n; ++i) { const int k = q[i].slot; s->c[k].asked = 0; s->c[k].rc = rc; s->c[k].q = q[i]; }
     ++s->steps; s_tell(s);
 }
-static inline int s_step(RShare *s, int slot, int32_t tok, int width, RAsk *out) { // tok, up to width - 1 drafts and the greedy token after each; linfer_resident_keep must follow. A bad request fails alone
+static inline int s_step_top(RShare *s, int slot, int32_t tok, int width, RTop *top, RAsk *out) { // top: RAsk. tok, up to width - 1 drafts and the greedy token after each; linfer_resident_keep must follow. A bad request fails alone
     LinferResident *r = s->r; r->bad = NULL; if (r->err[0]) return EIO;
     if (slot < 0 || slot >= r->chats || !r->chat[slot].used || s->c[slot].asked || width < 1 || width > RSTEP) return EINVAL;
     r->bad = r->chat[slot].open ? "a step is still open" : tok < 0 || tok >= RVOCAB ? "token out of range" : r->chat[slot].pos > r_maxpos(r) - width ? r_ctx_msg(r, r_maxpos(r)) : NULL; if (r->bad) return EINVAL;
-    s->c[slot].q = (RAsk){ .slot = slot, .width = width, .tok = { tok } }; s->c[slot].asked = 1; s_run(s);
+    s->c[slot].q = (RAsk){ .slot = slot, .width = width, .tok = { tok }, .top = top }; s->c[slot].asked = 1; s_run(s);
     while (s->c[slot].asked) {
         s_wait(s); if (!s->c[slot].asked) break;
         if (r->err[0]) { s->c[slot].asked = 0; return EIO; } // another thread's driver error; it tells when it gives back its slot or the session
@@ -55,6 +55,7 @@ static inline int s_step(RShare *s, int slot, int32_t tok, int width, RAsk *out)
     }
     *out = s->c[slot].q; return s->c[slot].rc;
 }
+static inline int s_step(RShare *s, int slot, int32_t tok, int width, RAsk *out) { return s_step_top(s, slot, tok, width, NULL, out); }
 // Called between the chunks of a prompt: chats in slots get one step per chunk.
 static inline void s_between(void *p) { RShare *s = p; const uint64_t k = s->steps; while (s_chats(s) && s->steps == k && !s->r->err[0]) s_wait(s); }
 #endif

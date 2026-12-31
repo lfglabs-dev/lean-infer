@@ -1558,37 +1558,6 @@ static inline int linfer_m5_draft(LinferMistral5 *r, int32_t tok, int32_t *next,
     return m5_leave(r);
 }
 
-// The best M5_TOP tokens after a row for a sampler on the host: highest score first, equal scores by token.
-// What is not a number or -inf is left out; the rest of `out` is then filled with token 0 at -inf.
-enum { M5_TOP = 256 };
-typedef struct { uint32_t tok; float score; } M5Top;
-static inline int m5_top_after(M5Top a, M5Top b) { return a.score < b.score || (a.score == b.score && a.tok > b.tok); }
-static inline void m5_top_sink(M5Top *h, int n, M5Top x) { // heap with the worst on top: x takes its place
-    int i = 0;
-    for (int c; (c = 2 * i + 1) < n; i = c) {
-        if (c + 1 < n && m5_top_after(h[c + 1], h[c])) ++c;
-        if (!m5_top_after(h[c], x)) break;
-        h[i] = h[c];
-    }
-    h[i] = x;
-}
-static inline void m5_top(const float *x, int n, M5Top *out) {
-    typedef float V __attribute__((vector_size(16)));
-    typedef int64_t W __attribute__((vector_size(16)));
-    for (int i = 0; i < M5_TOP; ++i) out[i] = (M5Top){ 0, -INFINITY };
-    for (int i = 0; i < n; i += 16) {
-        float worst = out[0].score;
-        if (i + 16 <= n) { // most blocks hold nothing better
-            V v[4];
-            memcpy(v, x + i, sizeof v);
-            W any = (W)((v[0] > worst) | (v[1] > worst) | (v[2] > worst) | (v[3] > worst));
-            if (!(any[0] | any[1])) continue;
-        }
-        for (int j = i; j < n && j < i + 16; ++j) // tokens come in rising order, so an equal score never replaces one
-            if (x[j] > out[0].score) m5_top_sink(out, M5_TOP, (M5Top){ (uint32_t)j, x[j] });
-    }
-    for (int k = M5_TOP - 1; k > 0; --k) { M5Top t = out[k]; out[k] = out[0]; m5_top_sink(out, k, t); }
-}
 // Scores of all tokens after the M rows of the step just started, from the whole output matrix; ready after the next wait for r->s
 static inline void m5_scores(LinferMistral5 *r, int M) {
     if (r->err[0]) return;
@@ -1601,9 +1570,9 @@ static inline void m5_scores(LinferMistral5 *r, int M) {
     M5C(cuMemcpyDtoHAsync_v2(h, r->d_logits, (size_t)M * LMN5_VOCAB * 4, r->s));
 }
 
-// `top`: NULL, or room for the best M5_TOP tokens after each of the n
+// `top`: NULL, or room for the best RTOP tokens after each of the n
 static inline int linfer_m5_verify_top(LinferMistral5 *r, const int32_t *tok, int n,
-                                       int32_t *next, float *logits, M5Top *top) {
+                                       int32_t *next, float *logits, RTop *top) {
     if (n < 1 || n > M5_STEP) return EINVAL;
     if (m5_enter(r)) return EIO;
     if (!m5_tokens_ok(r, tok, n)) return m5_refuse(r);
@@ -1630,7 +1599,7 @@ static inline int linfer_m5_verify_top(LinferMistral5 *r, const int32_t *tok, in
     if (top) m5_scores(r, n);
     M5C(cuStreamSynchronize(r->s));
     memcpy(next, r->h_out_tok, (size_t)n * 4);
-    if (top && !r->err[0]) for (int i = 0; i < n; ++i) m5_top(r->h_logits + (size_t)i * LMN5_VOCAB, LMN5_VOCAB, top + (size_t)i * M5_TOP);
+    if (top && !r->err[0]) for (int i = 0; i < n; ++i) r_top(r->h_logits + (size_t)i * LMN5_VOCAB, LMN5_VOCAB, top + (size_t)i * RTOP);
     if (logits) {
         M5C(cuMemcpyDtoH_v2(logits, r->d_logits, (size_t)n * LMN5_VOCAB * 4));
     }
@@ -1923,7 +1892,7 @@ static inline int linfer_m5_shared(LinferMistral5 *r, int n, RAsk *a) {
         M5Chat *c = &r->chat[s];
         memcpy(a[i].next, r->h_out_tok + off, (size_t)a[i].n * 4);
         for (int k = 0; a[i].top && k < a[i].n; ++k)
-            m5_top(r->h_logits + (size_t)(off + k) * LMN5_VOCAB, LMN5_VOCAB, (M5Top *)a[i].top + (size_t)k * M5_TOP);
+            r_top(r->h_logits + (size_t)(off + k) * LMN5_VOCAB, LMN5_VOCAB, (RTop *)a[i].top + (size_t)k * RTOP);
         memcpy(c->t, a[i].tok, (size_t)a[i].n * 4);
         c->open = a[i].n;
         if (n > M5_DCHATS || a[i].width < 2) c->hid = 0;

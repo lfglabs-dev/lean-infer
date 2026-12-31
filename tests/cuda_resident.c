@@ -175,6 +175,32 @@ static void order(void) {
     r->par = 0; r_backbone(r, RSTEP, RSTEP, 0); CHECK(!tensor); r_backbone(r, RSTEP + 1, 1, 0); CHECK(tensor > 2 * RLAYERS && !r->err[0]);
 }
 
+/* Sampled rows get the best tokens of their own row, RSTEP rows at a time; groups without a sampled row are not computed. */
+static int groups, group[8], rooms, seen, seen_rows; /* seen: the group whose activations the last matrix product read */
+static int t_launch(void *f, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned g, unsigned h, void *s, void **p, void **x) {
+    (void)f; (void)a; (void)b; (void)c; (void)d; (void)e; (void)g; (void)h; (void)s; (void)x; const RJobs *J = p[0]; const Dev o = J->j[0].q - r->qp, size = RSTEP * 32 * RQA;
+    CHECK(J->n == 1 && J->j[0].y == r->lg && J->j[0].ystride == RVOCAB && J->j[0].m.w == r->head.w && o % size == 0); seen = (int)(o / size); seen_rows = J->M; return 0;
+}
+static int t_out(void *d, Dev s, size_t n, void *q) {
+    (void)q; CHECK(s == r->lg && d == r->scores && n % (4 * RVOCAB) == 0 && n <= 4ull * RSTEP * RVOCAB && seen == group[groups] && seen_rows == (int)(n / 4 / RVOCAB)); memset(d, 0, n);
+    for (size_t m = 0; m < n / 4 / RVOCAB; ++m) for (int k = 0; k < 2; ++k) r->scores[m * RVOCAB + 1000 * k + seen * RSTEP + m] = 9.f - k; /* tokens name the row */
+    ++groups; return 0;
+}
+static int t_room(void **p, size_t n, unsigned f) { (void)f; ++rooms; return !(*p = malloc(n)); }
+static void sampled(void) {
+    fresh(); r->cuMemcpyDtoHAsync_v2 = t_out; r->cuMemHostAlloc = t_room; r->cuLaunchKernel = t_launch; r->lg = 4096; r->qp = 1 << 20; r->head = (RMat){ .rows = RVOCAB, .bits = 4, .w = 77 };
+    RTop *best = malloc(RCHATS * RTOP * sizeof *best); CHECK(best);
+    for (int c = 0; c < 200; ++c) {
+        RTop *to[RCHATS]; const int n = 1 + c * 7 % RCHATS; int want = 0, k = 0; memset(best, 0xee, RCHATS * RTOP * sizeof *best);
+        for (int m = 0; m < n; ++m) to[m] = (c * 31 + m * m * 17) % (2 + c % 9) == 0 ? best + (size_t)k++ * RTOP : NULL;
+        for (int g = 0; g * RSTEP < n; ++g) for (int m = g * RSTEP; m < n && m < (g + 1) * RSTEP; ++m) if (to[m]) { group[want++] = g; break; }
+        groups = 0; r_tops(r, n, to); CHECK(!r->err[0] && groups == want);
+        for (int m = 0; m < n; ++m) CHECK(!to[m] || (to[m][0].tok == (uint32_t)m && to[m][0].score == 9.f && to[m][1].tok == 1000u + m && to[m][2].score == 0.f && to[m][2].tok != to[m][3].tok));
+        CHECK(k == RCHATS || best[(size_t)k * RTOP].tok == 0xeeeeeeeeu);
+    }
+    CHECK(rooms == 1); free(r->scores); r->scores = NULL; snprintf(r->err, sizeof r->err, "x"); r_tops(r, 1, &best); CHECK(rooms == 1 && !r->scores); free(best);
+}
+
 /* Kept starts of prompts. Kernels do nothing here, so each buffer holds one byte value per prompt: after a prompt the loaded part shows the old value. */
 enum { KMAX = 4096 };
 static uint8_t *state[3 * RLAYERS + 3]; static size_t size[3 * RLAYERS + 3]; static int states, allocs, frees, no_memory;
@@ -233,6 +259,7 @@ __attribute__((unused)) static void reuse(int i8) {
 }
 
 int main(void) {
+    sampled();
     CHECK(!table(0) && !table(13)); for (int i = 1; i <= 15; ++i) CHECK(i == 13 || table(i)); /* 15: refused where 3 bits are not an option */
 
     int32_t p[150], next[RSTEP], d; float q; for (int i = 0; i < 150; ++i) p[i] = 10 + i;

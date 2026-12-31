@@ -37,6 +37,15 @@ its weights.
   high four bits of the output matrix. This affects speed only.
 - **Acceptance** is decided in Lean by `verifyMtpDraft`, from the greedy token after
   each verified position.
+- **Sampled requests** use the same drafts and shared steps. The engine returns the best 256 tokens after
+  every token of a step, the host draws one after each, and a draft stays only if it is what was drawn
+  (`drawAfterChain`). The k-th token of an answer gets the k-th random number whatever was drafted. On the
+  real model (GB10, 35B-A3B, 4-bit), 12 requests of 60 tokens with fixed seeds and `top_k` 50 gave the answers of the old
+  one-token loop, all 12: without drafts, with drafts, and with 4, 6 or 12 requests at once. One, four and
+  eight chats write 85, 142 and 194 tokens/s in total (means of three runs) instead of 52 (one run each). A
+  step with sampled rows reads the whole output matrix once more for every 8 rows. Tokens beyond the best 256
+  are never drawn (the old loop: 64, or `top_k` up to 128). A presence or frequency penalty, a prompt of one
+  token and one that ends with an image select the old loop, one token per step and one chat at a time.
 - **Greedy token without full logits.** A scan of the high four bits gives every row a
   logit estimate and an upper bound on its error (Cauchy-Schwarz over the dropped bits).
   Rows that could still win are recomputed from all eight bits. The bound includes float
@@ -90,7 +99,7 @@ in another order, so shared steps never use them, not even with more than 8 rows
 
 - 65,536 positions for prompt and output together, or `LINFER_MAX_CONTEXT` from 2,048 to 131,072, also for each parallel
   chat. A longer request is an error.
-- One session per process, greedy decoding only. One request at a time unless `--parallel` is set.
+- One session per process. One request at a time unless `--parallel` is set.
 - Engram page checksums are not verified on this path. The CPU path verifies them.
 - `evalPerplexity` writes no trace on this path.
 
