@@ -134,7 +134,8 @@ opaque residentPrefillMm (tokensU32 imagesBlob : @& ByteArray) (mtp : UInt32) : 
 @[extern "linfer_resident_session_draft"]
 opaque residentDraft (token : UInt32) : IO UInt64
 
-/-- Run 1 to 8 tokens. Returns the greedy UInt32 token after each, then their F32 logits when `logits` is nonzero. -/
+/-- Run 1 to 8 tokens. Returns the greedy UInt32 token after each, then their F32 logits when `logits` is 1.
+    When it is 2 (only if `residentTop` is not 0): then the best tokens after each, as `residentTop` describes. -/
 @[extern "linfer_resident_session_verify"]
 opaque residentVerify (tokensU32 : @& ByteArray) (logits : UInt32) : IO ByteArray
 
@@ -168,12 +169,18 @@ opaque residentCrowded (tag : UInt32) : IO UInt32
 @[extern "linfer_resident_session_reused"]
 opaque residentReused (tag : UInt32) : IO UInt32
 
+/-- How many of the best tokens `residentVerify` and `residentStep` can return after each token, for sampling; 0 if the engine cannot.
+    Each is a UInt32 token and its F32 score, highest score first; places without a token have score -inf. -/
+@[extern "linfer_resident_session_top"]
+opaque residentTop (tag : UInt32) : IO UInt32
+
 /-- Copy the owned session into a free slot and release it. Returns the slot. -/
 @[extern "linfer_resident_session_move"]
 opaque residentMove (tag : UInt32) : IO UInt32
 
 /-- Run `token` and up to `width - 1` drafts in `slot`. Waits until every other slot has asked too.
-    Returns UInt32 values: the n tokens run, the greedy token after each, the number of drafts made. `residentKeep` must follow. -/
+    Returns UInt32 values: the n tokens run, the greedy token after each, the number of drafts made, and,
+    if 256 was added to `width`, the best tokens after each (`residentTop`). `residentKeep` must follow. -/
 @[extern "linfer_resident_session_step"]
 opaque residentStep (slot token width : UInt32) : IO ByteArray
 

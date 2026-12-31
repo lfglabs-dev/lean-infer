@@ -515,13 +515,20 @@ private def parseAsciiFloat? (s : String) : Option Float := Id.run do
       hasDigits := true
       cs := cs.tail!
   if !hasDigits then return none
-  let val := Float.ofNat intPart + frac
+  let mut val := Float.ofNat intPart + frac
+  -- Exponent, as Python writes small numbers (1e-06); beyond 400 every Binary64 is 0 or infinite.
+  if !cs.isEmpty && (cs.head! == 'e' || cs.head! == 'E') then
+    cs := cs.tail!
+    let small := !cs.isEmpty && cs.head! == '-'
+    if !cs.isEmpty && (cs.head! == '-' || cs.head! == '+') then cs := cs.tail!
+    let some e := (String.ofList (cs.takeWhile fun c => '0' ≤ c && c ≤ '9')).toNat? | return none
+    val := val * Float.pow 10.0 (if small then -(Float.ofNat (min e 400)) else Float.ofNat (min e 400))
   return some (if neg then -val else val)
 
 private def jsonFloatField (compact key : String) (default : Float) : Float :=
   match compact.splitOn key with
   | _ :: rest :: _ =>
-    let tok := (rest.takeWhile fun c => ('0' ≤ c && c ≤ '9') || c == '.' || c == '-' || c == '+').toString
+    let tok := (rest.takeWhile fun c => ('0' ≤ c && c ≤ '9') || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E').toString
     (parseAsciiFloat? tok).getD default
   | _ => default
 
