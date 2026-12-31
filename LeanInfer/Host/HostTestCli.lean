@@ -521,7 +521,8 @@ def tokenizerChecks : IO (Array Bool) := do
     let listBa := u32s (7 :: (bestList.toList.take 64).flatMap fun i => [i.toUInt32, (rowScores[i]!).toFloat32.toBits])
     let emptyBa := u32s [0, (3.0 : Float32).toBits, 0, 0xff800000]
     let drawsOk := ([({ temperature := 1.0, minP := 0.005 } : Qwen4Runtime.SamplingParams), { temperature := 0.7 },
-        { temperature := 1.3, topP := 0.8, minP := 0.01 }, { temperature := 2.0, topK := 5 }, { temperature := 1.0, topK := 1 }]).all fun sp =>
+        { temperature := 1.3, topP := 0.8, minP := 0.01 }, { temperature := 2.0, topK := 5 }, { temperature := 1.0e6, minP := 1.0 }, { temperature := 1.0e6, minP := 0.5 },
+        { temperature := 1.0, minP := 1.0 }, { temperature := 1.0, topK := 1 }]).all fun sp =>
       (List.range 200).all fun s =>
         let a := Qwen4Runtime.sampleFromLogitsBa (floatsToByteArray rowScores) 0 200 sp #[] s.toUInt64
         a == Qwen4Runtime.sampleFromTopBa listBa 4 64 sp s.toUInt64 &&
@@ -552,8 +553,9 @@ def tokenizerChecks : IO (Array Bool) := do
     let draftsOk := (List.range 40).all fun s =>
       let alone := write (s + 1) 1
       alone.1.length == 40 && [2, 3, 5].all fun w => let q := write (s + 1) w; q.1 == alone.1 && q.2 > 0
-    let smallNumbers := ([("5e-3", 0.005), ("1E-06", 1.0e-6), ("2.5e-1", 0.25), ("1e-999", 0.0), ("0.5", 0.5), ("1e999", 1.0), ("3e+0", 1.0), ("1e", 0.0)]).all
+    let smallNumbers := ([("5e-3", 0.005), ("1E-06", 1.0e-6), ("2.5e-1", 0.25), ("1e-999", 0.0), ("0.5", 0.5), ("1e999", 1.0), ("3e+0", 1.0), ("1e", 0.0), ("0e999", 0.0), ("0.0e400", 0.0)]).all
       fun (txt, want) => ((parseSamplingParamsJson ("{\"min_p\":" ++ txt ++ ",\"n\":1}")).minP - want).abs < 1.0e-9
+    let hot := (parseSamplingParamsJson "{\"temperature\":1e999}").temperature == 1.0e6
     let mHealth := healthJson { prefixEntries := 0, tokenizer := some mtok }
     results := results.push (← check "synthetic Tekken v15 parse, InstructTokenizerV15, [THINK]/[TOOL_CALLS] & min_p" (
       mtok.isTekken && mtok.idToBytes.size == 45 && abIds == #[43] &&
@@ -567,7 +569,7 @@ def tokenizerChecks : IO (Array Bool) := do
         ("mistral-5-nano-derisked", ",\"adaptation_alpha\":0", 0.0), ("mistral-5-nano", ",\"adaptation_alpha\":40", 1.0),
         ("mistral-5-nano-derisked", ",\"adaptation_alpha\":-3", 0.0)].all fun (model, extra, want) =>
           (parseSamplingParamsJson ("{\"model\":\"" ++ model ++ "\"" ++ extra ++ "}")).refusalAlpha == want) &&
-      pickedMinP == 0 && drawsOk && draftsOk && smallNumbers &&
+      pickedMinP == 0 && drawsOk && draftsOk && smallNumbers && hot &&
       (mHealth.splitOn "\"model\":\"mistral-5-nano\"").length > 1))
 
   let realTekkenPath : System.FilePath := "/var/lib/spark-admin/models/NemoChonk-Nano-95B-A7B-Preview/tekken.json"

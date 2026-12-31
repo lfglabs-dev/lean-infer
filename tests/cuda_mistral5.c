@@ -76,7 +76,8 @@ static int fetch(void *to, Dev from, size_t n, void *s) {
     for (int m = 0; m < scored; ++m) for (int k = 0; k < 3; ++k) r->h_logits[(size_t)m * LMN5_VOCAB + 1000 * k + m] = 9.f - k;
     return 0;
 }
-static int host_room(void **p, size_t n, unsigned f) { (void)f; return !(*p = malloc(n)); }
+static int host_rooms;
+static int host_room(void **p, size_t n, unsigned f) { (void)f; ++host_rooms; return !(*p = malloc(n)); }
 static int host_free(void *p) { free(p); return 0; }
 static int lists(const M5Top *t, int row) { return t[0].tok == (uint32_t)row && t[1].tok == 1000u + row && t[2].tok == 2000u + row && t[0].score == 9.f && t[2].score == 7.f && t[3].score == 0.f; }
 static void sampled(const int32_t *prompt) {
@@ -96,7 +97,7 @@ static void sampled(const int32_t *prompt) {
     expect(20, 0.f); CHECK(!linfer_m5_prefill(r, prompt, 20, 0, 0, next)); expect(4, 0.f);
     CHECK(!linfer_m5_verify_top(r, prompt, 4, next, NULL, top[0]) && scored == 4 && !linfer_m5_accept(r, 2));
     for (int k = 0; k < 4; ++k) CHECK(lists(top[0] + (size_t)k * M5_TOP, k));
-    host_free(r->h_logits); r->h_logits = NULL; r->cuMemcpyDtoHAsync_v2 = ok_cuMemcpyDtoHAsync_v2;
+    host_free(r->h_logits); r->h_logits = NULL; snprintf(r->err, sizeof r->err, "x"); m5_scores(r, 1); CHECK(host_rooms == 1 && !r->h_logits); r->err[0] = 0; r->cuMemcpyDtoHAsync_v2 = ok_cuMemcpyDtoHAsync_v2;
 }
 static int order(const void *a, const void *b) { const M5Top *x = a, *y = b; return m5_top_after(*x, *y) ? 1 : m5_top_after(*y, *x) ? -1 : 0; }
 static void best(void) { /* m5_top against sorting everything */

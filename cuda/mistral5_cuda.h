@@ -1591,6 +1591,7 @@ static inline void m5_top(const float *x, int n, M5Top *out) {
 }
 // Scores of all tokens after the M rows of the step just started, from the whole output matrix; ready after the next wait for r->s
 static inline void m5_scores(LinferMistral5 *r, int M) {
+    if (r->err[0]) return;
     void *h = r->h_logits;
     if (!h) M5C(cuMemHostAlloc(&h, (size_t)M5_SNAP_MAX * LMN5_VOCAB * 4, 0));
     if (r->err[0]) return;

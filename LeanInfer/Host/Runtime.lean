@@ -1514,12 +1514,13 @@ def sampleFromTopBa (ba : ByteArray) (off k : Nat) (sp : SamplingParams) (rng : 
     ((ba.get! (o + 2)).toUInt32 <<< 16) ||| ((ba.get! (o + 3)).toUInt32 <<< 24)
   let k := if sp.topK > 0 then min sp.topK k else k
   let best := (Float32.ofBits (u32 (off + 4))).toFloat
-  let floor := if sp.topP ≥ 1.0 && sp.minP > 0.0 then best + sp.temperature * Float.log (min sp.minP 1.0) - 1.0e-3 else -1.0e37
+  let reach := if sp.topP ≥ 1.0 && sp.minP > 0.0 then sp.temperature * -(Float.log (min sp.minP 1.0)) else 1.0e37
+  let floor := best - reach * 1.000001 - 1.0e-3 -- a little too low: `pickFromTop` decides
   let mut vals : Array Float := Array.mkEmpty 16
   let mut ids : Array Nat := Array.mkEmpty 16
   for i in [:k] do
     let v := (Float32.ofBits (u32 (off + 8 * i + 4))).toFloat
-    if i > 0 && !(v ≥ floor) then break
+    if i > 0 && v < floor then break
     vals := vals.push v
     ids := ids.push (u32 (off + 8 * i)).toNat
   return pickFromTop vals ids sp rng
@@ -1635,7 +1636,8 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
       if crowded || (← residentCrowded 0) != 0 then slot?.set (some (← residentMove 0))
     -- The anchor sits at position `prompt + emitted - 1`; drafts must fit behind it.
     let room := residentPositions + 1 - expPromptLen - emitted.size
-    if expPromptLen + emitted.size ≥ residentPositions then break
+    -- When sampling, a prompt that fills the context still has its last token to run, for one token of answer.
+    if expPromptLen + emitted.size ≥ residentPositions + (if top > 0 && emitted.isEmpty then 1 else 0) then break
     let w := min (min width (maxNewTokens - emitted.size + 1)) (max 1 room)
     let mut chain : Array Nat := #[anchor]
     let mut target : List Nat := []
