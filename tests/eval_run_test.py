@@ -65,6 +65,7 @@ class Rules(unittest.TestCase):
         self.assertIsNone(suites.lean_file("```lean\nnot closed"))
         self.assertEqual(suites.lean_file("```Lean\r\nx\r\n```"), "x\n")
         self.assertEqual(suites.lean_reference("theorem foo(x : Nat) : x = x := by sorry")[1], "foo")
+        self.assertEqual(suites.lean_today("∑ k in s, ∏ i₁ in (range k), f ∧ ∫ x in a..b, g = let y := 1 in y"), "∑ k ∈ s, ∏ i₁ ∈ (range k), f ∧ ∫ x in a..b, g = let y := 1 in y")
         self.assertRaises(ValueError, suites.lean_reference, "namespace A\ntheorem b : 1 = 1 := by sorry\nend A")
 
     def test_translation(self):

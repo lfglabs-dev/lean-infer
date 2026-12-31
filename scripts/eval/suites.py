@@ -147,6 +147,12 @@ def lean_reference(text):
     return text + "\n", re.findall(r"^\s*(?:theorem|lemma)\s+([^\s:({\[]+)", text, re.M)[-1]
 
 
+def lean_today(text):
+    """Sums and products over a finite set in Mathlib's present notation, `∑ x ∈ s, f`. The sets still have the old one, `∑ x in s, f`, which has
+    the same meaning and no longer compiles. Integrals keep their `in`."""
+    return re.sub(r"([∑∏] [\w']+) in ", r"\1 ∈ ", text)
+
+
 def items(folder, name):
     """`group` is the text that decides the split: the French problems have the text of their English originals. Problems that two sets
     share in other words (a few MATH-500 problems are in miniF2F) can still be in different splits."""
@@ -232,8 +238,9 @@ def items(folder, name):
                      "prompt": f"{r['prompt']} {CODE} It must pass this test:\n\n```python\n{r['test_list'][0]}\n```"}
         else:
             text = r["formal_statement"] if name == "minif2f" else r["lean4_src_header"].rstrip() + "\n\n" + r["lean4_formalization"]
-            reference, theorem = lean_reference(text)
-            item |= {"group": reference, "kind": "lean", "prompt": f"{LEAN}\n\n```lean\n{reference}```", "answer": reference, "theorem": theorem}
+            published, theorem = lean_reference(text)
+            reference = lean_today(published)
+            item |= {"group": published, "kind": "lean", "prompt": f"{LEAN}\n\n```lean\n{reference}```", "answer": reference, "theorem": theorem}
         yield item
 
 
