@@ -1636,8 +1636,8 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
       if crowded || (← residentCrowded 0) != 0 then slot?.set (some (← residentMove 0))
     -- The anchor sits at position `prompt + emitted - 1`; drafts must fit behind it.
     let room := residentPositions + 1 - expPromptLen - emitted.size
-    -- When sampling, a prompt that fills the context still has its last token to run, for one token of answer.
-    if expPromptLen + emitted.size ≥ residentPositions + (if top > 0 && emitted.isEmpty then 1 else 0) then break
+    -- When sampling, the last prompt token is still to run: it may take the last position, and beyond that the engine reports the limit.
+    if !emitted.isEmpty && expPromptLen + emitted.size ≥ residentPositions then break
     let w := min (min width (maxNewTokens - emitted.size + 1)) (max 1 room)
     let mut chain : Array Nat := #[anchor]
     let mut target : List Nat := []
