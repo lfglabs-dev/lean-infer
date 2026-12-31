@@ -8,7 +8,8 @@
 #include <linfer_mistral5_ptx.h>
 
 enum {
-    M5_CHUNK      = 2048,
+    M5_CHUNK      = 4096, // most tokens of a prompt in one pass: the more, the more of them share one reading of the expert weights
+    M5_CHUNK_BUSY = 2048, // the same while other chats are waiting for their next step
     M5_STEP       = 8,
     M5_CHATS      = 16,
     M5_DCHATS     = 8,
@@ -62,6 +63,7 @@ enum {
     X(moe_w1_prefill_tc,  "k_m5_moe_w1_prefill_tc") \
     X(moe_w2_sparse,      "k_m5_moe_w2_sparse") \
     X(moe_w2_tc,          "k_m5_moe_w2_tc") \
+    X(moe_w2_wide,        "k_m5_moe_w2_wide") \
     X(q2_screen,          "k_m5_q2_screen") \
     X(q2_candidates,      "k_m5_q2_candidates") \
     X(rescore_argmax,     "k_m5_rescore_argmax") \
@@ -173,7 +175,7 @@ typedef struct {
     Dev d_moe_top_w;              // F32[M5_CHUNK, 10]
     Dev d_moe_cnt, d_moe_off, d_moe_act, d_moe_nact;
     Dev d_moe_ptok, d_moe_pw;     // I32[M5_CHUNK * 10], F32[M5_CHUNK * 10]
-    Dev d_moe_interm_f;           // F32[M5_CHUNK * 10, 4096]
+    Dev d_moe_interm_f;           // F32[64 * 10, 4096], only for passes of up to 64 tokens
     Dev d_moe_interm_q;           // E4M3[M5_CHUNK * 10, 4096]
     Dev d_moe_interm_s;           // UE8M0[M5_CHUNK * 10, 128]
     Dev d_moe_lat_out;            // I64[M5_CHUNK, 768], steps of 2^-32
@@ -362,6 +364,7 @@ static inline void m5_run_routed_moe(LinferMistral5 *r, void *st, const Lmn5Bloc
          M5A(r->d_moe_ptok), M5A(r->d_moe_pw), M5I(M));
 
     int max_act = M * LMN5_TOPK < LMN5_EXPERTS ? M * LMN5_TOPK : LMN5_EXPERTS;
+    const int few = M < 64 ? M : 64; // experts with more tokens run moe_w2_wide
     int need_tc_w2 = (M > 64) ? 2 : ((M > 4) ? 1 : 0);
 
     if (M <= 16) {
@@ -395,14 +398,19 @@ static inline void m5_run_routed_moe(LinferMistral5 *r, void *st, const Lmn5Bloc
              M5A(B + bo->moe_exp_w2_w), M5A(B + bo->moe_exp_w2_s),
              M5A(r->d_moe_interm_q), M5A(r->d_moe_interm_s),
              M5A(r->d_moe_act), M5A(r->d_moe_off), M5A(r->d_moe_cnt),
-             M5A(r->d_moe_ptok), M5A(r->d_moe_pw), M5A(r->d_moe_lat_out), M5I(5));
+             M5A(r->d_moe_ptok), M5A(r->d_moe_pw), M5A(r->d_moe_lat_out), M5I(5), M5I(M));
     } else {
         // Prefill (M > 64): run 100% sm_121a FP4 Tensor Cores across all active experts!
         M5GO(st, moe_w2_tc, 6, max_act, 256,
              M5A(B + bo->moe_exp_w2_w), M5A(B + bo->moe_exp_w2_s),
              M5A(r->d_moe_interm_q), M5A(r->d_moe_interm_s),
              M5A(r->d_moe_act), M5A(r->d_moe_off), M5A(r->d_moe_cnt),
-             M5A(r->d_moe_ptok), M5A(r->d_moe_pw), M5A(r->d_moe_lat_out), M5I(1));
+             M5A(r->d_moe_ptok), M5A(r->d_moe_pw), M5A(r->d_moe_lat_out), M5I(1), M5I(few));
+        if (few < M) M5GO(st, moe_w2_wide, 6, max_act, 512,
+             M5A(B + bo->moe_exp_w2_w), M5A(B + bo->moe_exp_w2_s),
+             M5A(r->d_moe_interm_q), M5A(r->d_moe_interm_s),
+             M5A(r->d_moe_act), M5A(r->d_moe_off), M5A(r->d_moe_cnt),
+             M5A(r->d_moe_ptok), M5A(r->d_moe_pw), M5A(r->d_moe_lat_out));
     }
 
     M5GO(st, moe_norm, M, 1, 256,
@@ -992,7 +1000,7 @@ static inline int linfer_m5_open(LinferMistral5 **out, const char *model_path) {
     r->d_moe_nact    = m5_alloc(r, 16);
     r->d_moe_ptok    = m5_alloc(r, (size_t)M5_CHUNK * LMN5_TOPK * 4);
     r->d_moe_pw      = m5_alloc(r, (size_t)M5_CHUNK * LMN5_TOPK * 4);
-    r->d_moe_interm_f= m5_alloc(r, (size_t)M5_CHUNK * LMN5_TOPK * LMN5_EXP_INTERM * 4);
+    r->d_moe_interm_f= m5_alloc(r, (size_t)64 * LMN5_TOPK * LMN5_EXP_INTERM * 4);
     r->d_moe_interm_q= m5_alloc(r, (size_t)M5_CHUNK * LMN5_TOPK * LMN5_EXP_INTERM);
     r->d_moe_interm_s= m5_alloc(r, (size_t)M5_CHUNK * LMN5_TOPK * (LMN5_EXP_INTERM / 32));
     r->d_moe_lat_out = m5_alloc(r, (size_t)M5_CHUNK * LMN5_LATENT * 8);
@@ -1152,6 +1160,11 @@ static inline int m5_piece(int left, int most) {
     return left - most > M5_SHORT ? most : left - M5_SHORT - 1;
 }
 
+static inline int m5_busy(const LinferMistral5 *r) {
+    for (int i = 0; i < r->chats; ++i) if (r->chat[i].used) return 1;
+    return 0;
+}
+
 // The longest kept start of this prompt with the same strength that leaves nothing or a whole piece to run, NULL if none.
 // `fork`: how many tokens this prompt shares with another kept one, if it is worth a cut there; otherwise 0.
 static inline M5Kept *m5_kept_find(LinferMistral5 *r, const int32_t *tok, int n, int mtp, int *fork) {
@@ -1203,7 +1216,7 @@ static inline int linfer_m5_prefill_ext(LinferMistral5 *r, const int32_t *tok, i
 
     M5Kept *end = NULL;
     for (int p = r->reused, M; p < n; p += M) {
-        M = m5_piece((fork > p ? fork : n) - p, M5_CHUNK - lead);
+        M = m5_piece((fork > p ? fork : n) - p, (m5_busy(r) ? M5_CHUNK_BUSY : M5_CHUNK) - lead);
         m5_sync_alpha(r, NULL, r->alpha, M); // chats may have stepped since the last chunk
         int is_tail = (p + M == n);
         m5_stage_seq(r, tok + p, p, M, 0);

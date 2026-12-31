@@ -111,7 +111,7 @@ static void recorder(const int32_t *prompt) {
 /* Kept starts of prompts (m5_kept_*): the kernels write nothing here, so a state painted `v` before a prompt shows which bytes were loaded. */
 enum { KMAX = 5 * M5_CHUNK, STATES = 32 * 2 + 8 * 4 + 3 };
 static struct { uint8_t *p; size_t row; int drafter; } painted[STATES]; /* row 0: one state for all tokens */
-static int no_memory, allocs, frees, copies_left, first_pos, drafter_pos, shortest;
+static int no_memory, allocs, frees, copies_left, first_pos, drafter_pos, shortest, longest;
 static uint8_t *rows_h; /* d_final_h with the row before it */
 static int k_alloc(Dev *d, size_t n) { if (no_memory) return 2; ++allocs; return !(*d = (Dev)(uintptr_t)malloc(n)); }
 static int k_free(Dev d) { ++frees; free((void *)(uintptr_t)d); return 0; }
@@ -119,8 +119,9 @@ static int k_copy(Dev to, Dev from, size_t n, void *s) { (void)s; CHECK(!clearin
 static int k_upload(Dev to, const void *from, size_t n, void *s) {
     if (to == r->d_pos) { /* trunk and drafter take turns, if there is a drafter */
         const int pos = ((const M5SlotPosH *)from)->pos, rows = (int)(n / sizeof(M5SlotPosH));
-        if (first_pos < 0) { first_pos = pos; shortest = rows; } else if (drafter_pos < 0) drafter_pos = pos;
+        if (first_pos < 0) { first_pos = pos; shortest = longest = rows; } else if (drafter_pos < 0) drafter_pos = pos;
         if (rows < shortest) shortest = rows;
+        if (rows > longest) longest = rows;
     }
     return upload(to, from, n, s);
 }
@@ -169,6 +170,10 @@ static void reuse(void) {
     STATE(r->mtp_kv_bf16, 1024, 1); STATE(r->mtp_ik, 128, 1); STATE(r->mtp_iks, 1, 1); CHECK(at == STATES);
     /* pieces cover the prompt, fit, and are not short */
     for (int most = C - 1; most <= C; ++most) for (int left = 1; left < 3 * C; ++left) for (int x = left, m; x; x -= m) { m = m5_piece(x, most); CHECK(m > 0 && m <= most && m <= x && (left <= M5_SHORT || m > M5_SHORT)); }
+    /* pieces are long, but not while another chat waits for its next step */
+    const M5Chat was = r->chat[1]; r->chat[0].used = 0; r->chat[1].used = 1;
+    for (int c = 0; c < 3; ++c) { r->chats = c; CHECK(!start(a, C + 700, 1, 1, 1) && longest == (c == 2 ? M5_CHUNK_BUSY : C)); none(); }
+    r->chat[1] = was; r->chats = 0;
     /* a prompt is kept at its end; the next one starts there if more than 64 tokens follow, whatever they are */
     CHECK(!start(a, 700, 1, 1, 1) && kept() == 1 && kept_at(700)); b[700] = 9;
     CHECK(start(b, 765, 1, 1, 2) == 700 && holds(700, 1, 1, 2) && kept() == 2); CHECK(start(a, 764, 1, 1, 3) == 0); b[700] = a[700]; none();
@@ -248,8 +253,8 @@ static int host(void) {
     for (int k = 0; k < 2; ++k) {
         CHECK(!linfer_m5_drop(r, 0));
         waiting = (float)k; expect(50, waiting); CHECK(!linfer_m5_prefill(r, prompt, 50, 1, bits(waiting), next) && !linfer_m5_move(r, 0));
-        opened = 1.f - waiting; expect(M5_CHUNK, opened);
-        CHECK(!linfer_m5_prefill(r, prompt, 2 * M5_CHUNK, 1, bits(opened), next));
+        opened = 1.f - waiting; expect(M5_CHUNK_BUSY, opened);
+        CHECK(!linfer_m5_prefill(r, prompt, 2 * M5_CHUNK_BUSY, 1, bits(opened), next));
         CHECK(!linfer_m5_drop(r, 1) && !linfer_m5_move(r, 1));
         step(2, (int[]){ 0, 1 }, (float[]){ waiting, opened }, 3);
     }
@@ -258,8 +263,8 @@ static int host(void) {
     for (int k = 0; k < 2; ++k) {
         static float logits[LMN5_VOCAB]; opened = 1.f - k; waiting = 0.f;
         CHECK(!linfer_m5_drop(r, 0)); expect(9, waiting); CHECK(!linfer_m5_prefill(r, prompt, 9, 0, bits(waiting), next) && !linfer_m5_move(r, 0));
-        expect(M5_CHUNK, opened); r->between = k ? NULL : between;
-        CHECK(!linfer_m5_prefill_ext(r, prompt, 2 * M5_CHUNK, 1ull << 43, prompt, 0, bits(opened), next));
+        expect(M5_CHUNK_BUSY, opened); r->between = k ? NULL : between;
+        CHECK(!linfer_m5_prefill_ext(r, prompt, 2 * M5_CHUNK_BUSY, 1ull << 43, prompt, 0, bits(opened), next));
         for (int i = 0; i < 3; ++i) {
             step(1, (int[]){ 0 }, &waiting, 1); expect(1, opened);
             CHECK(!linfer_m5_verify(r, prompt, 1, next, logits) && !linfer_m5_accept(r, 1));
@@ -267,9 +272,8 @@ static int host(void) {
     }
     /* chunks that follow each other without a wait, with drafter and without */
     r->between = NULL; opened = 1.f;
-    for (int k = 0; k < 2; ++k) { expect(M5_CHUNK, opened); CHECK(!linfer_m5_prefill(r, prompt, MAXPOS, k, bits(opened), next)); }
-    recorder(prompt);
-    reuse();
+    for (int k = 0; k < 2; ++k) { expect(M5_CHUNK_BUSY, opened); CHECK(!linfer_m5_prefill(r, prompt, MAXPOS, k, bits(opened), next)); }
+    r->chats = 0; recorder(prompt); reuse(); r->chats = 8; /* nobody else is waiting: long pieces */
     /* a failed upload ends the session: no step runs with strengths the kernels did not get, neither a fresh nor a captured one */
     waiting = 0.f; expect(1, 1.f); CHECK(!linfer_m5_prefill(r, prompt, 1, 0, bits(1.f), next));
     expect(2, 1.f); for (int i = 0; i < 2; ++i) CHECK(!linfer_m5_verify(r, prompt, 2, next, NULL) && !linfer_m5_accept(r, 2)); /* captured */
@@ -385,7 +389,7 @@ static void product(void) {
 static void crowd(void) {
     enum { T = 200 };
     static uint8_t w1[4096 * 384], s1[4096 * 24], w2[2048 * 768], s2[128 * 768], x[T * 768], xs[T * 24];
-    static uint8_t mid[2][T * 4096], ms[2][T * 128]; static int64_t sum[2][T * 768];
+    static uint8_t mid[3][T * 4096], ms[3][T * 128]; static int64_t sum[3][T * 768];
     for (size_t i = 0; i < sizeof w1; ++i) w1[i] = (uint8_t)(rnd() * 127.f + 128.f), w2[i] = (uint8_t)(rnd() * 127.f + 128.f);
     for (size_t i = 0; i < sizeof s1; ++i) s1[i] = (uint8_t)(120 + i * 5 % 7), s2[i] = (uint8_t)(118 + i * 3 % 7);
     for (size_t i = 0; i < sizeof x; ++i) x[i] = (uint8_t)(rnd() * 63.f + 64.f) % 0x78 | (i * 7 % 3 ? 0 : 0x80);
@@ -395,13 +399,14 @@ static void crowd(void) {
     Dev dtok = room(sizeof tok), dpw = room(sizeof pw), id = room(4), off = room(4), cnt = room(4), dm = room(sizeof mid[0]), dms = room(sizeof ms[0]), dsum = room(sizeof sum[0]), none = 0;
     CHECK(!r->cuMemcpyHtoD_v2(dw1, w1, sizeof w1) && !r->cuMemcpyHtoD_v2(ds1, s1, sizeof s1) && !r->cuMemcpyHtoD_v2(dw2, w2, sizeof w2) && !r->cuMemcpyHtoD_v2(ds2, s2, sizeof s2));
     CHECK(!r->cuMemcpyHtoD_v2(dx, x, sizeof x) && !r->cuMemcpyHtoD_v2(dxs, xs, sizeof xs) && !r->cuMemcpyHtoD_v2(dtok, tok, sizeof tok) && !r->cuMemcpyHtoD_v2(dpw, pw, sizeof pw) && !r->cuMemcpyHtoD_v2(id, &(int32_t){ 0 }, 4));
-    for (int again = 0; again < 20; ++again) for (int k = again ? 1 : 0; k < 2; ++k) { /* 0: in parts, 1: at once */
+    for (int again = 0; again < 20; ++again) for (int k = again ? 1 : 0; k < 3; ++k) { /* 0: in parts, 1: at once, 2: at once with the wide W2 */
         CHECK(!r->cuMemsetD8_v2(dm, 0x55, sizeof mid[0]) && !r->cuMemsetD8_v2(dms, 0x55, sizeof ms[0]) && !r->cuMemsetD8_v2(dsum, 0, sizeof sum[0]));
         for (int a = 0, n; a < T; a += n) {
             n = k ? T : T - a < 64 ? T - a : 64;
             CHECK(!r->cuMemcpyHtoD_v2(off, &a, 4) && !r->cuMemcpyHtoD_v2(cnt, &n, 4));
             RUN(moe_w1_prefill_tc, 256, 32, 1, P(dw1), P(ds1), P(dx), P(dxs), P(id), P(off), P(cnt), P(dtok), &none, P(dm), P(dms), &(int32_t){ 2 });
-            RUN(moe_w2_tc, 256, 6, 1, P(dw2), P(ds2), P(dm), P(dms), P(id), P(off), P(cnt), P(dtok), P(dpw), P(dsum), &(int32_t){ 1 });
+            RUN(moe_w2_tc, 256, 6, 1, P(dw2), P(ds2), P(dm), P(dms), P(id), P(off), P(cnt), P(dtok), P(dpw), P(dsum), &(int32_t){ 1 }, &(int32_t){ k == 1 ? T : 64 });
+            if (k != 1) RUN(moe_w2_wide, 512, 6, 1, P(dw2), P(ds2), P(dm), P(dms), P(id), P(off), P(cnt), P(dtok), P(dpw), P(dsum));
         }
         CHECK(!r->cuMemcpyDtoH_v2(mid[k], dm, sizeof mid[0]) && !r->cuMemcpyDtoH_v2(ms[k], dms, sizeof ms[0]) && !r->cuMemcpyDtoH_v2(sum[k], dsum, sizeof sum[0]));
         if (k) CHECK(!memcmp(mid[0], mid[1], sizeof mid[0]) && !memcmp(ms[0], ms[1], sizeof ms[0]) && !memcmp(sum[0], sum[1], sizeof sum[0]));

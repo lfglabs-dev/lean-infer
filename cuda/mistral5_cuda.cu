@@ -2743,13 +2743,13 @@ __global__ __launch_bounds__(256, 2) void k_m5_moe_w2_tc(
     const uint8_t *interm_q, const uint8_t *interm_s,
     const int32_t *active_eids, const int32_t *exp_offsets, const int32_t *exp_counts,
     const int32_t *pair_tok, const float *pair_w,
-    int64_t *routed_out, int min_mcnt) {
+    int64_t *routed_out, int min_mcnt, int max_cnt) {
     int a_idx = blockIdx.y;
     int eid = active_eids[a_idx];
     if (eid < 0) return;
     int p_start = exp_offsets[eid];
     int m_cnt   = exp_counts[eid];
-    if (m_cnt < min_mcnt) return;
+    if (m_cnt < min_mcnt || m_cnt > max_cnt) return;
 
     enum { AHEAD = 2 }; // as in k_m5_moe_w1_prefill_tc
     __shared__ __align__(16) uint8_t smem_w_kp[AHEAD + 1][32][144];
@@ -2842,6 +2842,128 @@ __global__ __launch_bounds__(256, 2) void k_m5_moe_w2_tc(
             if (it < nt16) {
                 int sub_m0 = m0 + it * 16;
                 int sub_mb = (mb - it * 16 < 16) ? (mb - it * 16) : 16;
+                UNROLL for (int ir = 0; ir < 2; ++ir) {
+                    UNROLL for (int q = 0; q < 4; ++q) {
+                        int tok_i = w_tok * 8 + cols[q];
+                        if (tok_i < sub_mb) {
+                            int tok = pair_tok[p_start + sub_m0 + tok_i];
+                            float rw = pair_w[p_start + sub_m0 + tok_i];
+                            int out_r = r_tile + w_row * 32 + ir * 16 + rows[q];
+                            add_fixed(routed_out + (size_t)tok * 768 + out_r, bf16_round(acc[ir][it][q]) * rw);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 20b. The same for experts with more than 64 tokens, 128 at a time. Reading the weights takes most of a round, and every round reads them.
+//      512 threads, one block per processor: 4 groups of 32 rows x 4 groups of 8 tokens, 4 times. (The same for W1 was slower than 64 tokens at a time.)
+__global__ __launch_bounds__(512, 1) void k_m5_moe_w2_wide(
+    const uint8_t *all_w2_w, const uint8_t *all_w2_s,
+    const uint8_t *interm_q, const uint8_t *interm_s,
+    const int32_t *active_eids, const int32_t *exp_offsets, const int32_t *exp_counts,
+    const int32_t *pair_tok, const float *pair_w,
+    int64_t *routed_out) {
+    int a_idx = blockIdx.y;
+    int eid = active_eids[a_idx];
+    if (eid < 0) return;
+    int p_start = exp_offsets[eid];
+    int m_cnt   = exp_counts[eid];
+    if (m_cnt <= 64) return; // k_m5_moe_w2_tc
+
+    enum { AHEAD = 2 };
+    __shared__ __align__(16) uint8_t smem_w_kp[AHEAD + 1][32][144];
+    __shared__ __align__(16) uint8_t smem_ws[AHEAD + 1][2][128];
+    __shared__ __align__(16) uint8_t smem_x[AHEAD + 1][128][80];
+    __shared__ __align__(16) uint8_t smem_xs[3][128][4]; // scales of two tiles each
+
+    int tid = threadIdx.x;
+    int warp = tid >> 5;   // 0..15
+    int w_row = warp & 3;  // 0..3 -> 32 rows each = 128 rows!
+    int w_tok = warp >> 2; // 0..3 -> 32 tokens per `it`
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+    int r_tile = blockIdx.x * 128;
+
+    const uint8_t *w2_w = all_w2_w + (size_t)eid * (2048 * 768);
+    const uint8_t *w2_s = all_w2_s + (size_t)eid * (128 * 768);
+
+    for (int m0 = 0; m0 < m_cnt; m0 += 128) {
+        int mb = (m_cnt - m0 < 128) ? (m_cnt - m0) : 128;
+        int nt32 = (mb + 31) >> 5;
+
+        float acc[2][4][4];
+        UNROLL for (int ir = 0; ir < 2; ++ir)
+            UNROLL for (int it = 0; it < 4; ++it)
+                UNROLL for (int q = 0; q < 4; ++q) acc[ir][it][q] = 0.0f;
+
+        int rx = tid >> 2, cx = (tid & 3) * 16;
+        int kp_l = tid >> 3, rc_l = (tid & 7) * 16; // 32 pairs of columns, 128 rows
+        for (int kc = -AHEAD; kc < 64; ++kc) {
+            if (kc >= 0) {
+                cp_wait(1);
+                __syncthreads();
+            }
+            int kn = kc + AHEAD;
+            if (kn < 64) {
+                int sn = kn % (AHEAD + 1);
+                if (tid < 256) cp16(&smem_w_kp[sn][kp_l][rc_l], w2_w + (size_t)(kn * 32 + kp_l) * 768 + r_tile + rc_l);
+                if (rx < nt32 * 32) cp16z(&smem_x[sn][rx][cx], interm_q + (size_t)(p_start + m0 + rx) * 4096 + kn * 64 + cx, rx < mb ? 16 : 0);
+                if (tid < 64) cp4z(&smem_ws[sn][tid >> 5][(tid & 31) * 4], w2_s + (size_t)(kn * 2 + (tid >> 5)) * 768 + r_tile + (tid & 31) * 4, 4);
+                else if (!(kn & 1) && tid - 64 < nt32 * 32)
+                    cp4z(smem_xs[(kn >> 1) % 3][tid - 64], interm_s + (size_t)(p_start + m0 + tid - 64) * 128 + kn * 2, tid - 64 < mb ? 4 : 0);
+            }
+            cp_commit();
+            if (kc < 0) continue;
+
+            int sl = kc % (AHEAD + 1), sq = (kc >> 1) % 3, so = (kc & 1) * 2;
+            UNROLL for (int ks = 0; ks < 2; ++ks) {
+                int kp_b = ks * 16;
+                int x_off = ks * 32;
+                uint32_t a_reg[2][4], sfa[2];
+                UNROLL for (int ir = 0; ir < 2; ++ir) {
+                    int rl = w_row * 32 + ir * 16 + g, rh = rl + 8;
+                    uint16_t u_lo0 = (uint16_t)smem_w_kp[sl][kp_b + t * 2][rl]     | ((uint16_t)smem_w_kp[sl][kp_b + t * 2 + 1][rl] << 8);
+                    uint16_t u_hi0 = (uint16_t)smem_w_kp[sl][kp_b + t * 2][rh]     | ((uint16_t)smem_w_kp[sl][kp_b + t * 2 + 1][rh] << 8);
+                    uint16_t u_lo1 = (uint16_t)smem_w_kp[sl][kp_b + t * 2 + 8][rl] | ((uint16_t)smem_w_kp[sl][kp_b + t * 2 + 9][rl] << 8);
+                    uint16_t u_hi1 = (uint16_t)smem_w_kp[sl][kp_b + t * 2 + 8][rh] | ((uint16_t)smem_w_kp[sl][kp_b + t * 2 + 9][rh] << 8);
+                    a_reg[ir][0] = pack4_e2m1_mxf8f6f4(u_lo0);
+                    a_reg[ir][1] = pack4_e2m1_mxf8f6f4(u_hi0);
+                    a_reg[ir][2] = pack4_e2m1_mxf8f6f4(u_lo1);
+                    a_reg[ir][3] = pack4_e2m1_mxf8f6f4(u_hi1);
+                    sfa[ir] = (t == 0) ? smem_ws[sl][ks][rl] : ((t == 1) ? smem_ws[sl][ks][rh] : 127u);
+                }
+
+                UNROLL for (int it = 0; it < 4; ++it) {
+                    if (it < nt32) {
+                        int rg = it * 32 + w_tok * 8 + g;
+                        uint32_t b0 = *(const uint32_t *)(&smem_x[sl][rg][x_off + t * 4]);
+                        uint32_t b1 = *(const uint32_t *)(&smem_x[sl][rg][x_off + t * 4 + 16]);
+                        uint32_t sfb = (t == 0) ? smem_xs[sq][rg][so + ks] : 127u;
+                        UNROLL for (int ir = 0; ir < 2; ++ir) {
+                            asm volatile(
+                                "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e2m1.e4m3.f32.ue8m0 "
+                                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};\n"
+                                : "+f"(acc[ir][it][0]), "+f"(acc[ir][it][1]), "+f"(acc[ir][it][2]), "+f"(acc[ir][it][3])
+                                : "r"(a_reg[ir][0]), "r"(a_reg[ir][1]), "r"(a_reg[ir][2]), "r"(a_reg[ir][3]),
+                                  "r"(b0), "r"(b1), "r"(sfa[ir]), "r"(sfb)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads(); // the next round starts by overwriting the first buffers
+
+        int rows[4] = { g, g, g + 8, g + 8 };
+        int cols[4] = { t * 2, t * 2 + 1, t * 2, t * 2 + 1 };
+        UNROLL for (int it = 0; it < 4; ++it) {
+            if (it < nt32) {
+                int sub_m0 = m0 + it * 32;
+                int sub_mb = (mb - it * 32 < 32) ? (mb - it * 32) : 32;
                 UNROLL for (int ir = 0; ir < 2; ++ir) {
                     UNROLL for (int q = 0; q < 4; ++q) {
                         int tok_i = w_tok * 8 + cols[q];
