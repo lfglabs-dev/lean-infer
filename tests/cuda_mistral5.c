@@ -24,8 +24,10 @@ static int broken, idle;
 /* copies read their source late: at the next wait it must still hold what it held when the copy was asked for */
 static struct { const uint8_t *from; uint8_t *was; size_t n; } copy[64];
 static int copies;
+static int clearing; /* a clear without a stream runs on the default stream, for which the engine's own streams do not wait */
+static int clear(Dev d, unsigned char v, size_t n) { (void)d; (void)v; (void)n; clearing = 1; return 0; }
 static int settle(void *s) {
-    (void)s;
+    if (!s) clearing = 0;
     for (int i = 0; i < copies; ++i) { CHECK(!memcmp(copy[i].from, copy[i].was, copy[i].n)); free(copy[i].was); }
     copies = 0; return 0;
 }
@@ -39,11 +41,11 @@ static int upload(Dev to, const void *from, size_t n, void *s) {
 static int launch(void *k, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned f, unsigned g, void *s, void **args, void **x) {
     (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)s; (void)x;
     if (k == r->k[M5K_wide_write_read] && *(int32_t *)args[17]) { CHECK(*(Dev *)args[6] == r->d_alpha); same(*(int32_t *)args[18]); }
-    idle = 0;
+    idle = 0; CHECK(!clearing);
     return 0;
 }
 static int any(void *k, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned f, unsigned g, void *s, void **args, void **x) {
-    (void)k; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)s; (void)args; (void)x; idle = 0; return 0;
+    (void)k; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)s; (void)args; (void)x; idle = 0; CHECK(!clearing); return 0;
 }
 static int replay(void *exec, void *s) { /* a captured step reads the strengths of this launch; drafting has none */
     (void)s; const int kind = r->graphs[(char *)exec - (char *)r].kind;
@@ -104,6 +106,74 @@ static void recorder(const int32_t *prompt) {
     memset(r->blks, 0, sizeof r->blks);
 }
 
+/* Kept starts of prompts (m5_kept_*): the kernels write nothing here, so a state painted `v` before a prompt shows which bytes were loaded. */
+enum { KMAX = 5 * M5_CHUNK, STATES = 32 * 2 + 8 * 4 + 3 };
+static struct { uint8_t *p; size_t row; int drafter; } painted[STATES]; /* row 0: one state for all tokens */
+static int no_memory, allocs, frees, copies_left, first_pos;
+static int k_alloc(Dev *d, size_t n) { if (no_memory) return 2; ++allocs; return !(*d = (Dev)(uintptr_t)malloc(n)); }
+static int k_free(Dev d) { ++frees; free((void *)(uintptr_t)d); return 0; }
+static int k_copy(Dev to, Dev from, size_t n, void *s) { (void)s; CHECK(!clearing); if (copies_left && !--copies_left) return 1; memcpy((void *)(uintptr_t)to, (void *)(uintptr_t)from, n); return 0; }
+static int k_upload(Dev to, const void *from, size_t n, void *s) { if (to == r->d_pos && first_pos < 0) first_pos = ((const M5SlotPosH *)from)->pos; return upload(to, from, n, s); }
+static size_t whole(int i) { return i < 64 ? (i % 2 ? 24 * 64 * 128 * 4 : 16896 * 3 * 2) : painted[i].row * KMAX; }
+static void paint(int v) { for (int i = 0; i < STATES; ++i) memset(painted[i].p, v, whole(i)); }
+static int all(const uint8_t *p, size_t n, int v) { return !n || (p[0] == v && !memcmp(p, p + 1, n - 1)); }
+static int holds(int n, int mtp, int old, int new) { /* the state of n tokens is `old`, everything after it is untouched */
+    for (int i = 0; i < STATES; ++i) {
+        const size_t k = i < 64 ? whole(i) : painted[i].drafter && !mtp ? 0 : painted[i].row * (size_t)n;
+        if (!all(painted[i].p, k, old) || !all(painted[i].p + k, whole(i) - k, new)) return 0;
+    }
+    return 1;
+}
+static int kept(void) { int n = 0; for (int i = 0; i < M5_KEPT; ++i) n += r->kept[i].d != 0; return n; }
+static void none(void) { for (int i = 0; i < M5_KEPT; ++i) m5_kept_free(r, r->kept + i); CHECK(!r->err[0]); }
+static int start(const int32_t *t, int n, int mtp, float a, int v) { /* returns where the prompt started */
+    int32_t next; paint(v); first_pos = -1;
+    CHECK(!linfer_m5_prefill(r, t, n, mtp, bits(a), &next) && r->len == n && r->hpos == n - 1 && r->mtpos == (mtp ? n - 1 : 0) && !memcmp(r->hist, t, 4 * (size_t)n));
+    CHECK(first_pos == r->reused); return r->reused;
+}
+static void reuse(void) {
+    enum { C = M5_CHUNK };
+    static int32_t a[KMAX], b[KMAX]; int32_t next; for (int i = 0; i < KMAX; ++i) a[i] = b[i] = 1 + i;
+    LinferMistral5 *const other = r; r = malloc(sizeof *r); CHECK(r); *r = *other; r->err[0] = 0; r->between = NULL; r->maxpos = KMAX; r->score_rows_cap = 1 << 20; r->d_pos = 1ull << 44;
+    r->hist = calloc(KMAX + M5_STEP, 4); r->cuMemAlloc_v2 = k_alloc; r->cuMemFree_v2 = k_free; r->cuMemcpyDtoDAsync_v2 = k_copy; r->cuMemcpyHtoDAsync_v2 = k_upload; r->cuLaunchKernel = any; r->kept_cap = 1ull << 40;
+    int at = 0;
+#define STATE(d, bytes, dr) do { painted[at].row = bytes; painted[at].drafter = dr; CHECK((painted[at].p = malloc(whole(at)))); (d) = (Dev)(uintptr_t)painted[at++].p; } while (0)
+    for (int g = 0; g < 32; ++g) { STATE(r->gdp_conv[g], 0, 0); STATE(r->gdp_ssm[g], 0, 0); }
+    for (int d = 0; d < 8; ++d) { STATE(r->dsa_kv[d], 512, 0); STATE(r->dsa_kvs[d], 4, 0); STATE(r->dsa_ik[d], 128, 0); STATE(r->dsa_iks[d], 1, 0); }
+    STATE(r->mtp_kv_bf16, 1024, 1); STATE(r->mtp_ik, 128, 1); STATE(r->mtp_iks, 1, 1); CHECK(at == STATES);
+    /* the last whole chunk before the end is kept, or the one before if that is too close to the end */
+    CHECK(!start(a, 2 * C + 50, 1, 1, 1) && kept() == 1 && r->kept[M5_KEPT - 1].n == 2 * C); b[2 * C + 40] = 9;
+    CHECK(start(b, 3 * C + 5, 1, 1, 2) == 2 * C && holds(2 * C, 1, 1, 2) && kept() == 1); b[2 * C + 40] = a[2 * C + 40];
+    CHECK(start(a, 2 * C + 1, 1, 1, 3) == 2 * C && holds(2 * C, 1, 1, 3)); none();
+    CHECK(!start(a, 2 * C + 15, 1, 1, 1) && kept() == 1 && start(a, 2 * C + 15, 1, 1, 2) == C && holds(C, 1, 1, 2)); none();
+    /* another strength is another state; the same one again is found, also 0 */
+    CHECK(!start(a, C + 50, 1, 1, 1) && !start(a, C + 50, 1, 0, 2) && !start(a, C + 50, 1, .5f, 3) && kept() == 3);
+    CHECK(start(a, C + 60, 1, 0, 4) == C && holds(C, 1, 2, 4) && start(a, C + 60, 1, 1, 5) == C && holds(C, 1, 1, 5) && start(a, C + 60, 1, -3, 6) == C && holds(C, 1, 2, 6)); none();
+    /* two prompts part inside a chunk: the third one starts at the chunk that they share */
+    b[C + 300] = 9; CHECK(!start(a, 2 * C + 50, 1, 1, 1) && !start(b, 2 * C + 50, 1, 1, 2) && kept() == 3); b[C + 300] = 8; CHECK(start(b, 3 * C, 1, 1, 3) == C && holds(C, 1, 2, 3)); b[C + 300] = a[C + 300]; none();
+    /* the drafter's last entry holds the next token: a prompt that differs there does not start there */
+    b[C] = 9; CHECK(!start(a, C + 50, 1, 1, 1) && !start(b, C + 50, 1, 1, 2)); b[C] = a[C]; b[C + 1] = 9; CHECK(start(b, C + 50, 1, 1, 3) == C && holds(C, 1, 1, 3)); b[C + 1] = a[C + 1]; none();
+    /* a state without the drafter's cache does not serve a prompt that drafts, the other way round it does */
+    CHECK(!start(a, C + 50, 0, 1, 1) && start(a, C + 50, 0, 1, 2) == C && holds(C, 0, 1, 2) && !start(a, C + 50, 1, 1, 3) && kept() == 2); none();
+    CHECK(!start(a, C + 50, 1, 1, 1) && start(a, C + 50, 0, 1, 2) == C && holds(C, 1, 1, 2)); none();
+    /* never the whole prompt, nothing short, nothing with a wrong token */
+    CHECK(!start(a, C, 1, 1, 1) && !start(a, C + 15, 1, 1, 1) && !kept() && !start(a, C + 16, 1, 1, 1) && kept() == 1 && !start(a, C, 1, 1, 2)); b[0] = 9; CHECK(!start(b, C + 50, 1, 1, 2)); none();
+    /* images: their tokens do not name them */
+    CHECK(!start(a, C + 50, 1, 1, 1)); CHECK(!linfer_m5_prefill_ext(r, a, C + 50, 1ull << 43, a, 1, bits(1), &next) && !r->reused && kept() == 1); none();
+    CHECK(!linfer_m5_prefill_ext(r, a, C + 50, 1ull << 43, a, 1, bits(1), &next) && !kept());
+    /* the budget holds two: the least recently used one goes. Too small a budget, none, and no memory keep nothing and fail nothing */
+    CHECK(!start(a, C + 50, 1, 1, 1)); r->kept_cap = 2 * r->kept[M5_KEPT - 1].bytes; CHECK(!start(b, C + 50, 1, 1, 2) && start(a, C + 50, 1, 1, 3) == C); b[0] = 8; CHECK(!start(b, C + 50, 1, 1, 4) && kept() == 2 && start(a, C + 50, 1, 1, 5) == C);
+    b[0] = 9; CHECK(!start(b, C + 50, 1, 1, 6)); none(); r->kept_cap = 1000; CHECK(!start(a, C + 50, 1, 1, 1) && !kept()); r->kept_cap = 0; CHECK(!start(a, C + 50, 1, 1, 1) && !kept());
+    r->kept_cap = 1ull << 40; no_memory = 1; CHECK(!start(a, C + 50, 1, 1, 1) && !kept()); no_memory = 0;
+    /* a whole run on request; more prompts than places */
+    CHECK(!start(a, C + 50, 1, 1, 1)); r->fresh = 1; CHECK(!start(a, 2 * C + 50, 1, 1, 2) && kept() == 1); r->fresh = 0; CHECK(start(a, 2 * C + 50, 1, 1, 3) == C); none();
+    for (int i = 0; i < M5_KEPT + 3; ++i) { b[0] = 100 + i; CHECK(!start(b, C + 50, 1, 1, 1)); } CHECK(kept() == M5_KEPT && start(b, C + 50, 1, 1, 1) == C); b[0] = 102; CHECK(!start(b, C + 50, 1, 1, 1));
+    /* a refused request leaves the kept states alone; a failed copy ends the session */
+    b[0] = LMN5_VOCAB; CHECK(linfer_m5_prefill(r, b, C + 50, 1, bits(1), &next) == EINVAL && kept() == M5_KEPT); b[0] = 102; copies_left = 40; CHECK(linfer_m5_prefill(r, b, C + 50, 1, bits(1), &next) == EIO); copies_left = 0; r->err[0] = 0;
+    none(); CHECK(allocs == frees); for (int i = 0; i < STATES; ++i) free(painted[i].p);
+    free(r->hist); free(r); r = other;
+}
+
 static int host(void) {
     enum { MAXPOS = 3 * M5_CHUNK };
     r = calloc(1, sizeof *r); CHECK(r);
@@ -111,7 +181,7 @@ static int host(void) {
     RDRIVER(X)
 #undef X
     r->cuEventRecord = ok_event; r->cuStreamWaitEvent = ok_wait;
-    r->cuMemcpyHtoDAsync_v2 = upload; r->cuLaunchKernel = launch; r->cuStreamSynchronize = settle; r->cuGraphLaunch = replay; r->cuGraphInstantiateWithFlags = instantiate;
+    r->s = r; r->s_moe = &r->s_moe; r->cuMemsetD8_v2 = clear; r->cuMemcpyHtoDAsync_v2 = upload; r->cuLaunchKernel = launch; r->cuStreamSynchronize = settle; r->cuGraphLaunch = replay; r->cuGraphInstantiateWithFlags = instantiate;
     for (int i = 0; i < M5K_COUNT; ++i) r->k[i] = (char *)r + i + 1;
     r->G = 1ull << 40; r->d_alpha = 1ull << 41; r->d_streams = 1ull << 42; r->maxpos = MAXPOS; r->chats = 8; r->num_slots_alloc = 9; r->par_cn_width = 4;
     r->score_rows_cap = 64;
@@ -164,6 +234,7 @@ static int host(void) {
     r->between = NULL; opened = 1.f;
     for (int k = 0; k < 2; ++k) { expect(M5_CHUNK, opened); CHECK(!linfer_m5_prefill(r, prompt, MAXPOS, k, bits(opened), next)); }
     recorder(prompt);
+    reuse();
     /* a failed upload ends the session: no step runs with strengths the kernels did not get, neither a fresh nor a captured one */
     waiting = 0.f; expect(1, 1.f); CHECK(!linfer_m5_prefill(r, prompt, 1, 0, bits(1.f), next));
     expect(2, 1.f); for (int i = 0; i < 2; ++i) CHECK(!linfer_m5_verify(r, prompt, 2, next, NULL) && !linfer_m5_accept(r, 2)); /* captured */

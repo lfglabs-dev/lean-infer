@@ -92,6 +92,11 @@ typedef struct {
     int32_t t[M5_STEP];
 } M5Chat;
 
+// The main session's state after the first `n` tokens of a prompt, a multiple of M5_CHUNK. The drafter's last entry depends on the
+// next token, so `tok` has n + 1. `mtp`: with the drafter's cache. `alpha`: the strength it was read with. d: 0 if free.
+enum { M5_KEPT = 16, M5_KEPT_TAIL = 16 }; // TAIL: the end of a prompt opens the answer and differs in the next one, so it is not kept
+typedef struct { Dev d; int32_t *tok; int n, mtp; float alpha; uint64_t bytes, used; } M5Kept;
+
 typedef struct {
     void *lib, *ctx, *mod, *s, *s_moe, *ev_fork, *ev_join;
     void *k[M5K_COUNT];
@@ -212,6 +217,11 @@ typedef struct {
 
     struct { int kind, M; void *exec; } graphs[64];
     int ngraphs;
+
+    // Kept starts of earlier prompts
+    M5Kept kept[M5_KEPT];
+    uint64_t kept_cap, kept_clock; // most bytes in all (0: keep none), time of the last use
+    int fresh, reused;             // fresh: run the next prompts in full and keep nothing; tokens the last prompt did not have to run
 } LinferMistral5;
 
 __attribute__((format(printf, 2, 3))) static inline int M5F(LinferMistral5 *r, const char *f, ...) {
@@ -228,11 +238,16 @@ static inline int m5_enter(LinferMistral5 *r) { if (!r->err[0]) M5C(cuCtxPushCur
 static inline int m5_leave(LinferMistral5 *r) { void *c; if (r->ctx) r->cuCtxPopCurrent_v2(&c); return r->err[0] ? EIO : 0; }
 static inline int m5_refuse(LinferMistral5 *r) { int e = m5_leave(r); return e ? e : EINVAL; }
 
+// Clears and copies without a stream only start on the default stream, and `s` and `s_moe` are non-blocking: they do not wait for it.
+// So wait here before either of them touches that memory.
+static inline void m5_settle(LinferMistral5 *r) { M5C(cuStreamSynchronize(NULL)); }
+
 static inline Dev m5_alloc(LinferMistral5 *r, size_t n) {
     Dev p = 0;
     if (r->err[0] || !n) return 0;
     M5C(cuMemAlloc_v2(&p, n));
     if (!r->err[0]) M5C(cuMemsetD8_v2(p, 0, n));
+    if (!r->err[0]) m5_settle(r);
     return p;
 }
 
@@ -768,6 +783,7 @@ static inline int linfer_m5_close(LinferMistral5 *r) {
     }
     int rc = r->ctx ? r->cuCtxDestroy_v2(r->ctx) : 0;
     if (r->lib) dlclose(r->lib);
+    for (int i = 0; i < M5_KEPT; ++i) free(r->kept[i].tok);
     free(r->hist);
     free(r);
     return rc ? EIO : 0;
@@ -815,6 +831,15 @@ static inline int linfer_m5_open(LinferMistral5 **out, const char *model_path) {
     const char *env_tau = getenv("LINFER_ROUTER_TAU");
     r->router_tau = env_tau ? m5_parse_f32(env_tau) : 0.0f;
 
+    const char *env_re = getenv("LINFER_REUSE_MIB");
+    r->kept_cap = 1024; // MiB
+    if (env_re && *env_re) {
+        const char *q = env_re;
+        for (r->kept_cap = 0; *q >= '0' && *q <= '9' && r->kept_cap <= 65536; ++q) r->kept_cap = r->kept_cap * 10 + (uint64_t)(*q - '0');
+        if (*q || r->kept_cap > 65536) return M5F(r, "LINFER_REUSE_MIB must be 0 to 65536");
+    }
+    r->kept_cap <<= 20;
+
     r->hist = (int32_t *)calloc((size_t)r->maxpos + 64, sizeof(int32_t));
     if (!r->hist) return M5F(r, "out of host memory");
 
@@ -855,6 +880,7 @@ static inline int linfer_m5_open(LinferMistral5 **out, const char *model_path) {
     *(void **)&r->cuMemHostGetDevicePointer_v2 = dlsym(r->lib, "cuMemHostGetDevicePointer_v2");
     *(void **)&r->cuMemFreeHost                = dlsym(r->lib, "cuMemFreeHost");
     *(void **)&r->cuMemFree_v2                 = dlsym(r->lib, "cuMemFree_v2");
+    if (!r->cuMemFree_v2) r->kept_cap = 0;
     *(void **)&r->cuModuleUnload               = dlsym(r->lib, "cuModuleUnload");
     *(void **)&r->cuEventCreate                = dlsym(r->lib, "cuEventCreate");
     *(void **)&r->cuEventDestroy_v2            = dlsym(r->lib, "cuEventDestroy_v2");
@@ -913,6 +939,7 @@ static inline int linfer_m5_open(LinferMistral5 **out, const char *model_path) {
             M5C(cuMemcpyHtoD_v2(r->G + o, pbuf, n));
         }
         free(pbuf);
+        m5_settle(r);
     }
     close(fd);
     if (r->err[0]) return m5_leave(r);
@@ -1003,11 +1030,12 @@ static inline int linfer_m5_open(LinferMistral5 **out, const char *model_path) {
 static inline int linfer_m5_reset(LinferMistral5 *r) {
     if (m5_enter(r)) return EIO;
     M5C(cuStreamSynchronize(r->s));
-    r->len = r->verified = r->hpos = r->hoff = r->hcount = r->chain = r->mtpos = 0;
+    r->len = r->verified = r->hpos = r->hoff = r->hcount = r->chain = r->mtpos = r->reused = 0;
     for (int g = 0; g < 32; ++g) {
         M5C(cuMemsetD8_v2(r->gdp_conv[g], 0, 16896 * 3 * 2));
         M5C(cuMemsetD8_v2(r->gdp_ssm[g],  0, 24 * 64 * 128 * 4));
     }
+    m5_settle(r);
     return m5_leave(r);
 }
 
@@ -1048,6 +1076,88 @@ static inline void m5_stage_seq(LinferMistral5 *r, const int32_t *tok, int pos0,
     M5C(cuMemcpyHtoDAsync_v2(r->d_pos, r->h_pos, (size_t)M * sizeof(M5SlotPosH), r->s));
 }
 
+// All state after k->n tokens, in one order: 0 counts the bytes, 1 saves into k->d, 2 loads from it. The same state as in linfer_m5_move.
+static inline uint64_t m5_kept_copy(LinferMistral5 *r, const M5Kept *k, int mode) {
+    const uint64_t n = (uint64_t)k->n;
+    uint64_t at = 0;
+#define KEPT(state, bytes) do { \
+        const uint64_t b_ = (bytes); \
+        if (mode) M5C(cuMemcpyDtoDAsync_v2(mode == 1 ? k->d + at : (state), mode == 1 ? (state) : k->d + at, b_, r->s)); \
+        at += b_; \
+    } while (0)
+    for (int g = 0; g < 32; ++g) {
+        KEPT(r->gdp_conv[g], 16896 * 3 * 2);
+        KEPT(r->gdp_ssm[g], 24 * 64 * 128 * 4);
+    }
+    for (int d = 0; d < 8; ++d) {
+        KEPT(r->dsa_kv[d], n * 512);
+        KEPT(r->dsa_kvs[d], n * 4);
+        KEPT(r->dsa_ik[d], n * 128);
+        KEPT(r->dsa_iks[d], n);
+    }
+    if (k->mtp) {
+        KEPT(r->mtp_kv_bf16, n * 512 * 2);
+        KEPT(r->mtp_ik, n * 128);
+        KEPT(r->mtp_iks, n);
+    }
+#undef KEPT
+    return at;
+}
+
+static inline void m5_kept_free(LinferMistral5 *r, M5Kept *k) {
+    if (!k->d) return;
+    M5C(cuStreamSynchronize(r->s));
+    M5C(cuMemFree_v2(k->d));
+    free(k->tok);
+    *k = (M5Kept){ 0 };
+}
+
+// Keep the state at `len`, before the end of the prompt. The least recently used ones make room. Without memory nothing is kept.
+static inline void m5_kept_save(LinferMistral5 *r, const int32_t *tok, int mtp) {
+    M5Kept z = { .n = r->len, .mtp = mtp, .alpha = r->alpha, .used = ++r->kept_clock };
+    z.bytes = m5_kept_copy(r, &z, 0);
+    if (z.bytes > r->kept_cap || r->err[0]) return;
+    M5Kept *to;
+    for (;;) {
+        M5Kept *old = NULL;
+        uint64_t sum = z.bytes;
+        to = NULL;
+        for (int i = 0; i < M5_KEPT; ++i) {
+            M5Kept *k = r->kept + i;
+            if (!k->d) { to = k; continue; }
+            sum += k->bytes;
+            if (!old || k->used < old->used) old = k;
+        }
+        if (to && sum <= r->kept_cap) break;
+        m5_kept_free(r, old);
+        if (r->err[0]) return;
+    }
+    if (!(z.tok = (int32_t *)malloc(4 * ((size_t)z.n + 1)))) return;
+    if (r->cuMemAlloc_v2(&z.d, z.bytes)) { free(z.tok); return; }
+    memcpy(z.tok, tok, 4 * ((size_t)z.n + 1));
+    *to = z;
+    m5_kept_copy(r, to, 1);
+}
+
+// The longest kept start of this prompt with the same next token and strength, NULL if none. `fork`: the last whole chunk that this
+// prompt shares with another kept one, if that is later; otherwise 0.
+static inline M5Kept *m5_kept_find(LinferMistral5 *r, const int32_t *tok, int n, int mtp, int *fork) {
+    M5Kept *best = NULL;
+    *fork = 0;
+    for (int i = 0; i < M5_KEPT; ++i) {
+        M5Kept *k = r->kept + i;
+        int same = 0;
+        if (!k->d || (mtp && !k->mtp) || k->alpha != r->alpha) continue;
+        while (same <= k->n && same < n && k->tok[same] == tok[same]) ++same;
+        if (same > k->n) { if (!best || k->n > best->n) best = k; }
+        else if (same && (same - 1) / M5_CHUNK * M5_CHUNK > *fork) *fork = (same - 1) / M5_CHUNK * M5_CHUNK;
+    }
+    if (best && *fork <= best->n) *fork = 0;
+    return best;
+}
+
+// Reset, run the prompt, return the token after it. A start that an earlier prompt shares is loaded instead. Kept states end on a
+// chunk, so the rest runs in the same chunks as without them. Prompts with images are always run in full: their tokens do not name the image.
 static inline int linfer_m5_prefill_ext(LinferMistral5 *r, const int32_t *tok, int n,
                                         Dev vis_emb, const int32_t *host_vis_map,
                                         int mtp, uint32_t alpha_bits, int32_t *next) {
@@ -1056,7 +1166,19 @@ static inline int linfer_m5_prefill_ext(LinferMistral5 *r, const int32_t *tok, i
     if (!m5_tokens_ok(r, tok, n)) return m5_refuse(r);
     r->alpha = m5_alpha(alpha_bits);
 
-    for (int p = 0; p < n; p += M5_CHUNK) {
+    const int keep = r->kept_cap && !r->fresh && !vis_emb;
+    const int tail = n > M5_KEPT_TAIL ? (n - M5_KEPT_TAIL) / M5_CHUNK * M5_CHUNK : 0;
+    int fork = 0;
+    M5Kept *k0 = keep ? m5_kept_find(r, tok, n, mtp, &fork) : NULL;
+    if (k0) {
+        m5_kept_copy(r, k0, 2);
+        k0->used = ++r->kept_clock;
+        memcpy(r->hist, tok, (size_t)k0->n * 4);
+        r->len = r->reused = k0->n;
+        if (mtp) r->mtpos = k0->n;
+    }
+
+    for (int p = r->reused; p < n; p += M5_CHUNK) {
         int M = (n - p < M5_CHUNK) ? (n - p) : M5_CHUNK;
         m5_sync_alpha(r, NULL, r->alpha, M); // chats may have stepped since the last chunk
         int is_tail = (p + M == n);
@@ -1086,6 +1208,7 @@ static inline int linfer_m5_prefill_ext(LinferMistral5 *r, const int32_t *tok, i
         r->hoff = M - 1;
         r->hcount = 1;
         r->chain = 0;
+        if (keep && !is_tail && (r->len == tail || r->len == fork)) m5_kept_save(r, tok, mtp);
 
         if (r->between && !is_tail) {
             M5C(cuStreamSynchronize(r->s));
