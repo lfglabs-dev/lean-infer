@@ -46,7 +46,7 @@ static inline void s_run(RShare *s) { // one shared step for all chats, if all h
 static inline int s_step(RShare *s, int slot, int32_t tok, int width, RAsk *out) { // tok, up to width - 1 drafts and the greedy token after each; linfer_resident_keep must follow. A bad request fails alone
     LinferResident *r = s->r; r->bad = NULL; if (r->err[0]) return EIO;
     if (slot < 0 || slot >= r->chats || !r->chat[slot].used || s->c[slot].asked || width < 1 || width > RSTEP) return EINVAL;
-    r->bad = r->chat[slot].open ? "a step is still open" : tok < 0 || tok >= RVOCAB ? "token out of range" : r->chat[slot].pos > RMAXPOS - width ? "context limit of 2048 tokens" : NULL; if (r->bad) return EINVAL;
+    r->bad = r->chat[slot].open ? "a step is still open" : tok < 0 || tok >= RVOCAB ? "token out of range" : r->chat[slot].pos > r_maxpos(r) - width ? r_ctx_msg(r, r_maxpos(r)) : NULL; if (r->bad) return EINVAL;
     s->c[slot].q = (RAsk){ .slot = slot, .width = width, .tok = { tok } }; s->c[slot].asked = 1; s_run(s);
     while (s->c[slot].asked) {
         s_wait(s); if (!s->c[slot].asked) break;

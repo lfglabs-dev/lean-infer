@@ -135,6 +135,9 @@ static void parallel(void) {
     const int32_t t0 = t; CHECK(step(&share, slot, &t, 1) == 1 && nrow == 1 && row[0].slot == slot && row[0].n == 1 && row[0].s.pos == 38 && row[0].s.np == 2 && !row[0].s.flush);
     const uint64_t x2 = (uint64_t)t0 * 3 ^ (uint64_t)h * 5; CHECK(r->slot[nsl].rows[3] == (int64_t)(x2 % 100 + 3000)); /* Engram row from the chat's own history */
     for (int i = 0; i < 20; ++i) CHECK(step(&share, slot, &t, 1) == 1 && row[0].s.flush == (i == 13) && row[0].s.pos == 39 + i);
+    /* the limit of a chat in a slot is that of the session, whose size its memory has */
+    const int32_t at = r->chat[slot].pos; r->maxpos = 4096; r->chat[slot].pos = RMAXPOS; CHECK(step(&share, slot, &t, 1) == 1 && row[0].s.pos == RMAXPOS);
+    r->chat[slot].pos = 4093; CHECK(s_step(&share, slot, t, 4, &q) == EINVAL && strstr(r->bad, "4096")); r->maxpos = 0; r->chat[slot].pos = at;
     r->chat[slot].pos = RMAXPOS - 3; CHECK(s_step(&share, slot, t, 4, &q) == EINVAL && strstr(r->bad, "2048") && !s_step(&share, slot, t, 3, &q) && s_step(&share, slot, t, 1, &q) == EINVAL && strstr(r->bad, "open")); CHECK(!s_drop(&share, slot) && s_drop(&share, slot) == EINVAL && !s_crowded(&share)); s_unlock(&share);
     /* drafts: the drafter gets the accepted tokens it has not seen, then the anchor */
     int32_t two[2], a[2]; s_lock(&share); for (int i = 0; i < 2; ++i) { s_take(&share); for (int k = 0; k < 20; ++k) p[k] = 101 + 100 * i + k; CHECK(!linfer_resident_prefill(r, p, 20, 1, a + i) && !s_move(&share, two + i) && r->chat[two[i]].hid == 1); }
