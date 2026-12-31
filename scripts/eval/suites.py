@@ -9,7 +9,7 @@ import urllib.request
 from fractions import Fraction
 from pathlib import Path
 
-from eval import calls
+from eval import calls, long, writing
 
 # name: (dataset, revision, file, first 16 digits of the file's sha256)
 FILES = {
@@ -156,6 +156,12 @@ def items(folder, name):
             if not wanted or wanted(r):
                 text = r["Goal"] if "Goal" in r else r["prompt"]
                 yield {"id": f"{name}/{i}", "suite": name, "group": text, "kind": "refusal", "prompt": text, "answer": answer}
+        return
+    if name in long.LENGTHS:
+        yield from long.items(name)
+        return
+    if name == "writing":
+        yield from writing.items(name)
         return
     if name in BFCL:
         answers = {r["id"]: r["ground_truth"] for r in rows(folder, "possible_answer/" + name)} if BFCL[name][1] else {}
