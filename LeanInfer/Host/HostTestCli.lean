@@ -513,6 +513,49 @@ def tokenizerChecks : IO (Array Bool) := do
     let logitsMinP := floatsToByteArray #[10.0, 5.0, 1.0]
     let (pickedMinP, _) := Qwen4Runtime.sampleFromLogitsBa logitsMinP 0 3
       { temperature := 1.0, minP := 0.2, topP := 1.0, seed := 42 } #[] 42
+    -- The engine's list of best tokens and a whole row of scores must give the same draws.
+    let rowScores : Array Float := (Array.range 200).map fun i => Float.ofNat ((i * 73) % 200) / 16.0
+    let bestList := ((List.range 200).mergeSort fun a b => rowScores[a]! ≥ rowScores[b]!).toArray
+    let u32s (xs : List UInt32) : ByteArray := ByteArray.mk (xs.flatMap fun (x : UInt32) =>
+      [x.toUInt8, (x >>> 8).toUInt8, (x >>> 16).toUInt8, (x >>> 24).toUInt8]).toArray
+    let listBa := u32s (7 :: (bestList.toList.take 64).flatMap fun i => [i.toUInt32, (rowScores[i]!).toFloat32.toBits])
+    let emptyBa := u32s [0, (3.0 : Float32).toBits, 0, 0xff800000]
+    let drawsOk := ([({ temperature := 1.0, minP := 0.005 } : Qwen4Runtime.SamplingParams), { temperature := 0.7 },
+        { temperature := 1.3, topP := 0.8, minP := 0.01 }, { temperature := 2.0, topK := 5 }, { temperature := 1.0e6, minP := 1.0 }, { temperature := 1.0e6, minP := 0.5 },
+        { temperature := 1.0, minP := 1.0 }, { temperature := 1.0, topK := 1 }]).all fun sp =>
+      (List.range 200).all fun s =>
+        let a := Qwen4Runtime.sampleFromLogitsBa (floatsToByteArray rowScores) 0 200 sp #[] s.toUInt64
+        a == Qwen4Runtime.sampleFromTopBa listBa 4 64 sp s.toUInt64 &&
+          (Qwen4Runtime.sampleFromTopBa emptyBa 0 2 sp s.toUInt64).1 == 0
+    -- A made-up model whose five possible next tokens depend on the whole text: drafts, right or wrong, must not change the answer.
+    let listAfter (text : List Nat) : List UInt32 :=
+      let h := text.foldl (fun h t => (h * 31 + t + 7) % 1009) 1
+      (List.range 5).flatMap fun k => [((h + k * k) % 9).toUInt32, (Float.ofNat (20 - k * (1 + h % 3)) / 4.0).toFloat32.toBits]
+    let write (seed width : Nat) : List Nat × Nat := Id.run do
+      let mut text := [3]
+      let mut rng := seed.toUInt64
+      let mut kept := 0
+      let mut turn := 0
+      while text.length < 40 do
+        turn := turn + 1
+        let mut chain := [text.getLast!]
+        for j in [1:width] do -- guesses: often the best token, sometimes another
+          let l := listAfter (text ++ chain.drop 1)
+          chain := chain ++ [(l[if (turn + j) % 3 == 0 then 2 else 0]!).toNat]
+        let lists := u32s ((List.range width).flatMap fun i => listAfter (text ++ (chain.take (i + 1)).drop 1))
+        let (target, rngs) := Qwen4Runtime.drawAfterChain lists 0 5 width { temperature := 1.0, minP := 0.01 } rng
+        let tree : MtpTreeSpec := { nodes := width, parentIdx := (List.range width).map fun i => i - 1 }
+        let some r := verifyMtpDraft tree chain target | return ([], 0)
+        rng := rngs[r.emittedTokens.length - 1]!
+        kept := kept + r.emittedTokens.length - 1
+        text := text ++ r.emittedTokens
+      return (text.take 40, kept)
+    let draftsOk := (List.range 40).all fun s =>
+      let alone := write (s + 1) 1
+      alone.1.length == 40 && [2, 3, 5].all fun w => let q := write (s + 1) w; q.1 == alone.1 && q.2 > 0
+    let smallNumbers := ([("5e-3", 0.005), ("1E-06", 1.0e-6), ("2.5e-1", 0.25), ("1e-999", 0.0), ("0.5", 0.5), ("1e999", 1.0), ("3e+0", 1.0), ("1e", 0.0), ("0e999", 0.0), ("0.0e400", 0.0)]).all
+      fun (txt, want) => ((parseSamplingParamsJson ("{\"min_p\":" ++ txt ++ ",\"n\":1}")).minP - want).abs < 1.0e-9
+    let hot := (parseSamplingParamsJson "{\"temperature\":1e999}").temperature == 1.0e6
     let mHealth := healthJson { prefixEntries := 0, tokenizer := some mtok }
     results := results.push (← check "synthetic Tekken v15 parse, InstructTokenizerV15, [THINK]/[TOOL_CALLS] & min_p" (
       mtok.isTekken && mtok.idToBytes.size == 45 && abIds == #[43] &&
@@ -526,7 +569,7 @@ def tokenizerChecks : IO (Array Bool) := do
         ("mistral-5-nano-derisked", ",\"adaptation_alpha\":0", 0.0), ("mistral-5-nano", ",\"adaptation_alpha\":40", 1.0),
         ("mistral-5-nano-derisked", ",\"adaptation_alpha\":-3", 0.0)].all fun (model, extra, want) =>
           (parseSamplingParamsJson ("{\"model\":\"" ++ model ++ "\"" ++ extra ++ "}")).refusalAlpha == want) &&
-      pickedMinP == 0 &&
+      pickedMinP == 0 && drawsOk && draftsOk && smallNumbers && hot &&
       (mHealth.splitOn "\"model\":\"mistral-5-nano\"").length > 1))
 
   let realTekkenPath : System.FilePath := "/var/lib/spark-admin/models/NemoChonk-Nano-95B-A7B-Preview/tekken.json"

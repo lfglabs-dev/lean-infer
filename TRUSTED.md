@@ -74,7 +74,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 
 `c/linfer_bridge.h`, 93 lines, fnv1a64=0xcbcdb1c228456c2d
 `c/linfer_cdsp_bionic.c`, 163 lines, fnv1a64=0xa65d7117a65a778b
-`c/linfer_host_shim.c`, 4189 lines, fnv1a64=0x99691aa7ea5b76c8
+`c/linfer_host_shim.c`, 4206 lines, fnv1a64=0xb506d1da7eaf8cfd
 `c/linfer_backend.h`, 150 lines, fnv1a64=0x89babca6ff1ccf2e
 `c/linfer_backend_cpu.h`, 28 lines, fnv1a64=0x85bf43c0c8f8b916
 `c/linfer_backend_cdsp.h`, 30 lines, fnv1a64=0xf96c68f0c1e0ac3f
@@ -82,7 +82,7 @@ FastRPC (`libcdsprpc.so`), and target hardware (`SM8750` Hexagon CDSP v79, ARM64
 `c/linfer_backend_amx.h`, 209 lines, fnv1a64=0x1b09d601569856a1
 `c/linfer_backend_ane.h`, 131 lines, fnv1a64=0x01343d2d2095d4b0
 `c/linfer_backend_gpu.h`, 691 lines, fnv1a64=0x732a9545c8daaf36
-`LeanInfer/Host/OdirectFfi.lean`, 230 lines, fnv1a64=0x3297ed094aa66975
+`LeanInfer/Host/OdirectFfi.lean`, 237 lines, fnv1a64=0x61dc280fe979398d
 
 - **Does:** Forty-three Lean FFI exports (`linfer_odirect_open`, `linfer_odirect_open_rw`,
   `linfer_odirect_size`, `linfer_odirect_pread`, `linfer_odirect_pwrite`, `linfer_odirect_close`,
@@ -351,10 +351,10 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `cuda/vit.cu`, 609 lines, fnv1a64=0x416680cab5b8ceea
 `cuda/vit.h`, 646 lines, fnv1a64=0x8f42790f0bfba3d2
 `cuda/resident.cu`, 1883 lines, fnv1a64=0x6e97a77f778a18e8
-`cuda/resident.h`, 1380 lines, fnv1a64=0x33445837f8019192
+`cuda/resident.h`, 1380 lines, fnv1a64=0x10e14318ea65b964
 `cuda/mistral5_format.h`, 151 lines, fnv1a64=0x07fbe52d53e664a3
 `cuda/mistral5_cuda.cu`, 3430 lines, fnv1a64=0x9b2e541d15da3aab
-`cuda/mistral5_cuda.h`, 1912 lines, fnv1a64=0x614d4a63237ee0f9
+`cuda/mistral5_cuda.h`, 1968 lines, fnv1a64=0xc420ba691c4a70a3
 `cuda/cohere_asr.cu`, 1015 lines, fnv1a64=0x1f99f0b0dba37733
 `cuda/cohere_asr.h`, 2035 lines, fnv1a64=0x493aedcd16d7d45c
 `cuda/qwen35_ocr.cu`, 1616 lines, fnv1a64=0xf5897f5465f4192e
@@ -367,7 +367,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `tests/cuda_attention.c`, 41 lines, fnv1a64=0xb465abd81ae62525
 `tests/cuda_experts.c`, 101 lines, fnv1a64=0xcf7d35bb40ab8282
 `tests/cuda_parallel.c`, 83 lines, fnv1a64=0x02329b88ba79db48
-`tests/cuda_mistral5.c`, 502 lines, fnv1a64=0xfc9ba4c68729e856
+`tests/cuda_mistral5.c`, 549 lines, fnv1a64=0x7f3cff01e4f6282b
 `scripts/eval/steer_record.c`, 91 lines, fnv1a64=0x695e027df9757d2e
 `scripts/eval/steer_cost.c`, 79 lines, fnv1a64=0x9989d01d59a856d2
 `scripts/eval/step_bytes.c`, 123 lines, fnv1a64=0x9d7c6a108bac47f0

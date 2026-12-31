@@ -3245,7 +3245,7 @@ LEAN_EXPORT lean_obj_res linfer_moe_routed(uint64_t gu_bank_id, uint64_t gu_off,
 #endif
 static volatile uint32_t g_resident_refusal_alpha_bits = 0u; /* for one prompt, which takes it and leaves 0: set by the request that holds the session */
 #if defined(LINFER_ENABLE_CUDA) || defined(LINFER_ENABLE_VULKAN)
-enum { RESIDENT_STEP = 8, RESIDENT_VOCAB = 248320, RESIDENT_ROPE = (2048 + 64) * 32 * 8 };
+enum { RESIDENT_TOP = 256 /* flag in the width of a step */, RESIDENT_STEP = 8, RESIDENT_VOCAB = 248320, RESIDENT_ROPE = (2048 + 64) * 32 * 8 };
 typedef struct {
     const char *name;
     size_t vocab;
@@ -3344,7 +3344,7 @@ static void m5_s_run(LinferMistral5 *r) {
     ++g_share.steps;
     s_tell(&g_share);
 }
-static int m5_s_step(LinferMistral5 *r, int slot, int32_t tok, int width, RAsk *out) {
+static int m5_s_step(LinferMistral5 *r, int slot, int32_t tok, int width, M5Top *top, RAsk *out) {
     r->bad = NULL;
     if (r->err[0]) return EIO;
     if (slot < 0 || slot >= r->chats || !r->chat[slot].used || g_share.c[slot].asked || width < 1 || width > M5_STEP)
@@ -3353,7 +3353,7 @@ static int m5_s_step(LinferMistral5 *r, int slot, int32_t tok, int width, RAsk *
            : (tok < 0 || tok >= LMN5_VOCAB) ? "token out of range"
            : (r->chat[slot].pos > r->maxpos - 1) ? "context limit reached" : NULL;
     if (r->bad) return EINVAL;
-    g_share.c[slot].q = (RAsk){ .slot = slot, .width = width, .tok = { tok } };
+    g_share.c[slot].q = (RAsk){ .slot = slot, .width = width, .tok = { tok }, .top = top };
     g_share.c[slot].asked = 1;
     m5_s_run(r);
     while (g_share.c[slot].asked) {
@@ -3519,11 +3519,22 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_draft(uint32_t token) { /* low 
     memcpy(&bits, &prob, 4);
     return resident_done(rc, lean_box_uint64((uint64_t)bits << 32 | (uint32_t)next));
 }
-LEAN_EXPORT lean_obj_res linfer_resident_session_verify(b_lean_obj_arg tokens, uint32_t logits) { /* n UInt32 tokens, then n rows of logits if asked */
+LEAN_EXPORT lean_obj_res linfer_resident_session_verify(b_lean_obj_arg tokens, uint32_t logits) { /* n UInt32 tokens, then n rows of logits if asked, or for 2 the best tokens after each */
     size_t n = lean_sarray_size(tokens) / 4;
     resident_lock();
     if (g_resident) g_resident_ops->clear(g_resident);
     if (!g_resident || !n || n > RESIDENT_STEP || lean_sarray_size(tokens) % 4) return resident_done(EINVAL, lean_box(0));
+    if (logits == 2) {
+#ifdef LINFER_ENABLE_CUDA
+        if (resident_m5()) {
+            size_t size = 4 * n + n * M5_TOP * sizeof(M5Top);
+            lean_object *best = lean_alloc_sarray(1, size, size);
+            uint8_t *b = lean_sarray_cptr(best);
+            return resident_done(linfer_m5_verify_top(resident_m5(), (const int32_t *)lean_sarray_cptr(tokens), (int)n, (int32_t *)b, NULL, (M5Top *)(b + 4 * n)), best);
+        }
+#endif
+        return resident_done(ENOTSUP, lean_box(0));
+    }
     size_t bytes = 4 * n + (logits ? 4ull * n * g_resident_ops->vocab : 0);
     lean_object *out = lean_alloc_sarray(1, bytes, bytes);
     uint8_t *p = lean_sarray_cptr(out);
@@ -3559,16 +3570,21 @@ RESIDENT_CHAT(linfer_resident_session_take, (uint32_t tag), int, ((void)tag, SHA
 RESIDENT_CHAT(linfer_resident_session_release, (uint32_t tag), int, ((void)tag, SHARED((s_release(&g_share), 0), (s_release(&g_share), 0), 0)), ((void)out, lean_box(0)))
 RESIDENT_CHAT(linfer_resident_session_crowded, (uint32_t tag), int, ((void)tag, SHARED((out = s_crowded(&g_share), 0), (out = m5_s_crowded(resident_m5()), 0), 0)), lean_box_uint32((uint32_t)out))
 RESIDENT_CHAT(linfer_resident_session_reused, (uint32_t tag), int, ((void)tag, SHARED((out = g_share.r->reused, 0), (out = resident_m5()->reused, 0), 0)), lean_box_uint32((uint32_t)out))
+RESIDENT_CHAT(linfer_resident_session_top, (uint32_t tag), int, ((void)tag, SHARED(0, (out = M5_TOP, 0), 0)), lean_box_uint32((uint32_t)out))
 RESIDENT_CHAT(linfer_resident_session_move, (uint32_t tag), int32_t, ((void)tag, SHARED(s_move(&g_share, &out), m5_s_move(resident_m5(), &out), ENOTSUP)), lean_box_uint32((uint32_t)out))
 #ifdef LINFER_ENABLE_CUDA
-static int resident_step(uint32_t slot, uint32_t tok, uint32_t width, lean_object **out) { /* n tokens, the n greedy tokens after them, the number of drafts made */
+static int resident_step(uint32_t slot, uint32_t tok, uint32_t width, lean_object **out) { /* n tokens, the n greedy tokens after them, the number of drafts made; with RESIDENT_TOP in width also the best tokens after each */
     RAsk q;
+    const int sampled = (width & RESIDENT_TOP) != 0;
+    M5Top top[RSTEP * M5_TOP];
+    width &= ~(uint32_t)RESIDENT_TOP;
     int rc = EINVAL;
-    if (resident_share()) rc = (slot < RCHATS && width <= RSTEP) ? s_step(&g_share, (int)slot, (int32_t)tok, (int)width, &q) : EINVAL;
-    else if (resident_m5()) rc = (slot < M5_CHATS && width <= M5_STEP) ? m5_s_step(resident_m5(), (int)slot, (int32_t)tok, (int)width, &q) : EINVAL;
+    if (resident_share()) rc = (slot < RCHATS && width <= RSTEP && !sampled) ? s_step(&g_share, (int)slot, (int32_t)tok, (int)width, &q) : EINVAL;
+    else if (resident_m5()) rc = (slot < M5_CHATS && width <= M5_STEP) ? m5_s_step(resident_m5(), (int)slot, (int32_t)tok, (int)width, sampled ? top : NULL, &q) : EINVAL;
     if (rc) return rc;
-    *out = lean_alloc_sarray(1, 8 * q.n + 4, 8 * q.n + 4); uint8_t *p = lean_sarray_cptr(*out); const uint32_t d = (uint32_t)q.drafted;
-    memcpy(p, q.tok, 4 * q.n); memcpy(p + 4 * q.n, q.next, 4 * q.n); memcpy(p + 8 * q.n, &d, 4); return 0;
+    const size_t best = sampled ? (size_t)q.n * M5_TOP * sizeof *top : 0, size = 8 * (size_t)q.n + 4 + best;
+    *out = lean_alloc_sarray(1, size, size); uint8_t *p = lean_sarray_cptr(*out); const uint32_t d = (uint32_t)q.drafted;
+    memcpy(p, q.tok, 4 * q.n); memcpy(p + 4 * q.n, q.next, 4 * q.n); memcpy(p + 8 * q.n, &d, 4); if (best) memcpy(p + 8 * q.n + 4, top, best); return 0;
 }
 #endif
 RESIDENT_CHAT(linfer_resident_session_step, (uint32_t slot, uint32_t tok, uint32_t width), lean_object *, ((void)slot, (void)tok, (void)width, SHARED(resident_step(slot, tok, width, &out), resident_step(slot, tok, width, &out), ENOTSUP)), out ? out : lean_box(0))
@@ -4171,6 +4187,7 @@ LEAN_EXPORT lean_obj_res linfer_resident_session_take(uint32_t n) { (void)n; ret
 LEAN_EXPORT lean_obj_res linfer_resident_session_release(uint32_t n) { (void)n; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_crowded(uint32_t n) { (void)n; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_reused(uint32_t n) { (void)n; return resident_absent(); }
+LEAN_EXPORT lean_obj_res linfer_resident_session_top(uint32_t n) { (void)n; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_move(uint32_t n) { (void)n; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_drop(uint32_t n) { (void)n; return resident_absent(); }
 LEAN_EXPORT lean_obj_res linfer_resident_session_step(uint32_t slot, uint32_t tok, uint32_t width) { (void)slot; (void)tok; (void)width; return resident_absent(); }

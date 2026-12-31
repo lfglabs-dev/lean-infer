@@ -81,7 +81,7 @@ typedef struct { RHyper a, m; int sa; RMat qkv, z, da, db, out, q, k, v, o, gate
 typedef struct { int32_t tok[RCHUNK]; int64_t rows[RCHUNK * 16]; RStep st; RRow row[RCHATS]; } RSlot; // pinned staging
 
 typedef struct { int used, pos, np, base, open, hid; int32_t last[2], t[RSTEP]; } RChat; // last: newest first. open: tokens of a step that waits for keep. hid: rows in chid that the drafter has not seen, 0 if the chat cannot draft; t: the tokens after them, all but the newest (with an open step: its tokens)
-typedef struct { int slot, width, n, drafted; int32_t tok[RSTEP], next[RSTEP]; } RAsk;
+typedef struct { int slot, width, n, drafted; int32_t tok[RSTEP], next[RSTEP]; void *top; } RAsk; // top: NULL, or room for the best tokens after each (Mistral only)
 
 typedef struct {
     Dev in_norm, post_norm, qn, kn, ac_base, mc_base, K, V;

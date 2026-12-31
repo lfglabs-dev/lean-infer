@@ -1422,6 +1422,46 @@ def isGreedy (sp : SamplingParams) : Bool :=
   sp.temperature ≤ 1.0e-5 || sp.topK == 1
 end SamplingParams
 
+/-- Draw one of the tokens `topIds` with scores `topVals`, highest first, after temperature, `min_p` and `top_p`. -/
+def pickFromTop (topVals : Array Float) (topIds : Array Nat) (sp : SamplingParams) (rng : UInt64) : Nat × UInt64 := Id.run do
+  if sp.isGreedy then
+    return (topIds[0]!, rng)
+  let invT := 1.0 / (if sp.temperature > 1.0e-5 then sp.temperature else 1.0)
+  let maxLg := topVals[0]!
+  let mut probs : Array Float := Array.mkEmpty topVals.size
+  let mut pSum : Float := 0.0
+  for i in [:topVals.size] do
+    let w := if topVals[i]! ≤ -1.0e37 then 0.0 else Float.exp ((topVals[i]! - maxLg) * invT)
+    probs := probs.push w
+    pSum := pSum + w
+  if pSum ≤ 0.0 then
+    return (topIds[0]!, rng)
+  -- Apply `min_p` (`p_i >= min_p * p_max`, where unnormalized `probs[0] == 1.0`) and `top_p` nucleus cutoffs.
+  let effMinP := if sp.minP ≤ 0.0 then 0.0 else if sp.minP > 1.0 then 1.0 else sp.minP
+  let minWeight := effMinP * probs[0]!
+  let effTopP := if sp.topP ≤ 0.0 then 1.0 else if sp.topP > 1.0 then 1.0 else sp.topP
+  let mut cum : Float := 0.0
+  let mut keepN : Nat := 0
+  for i in [:topVals.size] do
+    let okMinP := i == 0 || probs[i]! ≥ minWeight
+    if okMinP && (keepN == 0 || cum < effTopP) then
+      cum := cum + (probs[i]! / pSum)
+      keepN := i + 1
+    else if !okMinP then
+      break
+  let mut keptSum : Float := 0.0
+  for i in [:keepN] do
+    keptSum := keptSum + probs[i]!
+  let rng1 := splitMix64 rng
+  let u01 : Float := (Float.ofNat ((rng1 >>> 11).toNat)) / 9007199254740992.0
+  let target := u01 * keptSum
+  let mut acc : Float := 0.0
+  for i in [:keepN] do
+    acc := acc + probs[i]!
+    if target ≤ acc then
+      return (topIds[i]!, rng1)
+  return (topIds[keepN - 1]!, rng1)
+
 /-- Fast top-K / top-P / min-P / temperature / presence+frequency-penalty sampler over unboxed F32 `logitsBa[byteOff .. byteOff + 4*vocabSize)`. -/
 def sampleFromLogitsBa (logitsBa : ByteArray) (byteOff vocabSize : Nat)
     (sp : SamplingParams) (seenCounts : Array UInt16) (rng : UInt64) : Nat × UInt64 := Id.run do
@@ -1465,43 +1505,39 @@ def sampleFromLogitsBa (logitsBa : ByteArray) (byteOff vocabSize : Nat)
       j := j - 1
     topVals := topVals.set! j kv
     topIds  := topIds.set! j ki
-  if sp.isGreedy then
-    return (topIds[0]!, rng)
-  let invT := 1.0 / (if sp.temperature > 1.0e-5 then sp.temperature else 1.0)
-  let maxLg := topVals[0]!
-  let mut probs : Array Float := Array.mkEmpty kCap
-  let mut pSum : Float := 0.0
-  for i in [:kCap] do
-    let w := if topVals[i]! ≤ -1.0e37 then 0.0 else Float.exp ((topVals[i]! - maxLg) * invT)
-    probs := probs.push w
-    pSum := pSum + w
-  if pSum ≤ 0.0 then
-    return (topIds[0]!, rng)
-  -- Apply `min_p` (`p_i >= min_p * p_max`, where unnormalized `probs[0] == 1.0`) and `top_p` nucleus cutoffs.
-  let effMinP := if sp.minP ≤ 0.0 then 0.0 else if sp.minP > 1.0 then 1.0 else sp.minP
-  let minWeight := effMinP * probs[0]!
-  let effTopP := if sp.topP ≤ 0.0 then 1.0 else if sp.topP > 1.0 then 1.0 else sp.topP
-  let mut cum : Float := 0.0
-  let mut keepN : Nat := 0
-  for i in [:kCap] do
-    let okMinP := i == 0 || probs[i]! ≥ minWeight
-    if okMinP && (keepN == 0 || cum < effTopP) then
-      cum := cum + (probs[i]! / pSum)
-      keepN := i + 1
-    else if !okMinP then
-      break
-  let mut keptSum : Float := 0.0
-  for i in [:keepN] do
-    keptSum := keptSum + probs[i]!
-  let rng1 := splitMix64 rng
-  let u01 : Float := (Float.ofNat ((rng1 >>> 11).toNat)) / 9007199254740992.0
-  let target := u01 * keptSum
-  let mut acc : Float := 0.0
-  for i in [:keepN] do
-    acc := acc + probs[i]!
-    if target ≤ acc then
-      return (topIds[i]!, rng1)
-  return (topIds[keepN - 1]!, rng1)
+  return pickFromTop topVals topIds sp rng
+
+/-- Draw from the best tokens after one position as the resident engine lists them (`residentTop`): `k` pairs of a UInt32 token and its F32
+    score from `off` on, highest first. If `min_p` alone cuts the list, reading stops at the first token below it. -/
+def sampleFromTopBa (ba : ByteArray) (off k : Nat) (sp : SamplingParams) (rng : UInt64) : Nat × UInt64 := Id.run do
+  let u32 (o : Nat) : UInt32 := (ba.get! o).toUInt32 ||| ((ba.get! (o + 1)).toUInt32 <<< 8) |||
+    ((ba.get! (o + 2)).toUInt32 <<< 16) ||| ((ba.get! (o + 3)).toUInt32 <<< 24)
+  let k := if sp.topK > 0 then min sp.topK k else k
+  let best := (Float32.ofBits (u32 (off + 4))).toFloat
+  let reach := if sp.topP ≥ 1.0 && sp.minP > 0.0 then sp.temperature * -(Float.log (min sp.minP 1.0)) else 1.0e37
+  let floor := best - reach * 1.000001 - 1.0e-3 -- a little too low: `pickFromTop` decides
+  let mut vals : Array Float := Array.mkEmpty 16
+  let mut ids : Array Nat := Array.mkEmpty 16
+  for i in [:k] do
+    let v := (Float32.ofBits (u32 (off + 8 * i + 4))).toFloat
+    if i > 0 && v < floor then break
+    vals := vals.push v
+    ids := ids.push (u32 (off + 8 * i)).toNat
+  return pickFromTop vals ids sp rng
+
+/-- Draw a token after each of the `n` tokens of a draft chain. Also returns the random state after each draw. A draft is then kept only if it
+    is what was drawn before it (`verifyMtpDraft`), and the state after the last kept draw goes on. So the k-th token of an answer gets the
+    k-th random number whatever was drafted: with the same scores, drafts change neither the distribution nor the answer. -/
+def drawAfterChain (ba : ByteArray) (off top n : Nat) (sp : SamplingParams) (rng : UInt64) : List Nat × Array UInt64 := Id.run do
+  let mut target : Array Nat := #[]
+  let mut rngs : Array UInt64 := #[]
+  let mut s := rng
+  for i in [:n] do
+    let (t, s1) := sampleFromTopBa ba (off + 8 * top * i) top sp s
+    target := target.push t
+    s := s1
+    rngs := rngs.push s
+  return (target.toList, rngs)
 
 /-- `generateTokens` on the resident session: greedy (`DFlash 2` / `MTP` speculative) or sampled (`temperature` / `top_p` / `min_p` / `top_k`),
     with optional multimodal `imagesBlob` and incremental per-step `onStep?` streaming callback. -/
@@ -1511,11 +1547,20 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
     (publish : Nat → Nat → IO Unit) : IO (List Nat × RuntimeGenStats) := do
   residentSetAlpha sampling.refusalAlpha.toFloat32.toBits
   let greedy := sampling.isGreedy
-  let width := if greedy && rt.hasMtp then max 1 (min mtpWidth mtpMaxTreeNodes) else 1
+  let lastTok := if promptIds.isEmpty then 0 else promptIds.back!
+  let canSplitLast := promptIds.size ≥ 2 &&
+    lastTok != qwen4ImagePadId.toNat &&
+    lastTok != tekkenImgId.toNat &&
+    lastTok != tekkenImgBreakId.toNat &&
+    lastTok != tekkenImgEndId.toNat
+  -- Sampling from the engine's list of best tokens: the drafts and shared steps of greedy decoding stay in use.
+  let top ← if !greedy && canSplitLast && sampling.presencePenalty == 0.0 && sampling.frequencyPenalty == 0.0
+    then (·.toNat) <$> residentTop 0 else pure 0
+  let width := if (greedy || top > 0) && rt.hasMtp then max 1 (min mtpWidth mtpMaxTreeNodes) else 1
   let residentPositions ← getResidentPositions
   let whole : UInt32 := if sampling.reusePrompt then 0 else 2
   let t0 ← IO.monoMsNow
-  if !greedy then
+  if !greedy && top == 0 then
     -- Sampled decode: prefill `prompt[0..n-1)` (when `n >= 2` and last prompt token is text) so token #0 is sampled from true logits too.
     let mut rng := if sampling.seed == 0 then (t0.toUInt64 ^^^ 0x9E3779B97F4A7C15) else sampling.seed
     let mut counts : Array UInt16 := Array.replicate rt.dims.vocabSize 0
@@ -1524,12 +1569,6 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
         let cur := cs[tid]!
         cs.set! tid (if cur < 65535 then cur + 1 else cur)
       else cs
-    let lastTok := if promptIds.isEmpty then 0 else promptIds.back!
-    let canSplitLast := promptIds.size ≥ 2 &&
-      lastTok != qwen4ImagePadId.toNat &&
-      lastTok != tekkenImgId.toNat &&
-      lastTok != tekkenImgBreakId.toNat &&
-      lastTok != tekkenImgEndId.toNat
     let mut expPromptLen := promptIds.size
     let mut firstTok := 0
     if canSplitLast then
@@ -1570,36 +1609,46 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
     return (emitted.toList, { stats0 with emittedTokens := emitted.size, decodeMs := (← IO.monoMsNow) - t1 })
 
   let crowded := imagesBlob.isEmpty && ((← residentCrowded 0) != 0)
-  let (expPromptLen, first) ←
+  -- When sampling, the last prompt token is run by the first step, which returns the scores after it.
+  let runIds := if top > 0 then promptIds.pop else promptIds
+  let (runLen, first) ←
     if imagesBlob.isEmpty then
-      let f ← residentPrefill (u32ArrayToByteArray (promptIds.map (·.toUInt32))) (whole + if width > 1 then 1 else 0)
-      pure (promptIds.size, f)
+      let f ← residentPrefill (u32ArrayToByteArray (runIds.map (·.toUInt32))) (whole + if width > 1 then 1 else 0)
+      pure (runIds.size, f)
     else
-      let pk ← residentPrefillMm (u32ArrayToByteArray (promptIds.map (·.toUInt32))) imagesBlob (whole + if width > 1 then 1 else 0)
+      let pk ← residentPrefillMm (u32ArrayToByteArray (runIds.map (·.toUInt32))) imagesBlob (whole + if width > 1 then 1 else 0)
       pure ((pk >>> 32).toNat, pk.toUInt32)
+  let expPromptLen := if top > 0 then runLen + 1 else runLen
   let reused := (← residentReused 0).toNat
   let t1 ← IO.monoMsNow
   let mut stats : RuntimeGenStats := {
     promptTokens := expPromptLen, emittedTokens := 0, prefillMs := t1 - t0, reusedTokens := reused
     decodeMs := 0, mtpSteps := 0, mtpAccepted := 0 }
-  if maxNewTokens == 0 || isStop first.toNat then return ([], stats)
-  if let some cb := onStep? then cb [first.toNat]
-  let mut emitted : Array Nat := #[first.toNat]
-  let mut anchor := first.toNat
+  if maxNewTokens == 0 || (top == 0 && isStop first.toNat) then return ([], stats)
+  if top == 0 then
+    if let some cb := onStep? then cb [first.toNat]
+  let mut emitted : Array Nat := if top > 0 then #[] else #[first.toNat]
+  let mut anchor := if top > 0 then lastTok else first.toNat
+  let mut rng := if sampling.seed == 0 then (t0.toUInt64 ^^^ 0x9E3779B97F4A7C15) else sampling.seed
   let mut stopped := false
   while !stopped && emitted.size < maxNewTokens do
     if imagesBlob.isEmpty && (← slot?.get).isNone then
       if crowded || (← residentCrowded 0) != 0 then slot?.set (some (← residentMove 0))
     -- The anchor sits at position `prompt + emitted - 1`; drafts must fit behind it.
     let room := residentPositions + 1 - expPromptLen - emitted.size
-    if expPromptLen + emitted.size ≥ residentPositions then break
+    -- When sampling, the last prompt token is still to run: it may take the last position, and beyond that the engine reports the limit.
+    if !emitted.isEmpty && expPromptLen + emitted.size ≥ residentPositions then break
     let w := min (min width (maxNewTokens - emitted.size + 1)) (max 1 room)
     let mut chain : Array Nat := #[anchor]
     let mut target : List Nat := []
+    let mut best := ByteArray.empty -- when sampling: the best tokens after each token of the chain, from `bestOff` on
+    let mut bestOff := 0
     let place ← slot?.get
     if let some slot := place then
-      let out ← residentStep slot anchor.toUInt32 w.toUInt32
-      let n := out.size / 8
+      let out ← residentStep slot anchor.toUInt32 (w + if top > 0 then 256 else 0).toUInt32
+      let n := (out.size - 4) / (8 + 8 * top)
+      best := out
+      bestOff := 8 * n + 4
       let ids := (List.range (2 * n)).map fun i => (readU32LE out (4 * i)).toNat
       chain := (ids.take n).toArray
       target := ids.drop n
@@ -1613,12 +1662,20 @@ private def residentLoop (slot? : IO.Ref (Option UInt32)) (rt : Qwen4Runtime) (p
         p := p * (Float32.ofBits (r >>> 32).toUInt32).toFloat
         drafting := p ≥ residentDraftFloor
         if p ≥ residentDraftFloor / 2 then chain := chain.push r.toUInt32.toNat
-      let ids ← residentVerify (u32ArrayToByteArray (chain.map (·.toUInt32))) 0
+      let ids ← residentVerify (u32ArrayToByteArray (chain.map (·.toUInt32))) (if top > 0 then 2 else 0)
+      best := ids
+      bestOff := 4 * chain.size
       target := (List.range chain.size).map fun i => (readU32LE ids (4 * i)).toNat
+    let mut rngs : Array UInt64 := #[]
+    if top > 0 then
+      let drawn := drawAfterChain best bestOff top chain.size sampling rng
+      target := drawn.1
+      rngs := drawn.2
     let tree : MtpTreeSpec :=
       { nodes := chain.size, parentIdx := (List.range chain.size).map fun i => i - 1 }
     let some r := verifyMtpDraft tree chain.toList target
       | throw (IO.userError "resident decode: malformed draft tree")
+    if top > 0 then rng := rngs[r.emittedTokens.length - 1]!
     match place with
     | some slot => residentKeep slot r.emittedTokens.length.toUInt32
     | none => residentAccept r.emittedTokens.length.toUInt32

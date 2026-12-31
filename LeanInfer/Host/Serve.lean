@@ -515,13 +515,21 @@ private def parseAsciiFloat? (s : String) : Option Float := Id.run do
       hasDigits := true
       cs := cs.tail!
   if !hasDigits then return none
-  let val := Float.ofNat intPart + frac
+  let mut val := Float.ofNat intPart + frac
+  -- Exponent, as Python writes small numbers (1e-06); beyond 400 every Binary64 is 0 or infinite.
+  if !cs.isEmpty && (cs.head! == 'e' || cs.head! == 'E') then
+    cs := cs.tail!
+    let small := !cs.isEmpty && cs.head! == '-'
+    if !cs.isEmpty && (cs.head! == '-' || cs.head! == '+') then cs := cs.tail!
+    let some e := (String.ofList (cs.takeWhile fun c => '0' ≤ c && c ≤ '9')).toNat? | return none
+    if val != 0.0 then -- 0 times an infinite power is not a number
+      val := val * Float.pow 10.0 (if small then -(Float.ofNat (min e 400)) else Float.ofNat (min e 400))
   return some (if neg then -val else val)
 
 private def jsonFloatField (compact key : String) (default : Float) : Float :=
   match compact.splitOn key with
   | _ :: rest :: _ =>
-    let tok := (rest.takeWhile fun c => ('0' ≤ c && c ≤ '9') || c == '.' || c == '-' || c == '+').toString
+    let tok := (rest.takeWhile fun c => ('0' ≤ c && c ≤ '9') || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E').toString
     (parseAsciiFloat? tok).getD default
   | _ => default
 
@@ -535,6 +543,7 @@ private def jsonNatField (compact key : String) (default : Nat) : Nat :=
 def parseSamplingParamsJson (body : String) : Qwen4Runtime.SamplingParams :=
   let compact := stripJsonWs body
   let temp := jsonFloatField compact "\"temperature\":" 0.0
+  let temp := if temp > 1.0e6 then 1.0e6 else temp -- all tokens are equally likely long before; keeps the sums finite
   let topP := jsonFloatField compact "\"top_p\":" 1.0
   let minP := jsonFloatField compact "\"min_p\":" 0.0
   let topK := jsonNatField compact "\"top_k\":" 0

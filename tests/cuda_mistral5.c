@@ -68,6 +68,52 @@ static void step(int n, const int *slot, const float *alpha, int width) {
     for (int i = 0; i < n; ++i) CHECK(!linfer_m5_keep(r, slot[i], 1 + i % a[i].n));
 }
 static float opened, waiting;
+/* Sampled steps: the scores that the stub copies to the host name their row, and each chat must get the lists of its own rows. */
+static int scored; /* rows copied by the last step */
+static int fetch(void *to, Dev from, size_t n, void *s) {
+    (void)s; if (from != r->d_logits || to != r->h_logits) return 0;
+    scored = (int)(n / 4 / LMN5_VOCAB); memset(to, 0, n);
+    for (int m = 0; m < scored; ++m) for (int k = 0; k < 3; ++k) r->h_logits[(size_t)m * LMN5_VOCAB + 1000 * k + m] = 9.f - k;
+    return 0;
+}
+static int host_rooms;
+static int host_room(void **p, size_t n, unsigned f) { (void)f; ++host_rooms; return !(*p = malloc(n)); }
+static int host_free(void *p) { free(p); return 0; }
+static int lists(const M5Top *t, int row) { return t[0].tok == (uint32_t)row && t[1].tok == 1000u + row && t[2].tok == 2000u + row && t[0].score == 9.f && t[2].score == 7.f && t[3].score == 0.f; }
+static void sampled(const int32_t *prompt) {
+    static M5Top top[3][M5_STEP * M5_TOP]; int32_t next[M5_STEP];
+    r->cuMemcpyDtoHAsync_v2 = fetch; r->cuMemHostAlloc = host_room; r->cuMemFreeHost = host_free;
+    for (int c = 0; c < 3; ++c) { expect(60, 0.f); r->chat[c].used = 0; CHECK(!linfer_m5_prefill(r, prompt, 60, 1, 0, next) && !linfer_m5_move(r, c)); }
+    for (int mask = 0; mask < 8; ++mask) { /* which of the three chats sample; the stub's drafts make rows of 3, 1 and 2 */
+        RAsk a[3]; int off = 0; scored = 0; expect(6, 0.f); memset(top, 0xee, sizeof top);
+        for (int c = 0; c < 3; ++c) { r->chat[c].hid = 1; r->mtpos = r->hpos; a[c] = (RAsk){ .slot = c, .width = (int[]){ 3, 1, 2 }[c], .tok = { 7 }, .top = mask >> c & 1 ? top[c] : NULL }; }
+        CHECK(!linfer_m5_shared(r, 3, a) && a[0].n == 3 && a[1].n == 1 && a[2].n == 2 && scored == (mask ? 6 : 0));
+        for (int c = 0; c < 3; off += a[c++].n) {
+            for (int k = 0; k < a[c].n; ++k) CHECK(!(mask >> c & 1) || lists(top[c] + (size_t)k * M5_TOP, off + k));
+            const M5Top *end = top[c] + (mask >> c & 1 ? (size_t)a[c].n * M5_TOP : 0); CHECK(end->tok == 0xeeeeeeeeu);
+            CHECK(!linfer_m5_keep(r, c, 1));
+        }
+    }
+    expect(20, 0.f); CHECK(!linfer_m5_prefill(r, prompt, 20, 0, 0, next)); expect(4, 0.f);
+    CHECK(!linfer_m5_verify_top(r, prompt, 4, next, NULL, top[0]) && scored == 4 && !linfer_m5_accept(r, 2));
+    for (int k = 0; k < 4; ++k) CHECK(lists(top[0] + (size_t)k * M5_TOP, k));
+    host_free(r->h_logits); r->h_logits = NULL; snprintf(r->err, sizeof r->err, "x"); m5_scores(r, 1); CHECK(host_rooms == 1 && !r->h_logits); r->err[0] = 0; r->cuMemcpyDtoHAsync_v2 = ok_cuMemcpyDtoHAsync_v2;
+}
+static int order(const void *a, const void *b) { const M5Top *x = a, *y = b; return m5_top_after(*x, *y) ? 1 : m5_top_after(*y, *x) ? -1 : 0; }
+static void best(void) { /* m5_top against sorting everything */
+    enum { N = 5000 }; uint32_t s = 1; M5Top got[M5_TOP];
+    for (int kind = 0; kind < 6; ++kind) for (int n = 1; n <= N; n = n < 40 ? n + 1 : n * 2 + 3) {
+        float *x = malloc((size_t)n * 4); M5Top *all = malloc((size_t)n * sizeof *all); CHECK(x && all); int k = 0;
+        for (int i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u; const float u = (float)(s >> 8);
+            x[i] = kind == 0 ? u : kind == 1 ? -(float)(s >> 27) : kind == 2 ? (float)i : kind == 3 ? -(float)i : kind == 4 ? (s >> 28 < 5 ? NAN : s >> 28 < 8 ? -INFINITY : -u) : 1.5f;
+            if (x[i] > -INFINITY) all[k++] = (M5Top){ (uint32_t)i, x[i] };
+        }
+        m5_top(x, n, got); qsort(all, (size_t)k, sizeof *all, order);
+        for (int i = 0; i < M5_TOP; ++i) CHECK(i < k ? got[i].tok == all[i].tok && got[i].score == all[i].score : got[i].tok == 0 && got[i].score == -INFINITY);
+        free(x); free(all);
+    }
+}
 static void between(void *arg) { (void)arg; const int M = rows; step(1, (int[]){ 0 }, &waiting, 3); expect(M, opened); ++inner; }
 
 /* steer_record.c: the last row of the last chunk, shared plus routed update, at the place of its layer. Device memory reads as
@@ -273,6 +319,7 @@ static int host(void) {
     /* chunks that follow each other without a wait, with drafter and without */
     r->between = NULL; opened = 1.f;
     for (int k = 0; k < 2; ++k) { expect(M5_CHUNK_BUSY, opened); CHECK(!linfer_m5_prefill(r, prompt, MAXPOS, k, bits(opened), next)); }
+    best(); sampled(prompt);
     r->chats = 0; recorder(prompt); reuse(); r->chats = 8; /* nobody else is waiting: long pieces */
     /* a failed upload ends the session: no step runs with strengths the kernels did not get, neither a fresh nor a captured one */
     waiting = 0.f; expect(1, 1.f); CHECK(!linfer_m5_prefill(r, prompt, 1, 0, bits(1.f), next));
