@@ -136,6 +136,22 @@ class Speed(unittest.TestCase):
             return "DOUBTFUL" in said.getvalue()
         self.assertEqual([say([True, True], False), say([True, False], False), say([True, True], True), say([None, None], False)], [False, True, True, False])
 
+    def test_doubt_stays_with_its_model(self):
+        def say(*quiet):
+            row = {"first": 0, "last": 10, "written": 1000, "chip": None}
+            for i, q in enumerate(quiet):
+                f = {"settings": {"code": "x"}, "label": str(i), "quiet": [True, q], "memory": None, "models": {"a": {"alone": [[row]] * 8, "together": [], "long": {}}}}
+                (Path(self.folder.name) / str(i)).write_text(json.dumps(f))
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                speed.report([str(Path(self.folder.name) / str(i)) for i in range(len(quiet))])
+            return ["DOUBTFUL" in line for line in said.getvalue().splitlines() if "times as fast" in line]
+        self.assertEqual(say(True, False, True), [True, False])
+        self.assertEqual(say(False, True, True), [True, True])
+
+    def test_server_ends_early(self):
+        with mock.patch.object(speed, "held", side_effect=[{"process_mib": 1, "driver_mib": 1}, FileNotFoundError()]):
+            self.assertIsNone(self.measure(models="slow", runs=1, streams=1, lengths="")[0]["memory"])
+
     def test_refused(self):
         for changes in ({"models": "slow,slow"}, {"runs": 0}, {"streams": 0}, {"tokens": 63}, {"lengths": "0"}, {"runs": 3}, {"pids": "999999999"}):
             with self.assertRaises((SystemExit, OSError), msg=changes):

@@ -29,7 +29,7 @@ Lowest and highest result of two (Qwen4) and three (Mistral) runs on one GB10 wi
 | Qwen4 Heretic-v3, NVFP4 + DFlash 2 | 116-119 | 214-221 | 1,024-1,031 | 42 |
 | Mistral 5 Nano, [MXFP4 hybrid](scripts/pack_mistral5_nano_mxfp4_hybrid.py) + one MTP draft | 56-61 | 141-145 | 1,637-1,648 | 61 |
 
-These are example measurements, not guaranteed rates. Prompt mix and speculative acceptance affect throughput. The Mistral run did not isolate the cost of activation steering. See [benchmark guidance](BENCHMARKS.md).
+An optimized vLLM fork was faster on the same chip: 67 alone, 182 for eight, about 3,500 reading long prompts ([earlier results and their limits](docs/MISTRAL5_EARLIER_RESULTS.md)). These are example measurements, not guaranteed rates. Prompt mix and speculative acceptance affect throughput. The Mistral run did not isolate the cost of activation steering. See [benchmark guidance](BENCHMARKS.md).
 
 ## Compiler and runtime architecture
 

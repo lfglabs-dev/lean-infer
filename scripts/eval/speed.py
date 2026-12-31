@@ -224,8 +224,12 @@ def measure(a):
     finally:
         meter.stop()
     here = Path(__file__)
+    try:
+        memory = held(pids)
+    except (OSError, ValueError, IndexError):
+        memory = None  # the server has ended since; the measurements are still good
     head = {"settings": {"runs": a.runs, "tokens": a.tokens, "streams": a.streams, "lengths": lengths, "effort": a.effort, "code": hashlib.sha256(here.read_bytes()).hexdigest()},
-            "label": a.label, "quiet": [calm, calm_after], "memory": held(pids), "time": time.time()}
+            "label": a.label, "quiet": [calm, calm_after], "memory": memory, "time": time.time()}
     with file:
         json.dump(head | {"models": out}, file)
     report([a.out])
@@ -270,7 +274,7 @@ def report(paths):
     if any(f["settings"] != files[0]["settings"] for f in files):
         raise SystemExit("these files were measured with other settings or another version of this script")
     print("settings", json.dumps(files[0]["settings"] | {"code": files[0]["settings"]["code"][:12]}))
-    base, doubt = None, False
+    base, base_doubt = None, False
     for f in files:
         for name, m in f["models"].items():
             chips = [r["chip"] for r in [*(r for p in m["alone"] for r in p), *m["together"], *(r for x in m["long"].values() for r in x)] if r["chip"]]
@@ -291,15 +295,15 @@ def report(paths):
                 print("  NOTE: somebody else used the chip before or after")
             elif None in f["quiet"]:
                 print("  NOTE: it is not known whether somebody else used the chip")
-            doubt = doubt or False in f["quiet"] or any(known["slowed"])
+            doubt = False in f["quiet"] or any(known["slowed"])
             if base is None:
-                base = m
+                base, base_doubt = m, doubt
                 continue
             times, prompts = ratio(base, m)
             if times is None:
                 print(f"  no comparison: only {prompts} prompts got answers of similar length from both models")
             else:
-                print("  writes %.3f times as fast as the first model (95%% interval over %d prompts: %.3f to %.3f)" % (times[0], prompts, *times[1:]) + (" - DOUBTFUL, see the notes" if doubt else ""))
+                print("  writes %.3f times as fast as the first model (95%% interval over %d prompts: %.3f to %.3f)" % (times[0], prompts, *times[1:]) + (" - DOUBTFUL, see the notes" if doubt or base_doubt else ""))
 
 
 def main():
