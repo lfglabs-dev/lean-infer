@@ -229,13 +229,13 @@ DEV float from_fixed(int64_t q) {
 // Shared-memory address (32 bits) of a generic pointer
 DEV uint32_t shared_addr(const void *p) { uint32_t a; asm("{ .reg .b64 q; cvta.to.shared.u64 q, %1; cvt.u32.u64 %0, q; }" : "=r"(a) : "l"(p)); return a; }
 DEV void cp16(void *dst, const void *src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" : : "r"(shared_addr(dst)), "l"(src) : "memory");
+    asm volatile("{ .reg .u64 g; cvta.to.global.u64 g, %1; cp.async.cg.shared.global [%0], [g], 16; }" : : "r"(shared_addr(dst)), "l"(src) : "memory");
 }
 DEV void cp16z(void *dst, const void *src, int bytes) { // zeros if bytes is 0
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" : : "r"(shared_addr(dst)), "l"(src), "r"(bytes) : "memory");
+    asm volatile("{ .reg .u64 g; cvta.to.global.u64 g, %1; cp.async.cg.shared.global [%0], [g], 16, %2; }" : : "r"(shared_addr(dst)), "l"(src), "r"(bytes) : "memory");
 }
 DEV void cp4z(void *dst, const void *src, int bytes) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" : : "r"(shared_addr(dst)), "l"(src), "r"(bytes) : "memory");
+    asm volatile("{ .reg .u64 g; cvta.to.global.u64 g, %1; cp.async.ca.shared.global [%0], [g], 4, %2; }" : : "r"(shared_addr(dst)), "l"(src), "r"(bytes) : "memory");
 }
 #define cp_commit() asm volatile("cp.async.commit_group;" : : : "memory")
 #define cp_wait(n) asm volatile("cp.async.wait_group " #n ";" : : : "memory")
@@ -1491,10 +1491,10 @@ __global__ void k_m5_gdp_prep_prefill(
 //      Grid: (24 heads, 4 v-tiles = 96 CTAs!), Block: 128 threads (4 warps x 4 iv rows/warp = 16 iv rows/CTA!).
 //      4x fewer q/k loads & 4x higher ILP with ZERO transcendentals & ZERO barriers!
 // Loads that stay where they are written: the compiler would move plain ones back to where the value is used
-DEV float load1(const float *p) { float v; asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(p)); return v; }
+DEV float load1(const float *p) { float v; asm volatile("{ .reg .u64 g; cvta.to.global.u64 g, %1; ld.global.f32 %0, [g]; }" : "=f"(v) : "l"(p)); return v; }
 DEV float4 load4(const float *p) {
     float4 v;
-    asm volatile("ld.global.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    asm volatile("{ .reg .u64 g; cvta.to.global.u64 g, %4; ld.global.v4.f32 {%0, %1, %2, %3}, [g]; }" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
     return v;
 }
 struct RecIn { float4 k[3], v[3], q; float beta[3], eg; }; // what one lane needs of one token
@@ -2564,6 +2564,7 @@ __global__ __launch_bounds__(256, 2) void k_m5_moe_w1_prefill_tc(
                 }
             }
         }
+        __syncthreads(); // the next 64 tokens start by overwriting the first buffers
 
         int rows[4] = { g, g, g + 8, g + 8 };
         int cols[4] = { t * 2, t * 2 + 1, t * 2, t * 2 + 1 };
@@ -2813,6 +2814,7 @@ __global__ __launch_bounds__(256, 2) void k_m5_moe_w2_tc(
                 }
             }
         }
+        __syncthreads(); // the next 64 tokens start by overwriting the first buffers
 
         int rows[4] = { g, g, g + 8, g + 8 };
         int cols[4] = { t * 2, t * 2 + 1, t * 2, t * 2 + 1 };
