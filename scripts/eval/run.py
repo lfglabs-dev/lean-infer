@@ -283,10 +283,13 @@ def versus(a):
 
 
 def comparable(ha, hb):
-    """Stops unless two runs differ in the model alone."""
-    plain = [{k: v for k, v in h.items() if k not in ("settings", "url")} | {k: v for k, v in h["settings"].items() if k != "model"} for h in (ha, hb)]
+    """Stops unless two runs differ in the model alone, or in the number of requests at once: the questions and settings of each request are then
+    the same, but not the load on the server, so the times cannot be compared."""
+    plain = [{k: v for k, v in h.items() if k not in ("settings", "url", "parallel")} | {k: v for k, v in h["settings"].items() if k != "model"} for h in (ha, hb)]
     if plain[0] != plain[1]:
         raise SystemExit("the runs differ in more than the model: " + ", ".join(sorted(k for k in plain[0].keys() | plain[1].keys() if plain[0].get(k) != plain[1].get(k))))
+    if ha["parallel"] != hb["parallel"]:
+        print(f"  {ha['parallel']} and {hb['parallel']} requests at once: compare the answers, not the seconds")
 
 
 def load(path):

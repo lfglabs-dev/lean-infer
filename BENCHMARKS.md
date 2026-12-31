@@ -378,7 +378,7 @@ of a model's answers: that is only measured.
 - [run.py](scripts/eval/run.py): asks a model the same questions with the same settings as every other model and
   compares two runs in pairs. Empty, cut-off, failed and unjudged answers are counted apart and never as solved. The
   answers go to a private file; the report prints totals only. It refuses unfinished runs and runs whose questions,
-  settings or code differ. It cannot see the server's version or the load on the machine: record those separately.
+  settings or code differ; with another number of requests at once it warns that the times cannot be compared. It cannot see the server's version or the load on the machine: record those separately.
 - [speed.py](scripts/eval/speed.py): speed of a running chat server of any engine, measured from outside: tokens per second of one
   conversation and of several at once, time to the first piece of the answer, reading speed at given lengths, power of the graphics chip and
   free memory. By default eight fixed prompts get answers of up to 1,024 tokens, four times, each after a line of random words so that nothing read before can be reused. Two models that one server offers
