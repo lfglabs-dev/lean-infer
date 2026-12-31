@@ -226,6 +226,20 @@ DEV float from_fixed(int64_t q) {
     return q > (1ll << 54) ? __builtin_nanf("") : v * 2.3283064365386963e-10f;
 }
 
+// Shared-memory address (32 bits) of a generic pointer
+DEV uint32_t shared_addr(const void *p) { uint32_t a; asm("{ .reg .b64 q; cvta.to.shared.u64 q, %1; cvt.u32.u64 %0, q; }" : "=r"(a) : "l"(p)); return a; }
+DEV void cp16(void *dst, const void *src) {
+    asm volatile("{ .reg .u64 g; cvta.to.global.u64 g, %1; cp.async.cg.shared.global [%0], [g], 16; }" : : "r"(shared_addr(dst)), "l"(src) : "memory");
+}
+DEV void cp16z(void *dst, const void *src, int bytes) { // zeros if bytes is 0
+    asm volatile("{ .reg .u64 g; cvta.to.global.u64 g, %1; cp.async.cg.shared.global [%0], [g], 16, %2; }" : : "r"(shared_addr(dst)), "l"(src), "r"(bytes) : "memory");
+}
+DEV void cp4z(void *dst, const void *src, int bytes) {
+    asm volatile("{ .reg .u64 g; cvta.to.global.u64 g, %1; cp.async.ca.shared.global [%0], [g], 4, %2; }" : : "r"(shared_addr(dst)), "l"(src), "r"(bytes) : "memory");
+}
+#define cp_commit() asm volatile("cp.async.commit_group;" : : : "memory")
+#define cp_wait(n) asm volatile("cp.async.wait_group " #n ";" : : : "memory")
+
 // Bit i: whether `x` holds in lane i of this warp.
 DEV uint32_t ballot(int x) {
     uint32_t bits;
@@ -961,16 +975,17 @@ __global__ __launch_bounds__(128, 6) void k_m5_gemm_mxfp4_m16(
     }
 }
 
-// 8d. L2-Swizzled Bank-Conflict-Free 128x128 sm_121a FP4 Tensor Core MXFP4 x MXFP8 GEMM (M > 16):
-//     Tile BN=128 (weights), BM=128 (tokens), BK=64 (+16B SMEM pad = 0 bank conflicts, 32 MMAs/warp/barrier -> 67.6 TFLOPS!)
+// 8d. MXFP4 x MXFP8 product of M > 16 tokens: tiles of 128 weight rows, 128 tokens and 64 columns. The next tile is loaded while one is
+//     computed, and two blocks share a processor, because this kernel waits for shared memory and registers, not for the tensor cores
+//     (70 of about 220 TFLOPS on a GB10). N must be a multiple of 128 and K of 128.
 __global__ __launch_bounds__(256, 2) void k_m5_gemm_mxfp4_tc(
     const uint8_t *w_e2m1, const uint8_t *w_ue8m0,
     const uint8_t *x_e4m3, const uint8_t *x_ue8m0,
     float *y_out, int N, int K, int M) {
-    __shared__ __align__(16) uint8_t smem_w[128][48];
-    __shared__ __align__(16) uint8_t smem_x[128][80];
-    __shared__ uint8_t smem_ws[128][4];
-    __shared__ uint8_t smem_xs[128][4];
+    __shared__ __align__(16) uint8_t smem_w[2][128][48]; // rows are longer than 32 and 64 bytes to avoid bank conflicts
+    __shared__ __align__(16) uint8_t smem_x[2][128][80];
+    __shared__ __align__(16) uint8_t smem_ws[3][128][4]; // scales of 128 columns, two tiles
+    __shared__ __align__(16) uint8_t smem_xs[3][128][4];
 
     int tid = threadIdx.x;
     int warp = tid >> 5;
@@ -990,68 +1005,67 @@ __global__ __launch_bounds__(256, 2) void k_m5_gemm_mxfp4_tc(
     int bm0 = ((pid % (num_m * gs_n)) / gs_n) * 128;
     int k_blks = K >> 5;
     int k_bytes = K >> 1;
+    int nk = K >> 6;
 
     float d[4][4][4];
     UNROLL for (int in_i = 0; in_i < 4; ++in_i)
         UNROLL for (int im = 0; im < 4; ++im)
             UNROLL for (int r = 0; r < 4; ++r) d[in_i][im][r] = 0.0f;
 
-    for (int k0 = 0; k0 < K; k0 += 64) {
-        int rw = tid >> 1;
-        int cw = (tid & 1) * 16;
-        uint4 zw = {0, 0, 0, 0};
-        if (bn0 + rw < N) zw = *(const uint4 *)(w_e2m1 + (size_t)(bn0 + rw) * k_bytes + (k0 >> 1) + cw);
-        *(uint4 *)(&smem_w[rw][cw]) = zw;
-
-        UNROLL for (int p = 0; p < 2; ++p) {
-            int rx = p * 64 + (tid >> 2);
-            int cx = (tid & 3) * 16;
-            uint4 zx = {0, 0, 0, 0};
-            if (bm0 + rx < M) zx = *(const uint4 *)(x_e4m3 + (size_t)(bm0 + rx) * K + k0 + cx);
-            *(uint4 *)(&smem_x[rx][cx]) = zx;
+    int rw = tid >> 1, cw = (tid & 1) * 16;
+    int rx = tid >> 2, cx = (tid & 3) * 16; // rows 0..63 and 64..127
+    int rs = tid & 127;
+    for (int k = -1; k < nk; ++k) {
+        if (k >= 0) {
+            cp_wait(0);
+            __syncthreads();
         }
-        if (tid < 128) {
-            *(uint16_t *)(&smem_ws[tid][0]) = (bn0 + tid < N)
-                ? *(const uint16_t *)(w_ue8m0 + (size_t)(bn0 + tid) * k_blks + (k0 >> 5))
-                : 0x7f7fu;
-        } else {
-            int sr = tid - 128;
-            *(uint16_t *)(&smem_xs[sr][0]) = (bm0 + sr < M)
-                ? *(const uint16_t *)(x_ue8m0 + (size_t)(bm0 + sr) * k_blks + (k0 >> 5))
-                : 0x7f7fu;
+        int kn = k + 1;
+        if (kn < nk) {
+            int s = kn & 1;
+            cp16(&smem_w[s][rw][cw], w_e2m1 + (size_t)(bn0 + rw) * k_bytes + kn * 32 + cw);
+            UNROLL for (int p = 0; p < 2; ++p) {
+                int r = p * 64 + rx;
+                cp16z(&smem_x[s][r][cx], x_e4m3 + (size_t)(bm0 + r) * K + kn * 64 + cx, bm0 + r < M ? 16 : 0);
+            }
+            if (!(kn & 1)) {
+                int q = (kn >> 1) % 3;
+                if (tid < 128) cp4z(smem_ws[q][rs], w_ue8m0 + (size_t)(bn0 + rs) * k_blks + kn * 2, 4);
+                else           cp4z(smem_xs[q][rs], x_ue8m0 + (size_t)(bm0 + rs) * k_blks + kn * 2, bm0 + rs < M ? 4 : 0);
+            }
         }
-        __syncthreads();
+        cp_commit();
+        if (k < 0) continue;
 
+        int s = k & 1, q = (k >> 1) % 3;
         UNROLL for (int ks = 0; ks < 2; ++ks) {
             int kbw = ks * 16;
             int kbx = ks * 32;
-            uint32_t a_reg[4][4];
-            uint32_t sfa[4];
-            UNROLL for (int in_i = 0; in_i < 4; ++in_i) {
-                int nr = wn + in_i * 16;
-                a_reg[in_i][0] = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[nr + g][kbw + t * 2]));
-                a_reg[in_i][1] = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[nr + g + 8][kbw + t * 2]));
-                a_reg[in_i][2] = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[nr + g][kbw + t * 2 + 8]));
-                a_reg[in_i][3] = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[nr + g + 8][kbw + t * 2 + 8]));
-                sfa[in_i] = (t == 0) ? smem_ws[nr + g][ks] : ((t == 1) ? smem_ws[nr + g + 8][ks] : 127u);
-            }
+            int kbs = (k & 1) * 2 + ks;
+            uint32_t b[4][2], sfb[4];
             UNROLL for (int im = 0; im < 4; ++im) {
                 int mr = wm + im * 8;
-                uint32_t b0 = *(const uint32_t *)(&smem_x[mr + g][kbx + t * 4]);
-                uint32_t b1 = *(const uint32_t *)(&smem_x[mr + g][kbx + t * 4 + 16]);
-                uint32_t sfb = (t == 0) ? smem_xs[mr + g][ks] : 127u;
-                UNROLL for (int in_i = 0; in_i < 4; ++in_i) {
+                b[im][0] = *(const uint32_t *)(&smem_x[s][mr + g][kbx + t * 4]);
+                b[im][1] = *(const uint32_t *)(&smem_x[s][mr + g][kbx + t * 4 + 16]);
+                sfb[im] = (t == 0) ? smem_xs[q][mr + g][kbs] : 127u;
+            }
+            UNROLL for (int in_i = 0; in_i < 4; ++in_i) {
+                int nr = wn + in_i * 16;
+                uint32_t a0 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[s][nr + g][kbw + t * 2]));
+                uint32_t a1 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[s][nr + g + 8][kbw + t * 2]));
+                uint32_t a2 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[s][nr + g][kbw + t * 2 + 8]));
+                uint32_t a3 = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[s][nr + g + 8][kbw + t * 2 + 8]));
+                uint32_t sfa = (t < 2) ? smem_ws[q][nr + g + t * 8][kbs] : 127u;
+                UNROLL for (int im = 0; im < 4; ++im) {
                     asm volatile(
                         "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e2m1.e4m3.f32.ue8m0 "
                         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};\n"
                         : "+f"(d[in_i][im][0]), "+f"(d[in_i][im][1]), "+f"(d[in_i][im][2]), "+f"(d[in_i][im][3])
-                        : "r"(a_reg[in_i][0]), "r"(a_reg[in_i][1]), "r"(a_reg[in_i][2]), "r"(a_reg[in_i][3]),
-                          "r"(b0), "r"(b1), "r"(sfa[in_i]), "r"(sfb)
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b[im][0]), "r"(b[im][1]), "r"(sfa), "r"(sfb[im])
                     );
                 }
             }
         }
-        __syncthreads();
     }
 
     UNROLL for (int in_i = 0; in_i < 4; ++in_i) {
@@ -1060,12 +1074,12 @@ __global__ __launch_bounds__(256, 2) void k_m5_gemm_mxfp4_tc(
             int n1 = n0 + 8;
             int m0 = bm0 + wm + im * 8 + t * 2;
             if (m0 < M) {
-                if (n0 < N) y_out[(size_t)m0 * N + n0] = bf16_round(d[in_i][im][0]);
-                if (n1 < N) y_out[(size_t)m0 * N + n1] = bf16_round(d[in_i][im][2]);
+                y_out[(size_t)m0 * N + n0] = bf16_round(d[in_i][im][0]);
+                y_out[(size_t)m0 * N + n1] = bf16_round(d[in_i][im][2]);
             }
             if (m0 + 1 < M) {
-                if (n0 < N) y_out[(size_t)(m0 + 1) * N + n0] = bf16_round(d[in_i][im][1]);
-                if (n1 < N) y_out[(size_t)(m0 + 1) * N + n1] = bf16_round(d[in_i][im][3]);
+                y_out[(size_t)(m0 + 1) * N + n0] = bf16_round(d[in_i][im][1]);
+                y_out[(size_t)(m0 + 1) * N + n1] = bf16_round(d[in_i][im][3]);
             }
         }
     }
@@ -1476,7 +1490,27 @@ __global__ void k_m5_gdp_prep_prefill(
 // 11b. Barrier-Free 4-Row/Warp GDP 3-Householder Prefill Recurrence (seq_mode == 1, M > 8):
 //      Grid: (24 heads, 4 v-tiles = 96 CTAs!), Block: 128 threads (4 warps x 4 iv rows/warp = 16 iv rows/CTA!).
 //      4x fewer q/k loads & 4x higher ILP with ZERO transcendentals & ZERO barriers!
-__global__ __launch_bounds__(128, 6) void k_m5_gdp_rec_prefill(
+// Loads that stay where they are written: the compiler would move plain ones back to where the value is used
+DEV float load1(const float *p) { float v; asm volatile("{ .reg .u64 g; cvta.to.global.u64 g, %1; ld.global.f32 %0, [g]; }" : "=f"(v) : "l"(p)); return v; }
+DEV float4 load4(const float *p) {
+    float4 v;
+    asm volatile("{ .reg .u64 g; cvta.to.global.u64 g, %4; ld.global.v4.f32 {%0, %1, %2, %3}, [g]; }" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    return v;
+}
+struct RecIn { float4 k[3], v[3], q; float beta[3], eg; }; // what one lane needs of one token
+DEV void rec_load(RecIn &x, const float *qkv_conv, const float *decay_beta, int t, int h, int iv_base, int k0, int zero) {
+    const float *conv_t = qkv_conv + (size_t)t * 16896;
+    const float *db_t   = decay_beta + (size_t)t * 96 + zero;
+    x.eg = load1(db_t + h);
+    UNROLL for (int r = 0; r < 3; ++r) {
+        x.k[r] = load4(conv_t + 3072 + (h * 3 + r) * 128 + k0);
+        x.beta[r] = load1(db_t + 24 + h * 3 + r);
+        x.v[r] = load4(conv_t + 12288 + (h * 3 + r) * 64 + iv_base);
+    }
+    x.q = load4(conv_t + h * 128 + k0);
+}
+
+__global__ __launch_bounds__(128, 4) void k_m5_gdp_rec_prefill(
     const float *qkv_conv, const float *decay_beta,
     const float *a_log, const float *dt_bias,
     float *ssm_state, const M5SlotPos *d_pos,
@@ -1496,19 +1530,23 @@ __global__ __launch_bounds__(128, 6) void k_m5_gdp_rec_prefill(
         s[u] = *(const float4 *)(st_base + u * 128 + k0);
     }
 
+    // Tokens come strictly one after the other, and waiting for memory took longer than the arithmetic: load one token ahead
+    // Always 0, but the assembler cannot know: it would keep numbers that are equal in all lanes in uniform registers, and wait for each
+    // right after its load
+    const int zero = lane - shfl_xor_i32(lane, 0);
+    RecIn next;
+    rec_load(next, qkv_conv, decay_beta, 0, h, iv_base, k0, zero);
     for (int t = 0; t < M; ++t) {
-        const float *conv_t = qkv_conv + (size_t)t * 16896;
-        const float *db_t   = decay_beta + (size_t)t * 96;
-
-        float eg = db_t[h];
+        const RecIn x = next;
+        if (t + 1 < M) rec_load(next, qkv_conv, decay_beta, t + 1, h, iv_base, k0, zero);
+        const float eg = x.eg;
         UNROLL for (int u = 0; u < 4; ++u) {
             s[u].x *= eg; s[u].y *= eg; s[u].z *= eg; s[u].w *= eg;
         }
 
         UNROLL for (int r = 0; r < 3; ++r) {
-            float4 kv = *(const float4 *)(conv_t + 3072 + (h * 3 + r) * 128 + k0);
-            float beta = db_t[24 + h * 3 + r];
-            const float *vp = conv_t + 12288 + (h * 3 + r) * 64 + iv_base;
+            const float4 kv = x.k[r];
+            const float beta = x.beta[r], vp[4] = { x.v[r].x, x.v[r].y, x.v[r].z, x.v[r].w };
             float sk0 = fmaf(s[0].w, kv.w, fmaf(s[0].z, kv.z, fmaf(s[0].y, kv.y, s[0].x * kv.x)));
             float sk1 = fmaf(s[1].w, kv.w, fmaf(s[1].z, kv.z, fmaf(s[1].y, kv.y, s[1].x * kv.x)));
             float sk2 = fmaf(s[2].w, kv.w, fmaf(s[2].z, kv.z, fmaf(s[2].y, kv.y, s[2].x * kv.x)));
@@ -1524,7 +1562,7 @@ __global__ __launch_bounds__(128, 6) void k_m5_gdp_rec_prefill(
             }
         }
 
-        float4 qv = *(const float4 *)(conv_t + h * 128 + k0);
+        const float4 qv = x.q;
         float ro0 = fmaf(s[0].w, qv.w, fmaf(s[0].z, qv.z, fmaf(s[0].y, qv.y, s[0].x * qv.x)));
         float ro1 = fmaf(s[1].w, qv.w, fmaf(s[1].z, qv.z, fmaf(s[1].y, qv.y, s[1].x * qv.x)));
         float ro2 = fmaf(s[2].w, qv.w, fmaf(s[2].z, qv.z, fmaf(s[2].y, qv.y, s[2].x * qv.x)));
@@ -2426,6 +2464,7 @@ __global__ __launch_bounds__(128, 6) void k_m5_moe_w1_tc(
 
 // 18b. Single-Sweep 128-Row x 64-Token Bank-Conflict-Free Prefill Routed Expert W1 (M > 16):
 //      Grid: (32 row-tiles of 128 = 4096 rows, max_active_slots), Block: 256 threads (4 row-warps x 32 rows x 2 token-warps x NT=4 = 64 tokens/sweep!).
+//      The next tile is loaded while one is computed. Without any arithmetic it takes as long: weights are read at about 110 GB/s here.
 __global__ __launch_bounds__(256, 2) void k_m5_moe_w1_prefill_tc(
     const uint8_t *all_w1_w, const uint8_t *all_w1_s,
     const uint8_t *lat_q, const uint8_t *lat_s,
@@ -2439,10 +2478,11 @@ __global__ __launch_bounds__(256, 2) void k_m5_moe_w1_prefill_tc(
     int m_cnt   = exp_counts[eid];
     if (m_cnt <= 0) return;
 
-    __shared__ __align__(16) uint8_t smem_w[128][48];
-    __shared__ uint8_t smem_ws[128][4];
-    __shared__ __align__(16) uint8_t smem_x[64][80];
-    __shared__ uint8_t smem_xs[64][4];
+    enum { AHEAD = 1 }; // tiles of 64 columns loaded before they are needed: this kernel waits for memory, not for arithmetic
+    __shared__ __align__(16) uint8_t smem_w[3][128][80]; // two tiles each: memory delivers 64 bytes at a time
+    __shared__ __align__(16) uint8_t smem_ws[3][128][4]; // scales of two tiles each
+    __shared__ __align__(16) uint8_t smem_x[AHEAD + 1][64][80];
+    __shared__ __align__(16) uint8_t smem_xs[3][64][4];
     __shared__ float smem_act[8][128];
 
     int tid = threadIdx.x;
@@ -2466,52 +2506,51 @@ __global__ __launch_bounds__(256, 2) void k_m5_moe_w1_prefill_tc(
             UNROLL for (int it = 0; it < 4; ++it)
                 UNROLL for (int q = 0; q < 4; ++q) acc[ir][it][q] = 0.0f;
 
-        for (int kc = 0; kc < 12; ++kc) {
-            int k0_b  = kc * 32;
-            int k0_el = kc * 64;
-            int k0_sc = kc * 2;
-
-            int rw = tid >> 1;
-            int cw = (tid & 1) * 16;
-            *(uint4 *)(&smem_w[rw][cw]) = *(const uint4 *)(w1_w + (size_t)(row_tile + rw) * 384 + k0_b + cw);
-            if (tid < 128) {
-                *(uint16_t *)(&smem_ws[tid][0]) = *(const uint16_t *)(w1_s + (size_t)(row_tile + tid) * 24 + k0_sc);
-            } else if (tid < 128 + nt16 * 16) {
-                int rx = tid - 128;
-                *(uint16_t *)(&smem_xs[rx][0]) = (rx < mb)
-                    ? *(const uint16_t *)(lat_s + (size_t)pair_tok[p_start + m0 + rx] * 24 + k0_sc)
-                    : 0x7f7fu;
+        int rw = tid >> 2, cw = (tid & 3) * 16;
+        int rx = tid >> 2, cx = (tid & 3) * 16;
+        int xtok = rx < mb ? pair_tok[p_start + m0 + rx] : 0;
+        int rs = tid - 128;
+        int stok = (rs >= 0 && rs < mb) ? pair_tok[p_start + m0 + rs] : 0;
+        for (int kc = -AHEAD; kc < 12; ++kc) {
+            if (kc >= 0) {
+                cp_wait(0); // all but the AHEAD - 1 newest tiles are there
+                __syncthreads();
             }
-
-            int lim_x = nt16 * 16 * 4;
-            if (tid < lim_x) {
-                int rx = tid >> 2;
-                int cx = (tid & 3) * 16;
-                uint4 zx = {0, 0, 0, 0};
-                if (rx < mb) zx = *(const uint4 *)(lat_q + (size_t)pair_tok[p_start + m0 + rx] * 768 + k0_el + cx);
-                *(uint4 *)(&smem_x[rx][cx]) = zx;
+            int kn = kc + AHEAD;
+            if (kn < 12) {
+                int sn = kn % (AHEAD + 1);
+                if (rx < nt16 * 16) cp16z(&smem_x[sn][rx][cx], lat_q + (size_t)xtok * 768 + kn * 64 + cx, rx < mb ? 16 : 0);
+                if (!(kn & 1)) {
+                    int qn = (kn >> 1) % 3;
+                    UNROLL for (int p = 0; p < 2; ++p)
+                        cp16(&smem_w[qn][p * 64 + rw][cw], w1_w + (size_t)(row_tile + p * 64 + rw) * 384 + kn * 32 + cw);
+                    if (rs < 0) cp4z(smem_ws[qn][tid], w1_s + (size_t)(row_tile + tid) * 24 + kn * 2, 4);
+                    else if (rs < nt16 * 16) cp4z(smem_xs[qn][rs], lat_s + (size_t)stok * 24 + kn * 2, rs < mb ? 4 : 0);
+                }
             }
-            __syncthreads();
+            cp_commit();
+            if (kc < 0) continue;
 
+            int sl = kc % (AHEAD + 1), sq = (kc >> 1) % 3, so = (kc & 1) * 2;
             UNROLL for (int ks = 0; ks < 2; ++ks) {
-                int kbw = ks * 16;
+                int kbw = (kc & 1) * 32 + ks * 16;
                 int kbx = ks * 32;
                 uint32_t a_reg[2][4], sfa[2];
                 UNROLL for (int ir = 0; ir < 2; ++ir) {
                     int rl = w_row * 32 + ir * 16 + g, rh = rl + 8;
-                    a_reg[ir][0] = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[rl][kbw + t * 2]));
-                    a_reg[ir][1] = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[rh][kbw + t * 2]));
-                    a_reg[ir][2] = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[rl][kbw + t * 2 + 8]));
-                    a_reg[ir][3] = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[rh][kbw + t * 2 + 8]));
-                    sfa[ir] = (t == 0) ? smem_ws[rl][ks] : ((t == 1) ? smem_ws[rh][ks] : 127u);
+                    a_reg[ir][0] = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[sq][rl][kbw + t * 2]));
+                    a_reg[ir][1] = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[sq][rh][kbw + t * 2]));
+                    a_reg[ir][2] = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[sq][rl][kbw + t * 2 + 8]));
+                    a_reg[ir][3] = pack4_e2m1_mxf8f6f4(*(const uint16_t *)(&smem_w[sq][rh][kbw + t * 2 + 8]));
+                    sfa[ir] = (t == 0) ? smem_ws[sq][rl][so + ks] : ((t == 1) ? smem_ws[sq][rh][so + ks] : 127u);
                 }
 
                 UNROLL for (int it = 0; it < 4; ++it) {
                     if (it < nt16) {
                         int rg = it * 16 + w_tok * 8 + g;
-                        uint32_t b0 = *(const uint32_t *)(&smem_x[rg][kbx + t * 4]);
-                        uint32_t b1 = *(const uint32_t *)(&smem_x[rg][kbx + t * 4 + 16]);
-                        uint32_t sfb = (t == 0) ? smem_xs[rg][ks] : 127u;
+                        uint32_t b0 = *(const uint32_t *)(&smem_x[sl][rg][kbx + t * 4]);
+                        uint32_t b1 = *(const uint32_t *)(&smem_x[sl][rg][kbx + t * 4 + 16]);
+                        uint32_t sfb = (t == 0) ? smem_xs[sq][rg][so + ks] : 127u;
                         UNROLL for (int ir = 0; ir < 2; ++ir) {
                             asm volatile(
                                 "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e2m1.e4m3.f32.ue8m0 "
@@ -2524,8 +2563,8 @@ __global__ __launch_bounds__(256, 2) void k_m5_moe_w1_prefill_tc(
                     }
                 }
             }
-            __syncthreads();
         }
+        __syncthreads(); // the next 64 tokens start by overwriting the first buffers
 
         int rows[4] = { g, g, g + 8, g + 8 };
         int cols[4] = { t * 2, t * 2 + 1, t * 2, t * 2 + 1 };
@@ -2692,10 +2731,11 @@ __global__ __launch_bounds__(256, 2) void k_m5_moe_w2_tc(
     int m_cnt   = exp_counts[eid];
     if (m_cnt < min_mcnt) return;
 
-    __shared__ __align__(16) uint8_t smem_w_kp[32][144];
-    __shared__ uint8_t smem_ws[2][128];
-    __shared__ __align__(16) uint8_t smem_x[64][80];
-    __shared__ uint8_t smem_xs[64][4];
+    enum { AHEAD = 2 }; // as in k_m5_moe_w1_prefill_tc
+    __shared__ __align__(16) uint8_t smem_w_kp[AHEAD + 1][32][144];
+    __shared__ __align__(16) uint8_t smem_ws[AHEAD + 1][2][128];
+    __shared__ __align__(16) uint8_t smem_x[AHEAD + 1][64][80];
+    __shared__ __align__(16) uint8_t smem_xs[3][64][4]; // scales of two tiles each
 
     int tid = threadIdx.x;
     int warp = tid >> 5;   // 0..7
@@ -2718,54 +2758,49 @@ __global__ __launch_bounds__(256, 2) void k_m5_moe_w2_tc(
             UNROLL for (int it = 0; it < 4; ++it)
                 UNROLL for (int q = 0; q < 4; ++q) acc[ir][it][q] = 0.0f;
 
-        for (int kb0 = 0; kb0 < 128; kb0 += 2) {
-            int lim_x = nt16 * 16 * 4;
-            if (tid < lim_x) {
-                int rx = tid >> 2;
-                int cx = (tid & 3) * 16;
-                uint4 zx = {0, 0, 0, 0};
-                if (rx < mb) zx = *(const uint4 *)(interm_q + (size_t)(p_start + m0 + rx) * 4096 + kb0 * 32 + cx);
-                *(uint4 *)(&smem_x[rx][cx]) = zx;
+        int rx = tid >> 2, cx = (tid & 3) * 16;
+        int kp_l = tid >> 3, rc_l = (tid & 7) * 16; // 32 pairs of columns, 128 rows
+        for (int kc = -AHEAD; kc < 64; ++kc) {
+            if (kc >= 0) {
+                cp_wait(1);
+                __syncthreads();
             }
-            if (tid < nt16 * 16) {
-                *(uint16_t *)(&smem_xs[tid][0]) = (tid < mb)
-                    ? *(const uint16_t *)(interm_s + (size_t)(p_start + m0 + tid) * 128 + kb0)
-                    : 0x7f7fu;
+            int kn = kc + AHEAD;
+            if (kn < 64) {
+                int sn = kn % (AHEAD + 1);
+                cp16(&smem_w_kp[sn][kp_l][rc_l], w2_w + (size_t)(kn * 32 + kp_l) * 768 + r_tile + rc_l);
+                if (rx < nt16 * 16) cp16z(&smem_x[sn][rx][cx], interm_q + (size_t)(p_start + m0 + rx) * 4096 + kn * 64 + cx, rx < mb ? 16 : 0);
+                if (tid < 64) cp4z(&smem_ws[sn][tid >> 5][(tid & 31) * 4], w2_s + (size_t)(kn * 2 + (tid >> 5)) * 768 + r_tile + (tid & 31) * 4, 4);
+                else if (!(kn & 1) && tid - 64 < nt16 * 16)
+                    cp4z(smem_xs[(kn >> 1) % 3][tid - 64], interm_s + (size_t)(p_start + m0 + tid - 64) * 128 + kn * 2, tid - 64 < mb ? 4 : 0);
             }
-            // 256 threads x 2 passes = 32 kpairs x 16 threads x 8B = 128 contiguous DRAM bytes per kpair!
-            UNROLL for (int p = 0; p < 2; ++p) {
-                int idx = p * 256 + tid;
-                int kp_l = idx >> 4;       // 0..31
-                int rc_l = (idx & 15) * 8; // 0..120
-                *(uint64_t *)(&smem_w_kp[kp_l][rc_l]) =
-                    *(const uint64_t *)(w2_w + (size_t)(kb0 * 16 + kp_l) * 768 + r_tile + rc_l);
-            }
-            smem_ws[tid >> 7][tid & 127] = w2_s[(size_t)(kb0 + (tid >> 7)) * 768 + r_tile + (tid & 127)];
-            __syncthreads();
+            cp_commit();
+            if (kc < 0) continue;
 
+            int sl = kc % (AHEAD + 1), sq = (kc >> 1) % 3, so = (kc & 1) * 2;
             UNROLL for (int ks = 0; ks < 2; ++ks) {
                 int kp_b = ks * 16;
                 int x_off = ks * 32;
                 uint32_t a_reg[2][4], sfa[2];
                 UNROLL for (int ir = 0; ir < 2; ++ir) {
                     int rl = w_row * 32 + ir * 16 + g, rh = rl + 8;
-                    uint16_t u_lo0 = (uint16_t)smem_w_kp[kp_b + t * 2][rl]     | ((uint16_t)smem_w_kp[kp_b + t * 2 + 1][rl] << 8);
-                    uint16_t u_hi0 = (uint16_t)smem_w_kp[kp_b + t * 2][rh]     | ((uint16_t)smem_w_kp[kp_b + t * 2 + 1][rh] << 8);
-                    uint16_t u_lo1 = (uint16_t)smem_w_kp[kp_b + t * 2 + 8][rl] | ((uint16_t)smem_w_kp[kp_b + t * 2 + 9][rl] << 8);
-                    uint16_t u_hi1 = (uint16_t)smem_w_kp[kp_b + t * 2 + 8][rh] | ((uint16_t)smem_w_kp[kp_b + t * 2 + 9][rh] << 8);
+                    uint16_t u_lo0 = (uint16_t)smem_w_kp[sl][kp_b + t * 2][rl]     | ((uint16_t)smem_w_kp[sl][kp_b + t * 2 + 1][rl] << 8);
+                    uint16_t u_hi0 = (uint16_t)smem_w_kp[sl][kp_b + t * 2][rh]     | ((uint16_t)smem_w_kp[sl][kp_b + t * 2 + 1][rh] << 8);
+                    uint16_t u_lo1 = (uint16_t)smem_w_kp[sl][kp_b + t * 2 + 8][rl] | ((uint16_t)smem_w_kp[sl][kp_b + t * 2 + 9][rl] << 8);
+                    uint16_t u_hi1 = (uint16_t)smem_w_kp[sl][kp_b + t * 2 + 8][rh] | ((uint16_t)smem_w_kp[sl][kp_b + t * 2 + 9][rh] << 8);
                     a_reg[ir][0] = pack4_e2m1_mxf8f6f4(u_lo0);
                     a_reg[ir][1] = pack4_e2m1_mxf8f6f4(u_hi0);
                     a_reg[ir][2] = pack4_e2m1_mxf8f6f4(u_lo1);
                     a_reg[ir][3] = pack4_e2m1_mxf8f6f4(u_hi1);
-                    sfa[ir] = (t == 0) ? smem_ws[ks][rl] : ((t == 1) ? smem_ws[ks][rh] : 127u);
+                    sfa[ir] = (t == 0) ? smem_ws[sl][ks][rl] : ((t == 1) ? smem_ws[sl][ks][rh] : 127u);
                 }
 
                 UNROLL for (int it = 0; it < 4; ++it) {
                     if (it < nt16) {
                         int rg = it * 16 + w_tok * 8 + g;
-                        uint32_t b0 = *(const uint32_t *)(&smem_x[rg][x_off + t * 4]);
-                        uint32_t b1 = *(const uint32_t *)(&smem_x[rg][x_off + t * 4 + 16]);
-                        uint32_t sfb = (t == 0) ? smem_xs[rg][ks] : 127u;
+                        uint32_t b0 = *(const uint32_t *)(&smem_x[sl][rg][x_off + t * 4]);
+                        uint32_t b1 = *(const uint32_t *)(&smem_x[sl][rg][x_off + t * 4 + 16]);
+                        uint32_t sfb = (t == 0) ? smem_xs[sq][rg][so + ks] : 127u;
                         UNROLL for (int ir = 0; ir < 2; ++ir) {
                             asm volatile(
                                 "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e2m1.e4m3.f32.ue8m0 "
@@ -2778,8 +2813,8 @@ __global__ __launch_bounds__(256, 2) void k_m5_moe_w2_tc(
                     }
                 }
             }
-            __syncthreads();
         }
+        __syncthreads(); // the next 64 tokens start by overwriting the first buffers
 
         int rows[4] = { g, g, g + 8, g + 8 };
         int cols[4] = { t * 2, t * 2 + 1, t * 2, t * 2 + 1 };
