@@ -180,8 +180,10 @@ class Run(unittest.TestCase):
             self.assertIn(f"  {suite}: only first 0, only second {70 - solved}, ", out)
             self.assertIn(f"corrected p = {p:.3g}", out)
         first = self.ask("x")[0]
-        for name, change in (("c", {"seed": 2}), ("d", {"max_tokens": 98}), ("e", {"parallel": 2}), ("f", {"timeout": 6})):
+        for name, change in (("c", {"seed": 2}), ("d", {"max_tokens": 98}), ("f", {"timeout": 6})):
             self.assertRaises(SystemExit, self.report, first, self.ask(name, **change)[0])
+        self.assertIn("4 and 2 requests at once: compare the answers, not the seconds", self.report(first, self.ask("e", parallel=2)[0]))
+        self.assertNotIn("at once", self.report(first, first))
         with mock.patch.object(suites, "items", lambda data, name: iter(i | {"answer": "0"} for i in ITEMS)):
             self.assertRaises(SystemExit, self.report, first, self.ask("g")[0])  # the same ids with other answers
 
