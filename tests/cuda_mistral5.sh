@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Steering strength of parallel Mistral 5 chats: host logic under ASan and UBSan. Needs the PTX headers of cuda/embed.py, no GPU.
-# `gpu` as first argument also runs the write kernel on a GB10 (a few MB of memory, no model).
+# `gpu` as first argument also runs the write kernel on a GB10 (some 40 MB of memory, no model).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # A sum of floats that several blocks add to depends on which comes first, and then the same request can get another answer

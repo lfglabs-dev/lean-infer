@@ -66,6 +66,7 @@ enum {
     X(moe_w2_tc,          "k_m5_moe_w2_tc") \
     X(moe_w2_wide,        "k_m5_moe_w2_wide") \
     X(q2_screen,          "k_m5_q2_screen") \
+    X(q2_screen_wide,     "k_m5_q2_screen_wide") \
     X(q2_candidates,      "k_m5_q2_candidates") \
     X(rescore_argmax,     "k_m5_rescore_argmax") \
     X(rescore_pick,       "k_m5_rescore_pick") \
@@ -647,13 +648,9 @@ static inline void m5_trunk_forward(LinferMistral5 *r, int M, int seq_mode, int 
     Dev hs = r->d_final_s + (uint64_t)h_off * (LMN5_HIDDEN / 32);
 
     if (!want_full_logits && r->use_q2_head && hm <= M5_SNAP_MAX) {
-        for (int o = 0; o < hm; o += 8) {
-            int sub = (hm - o < 8) ? (hm - o) : 8;
-            M5GO(r->s, q2_screen, 2048, 1, 256,
-                 M5A(hf + (uint64_t)o * LMN5_HIDDEN * 4),
-                 M5A(B + r->hdr.off_q2_codes), M5A(B + r->hdr.off_q2_scales),
-                 M5A(r->d_logits + (uint64_t)o * LMN5_VOCAB * 4), M5I(sub));
-        }
+        // more than 8 rows share one reading of the screen
+        m5_launch(r, r->s, hm > 8 ? M5K_q2_screen_wide : M5K_q2_screen, 2048, 1, 256, (void *[]){
+                  M5A(hf), M5A(B + r->hdr.off_q2_codes), M5A(B + r->hdr.off_q2_scales), M5A(r->d_logits), M5I(hm) });
         M5GO(r->s, q2_candidates, hm, 1, 256,
              M5A(r->d_logits), M5A(r->d_cand_ids), M5A(r->d_cand_cnt), M5I(hm));
         Dev pval = r->d_logits;
