@@ -28,6 +28,12 @@ tensor arithmetic. Prompts run in chunks of 128 tokens. In a
 chunk of more than 8 tokens, up to 16 tokens that picked the same expert share one read of
 its weights.
 
+- **Long prompts.** Every token looks at all earlier ones, so the time per token grows with the prompt. In prompt chunks one
+  block per token and key head reads the 8-bit keys and values once for its 8 query heads, and waits for its threads once per 256
+  positions (`k_attnw_i8`). It adds in the order of the single-token kernel, so the bits are the same (`tests/cuda_attention.sh`, up to
+  position 32,128). On a GB10 a chunk at position 32,001 takes 13 ms per layer instead of 100 ms with the kernel before, which read them
+  for 4 heads at a time and waited every 32 positions. Whole prompts of 2,000, 8,000 and 12,000 tokens are read at 1,430, 1,260 and
+  1,160 tokens/s instead of 1,250, 830 and 670 (one run each), and one of 42,000 tokens at 740.
 - **Rejected drafts.** Keys, values and convolution inputs are stored by position, so a
   rejected token is overwritten later. Recurrent updates wait in a list and enter the state
   every 16 tokens. Accepting `n` tokens only shortens that list.
