@@ -78,7 +78,8 @@ class Speed(unittest.TestCase):
     def test_times(self):
         r = speed.ask(self.url, {"model": "slow", "messages": [{"content": "x"}], "max_tokens": 9}, 20)
         self.assertGreaterEqual(r["first"], 0.05)  # no upper limits: the machine may be busy
-        self.assertGreaterEqual(r["last"] - r["first"], 0.2)
+        self.assertGreaterEqual(r["last"], 0.25)
+        self.assertGreater(r["last"] - r["first"], 0.1)  # 0.2 when sent, less when the first token is received late
         self.assertEqual((r["read"], r["written"], r["reused"]), (500, 101, 0))
         self.assertEqual(speed.rate({"written": 101, "first": 1, "last": 3}), 50)
 
