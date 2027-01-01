@@ -949,72 +949,75 @@ __global__ void k_attn_par_i8(const float *qg, const float *qn, const uint8_t *K
     attn_body_i8(qg, qn, Kbuf, Vbuf, out, w0->s.pos, (size_t)w0->slot * (size_t)maxpos, (size_t)nslots * (size_t)maxpos, rope, qout, rot_out);
 }
 
+// k_attn_i8 for prompt chunks: one block per (key head with its 8 query heads, token), so that one read of the keys and values serves 8 queries,
+// and 256 positions between two rounds of waiting instead of 32. Every sum keeps k_attn_i8's order, so the results are the same bits.
 __global__ void k_attnw_i8(const float *qg, const float *qn, const uint8_t *Kbuf, const uint8_t *Vbuf,
                            float *out, const Step *st, const float2 *rope, int maxpos) {
-    const int pos = st->pos;
-    __shared__ __align__(16) float q[AQ][256]; __shared__ float ss[AQ][256], sc[AQ][32], sv[AQ][32];
-    const int m = blockIdx.y, i = threadIdx.x, L = pos + m + 1, hk = blockIdx.x * AQ >> 3;
-    const float *qr = qg + ((size_t)m * 16 + blockIdx.x * AQ) * 512;
-    float v[AQ];
-    UNROLL for (int n = 0; n < AQ; ++n) { v[n] = qr[n * 512 + i]; ss[n][i] = v[n] * v[n]; }
+    enum { N = 8, G = 8 }; // queries; groups of 32 positions between two waits; the running maximum is taken group by group, as in k_attn_i8
+    __shared__ __align__(16) float q[N][256], sc[256][N], sv[256][N], al[G][N];
+    __shared__ float gm[G][N], mxs[N], sum[N];
+    const int i = threadIdx.x, hk = blockIdx.x, m = blockIdx.y, pos = st->pos + m, L = pos + 1;
+    const float *qr = qg + ((size_t)m * 16 + hk * N) * 512;
+    float v[N], g[N];
+    UNROLL for (int n = 0; n < N; ++n) { v[n] = qr[n * 512 + i]; g[n] = qr[n * 512 + 256 + i]; sc[i][n] = v[n] * v[n]; }
     __syncthreads();
-    for (int l = 128; l; l >>= 1) { if (i < l) UNROLL for (int n = 0; n < AQ; ++n) ss[n][i] += ss[n][i + l]; __syncthreads(); }
-    UNROLL for (int n = 0; n < AQ; ++n) q[n][i] = v[n] = v[n] / sqrtf(ss[n][0] / 256.f + 1e-6f) * (1.f + qn[i]);
+    for (int l = 128; l; l >>= 1) { if (i < l) UNROLL for (int n = 0; n < N; ++n) sc[i][n] += sc[i + l][n]; __syncthreads(); }
+    UNROLL for (int n = 0; n < N; ++n) q[n][i] = v[n] = v[n] / sqrtf(sc[0][n] / 256.f + 1e-6f) * (1.f + qn[i]);
     __syncthreads();
     if (i < 64) {
-        const float2 w = rope[(pos + m) * 32 + (i & 31)]; const float c = w.x, s = w.y;
-        UNROLL for (int n = 0; n < AQ; ++n) v[n] = i < 32 ? q[n][i] * c - q[n][i + 32] * s : q[n][i] * c + q[n][i - 32] * s;
+        const float2 w = rope[pos * 32 + (i & 31)]; const float c = w.x, s = w.y;
+        UNROLL for (int n = 0; n < N; ++n) v[n] = i < 32 ? q[n][i] * c - q[n][i + 32] * s : q[n][i] * c + q[n][i - 32] * s;
     }
     __syncthreads();
-    UNROLL for (int n = 0; n < AQ; ++n) q[n][i] = v[n];
+    UNROLL for (int n = 0; n < N; ++n) q[n][i] = v[n];
+    if (i < N) { mxs[i] = -1e30f; sum[i] = 0.f; }
     __syncthreads();
 
-    const signed char *Kq_base = (const signed char *)Kbuf + (size_t)hk * 256;
-    const signed char *Vq_base = (const signed char *)Vbuf + (size_t)hk * 256;
-    const float *Ks_base = (const float *)(Kbuf + (size_t)maxpos * 512) + hk;
-    const float *Vs_base = (const float *)(Vbuf + (size_t)maxpos * 512) + hk;
-
-    float mx[AQ], sum_e[AQ], acc[AQ];
-    UNROLL for (int n = 0; n < AQ; ++n) { mx[n] = -1e30f; sum_e[n] = 0.f; acc[n] = 0.f; }
-    const int lane = i & 7, p0 = i >> 3;
-    float ql[AQ][32]; UNROLL for (int n = 0; n < AQ; ++n) ld4(ql[n], q[n] + lane * 32, 32);
-    for (int it = 0; it <= (L - 1) / 32; ++it) {
-        const int pBase = 32 * it, p = pBase + p0, cnt = L - pBase < 32 ? L - pBase : 32;
-        float d[AQ]; UNROLL for (int n = 0; n < AQ; ++n) d[n] = 0.f;
+    const signed char *Kq_base = (const signed char *)Kbuf + (size_t)hk * 256, *Vq_base = (const signed char *)Vbuf + (size_t)hk * 256;
+    const float *Ks_base = (const float *)(Kbuf + (size_t)maxpos * 512) + hk, *Vs_base = (const float *)(Vbuf + (size_t)maxpos * 512) + hk;
+    float acc[N]; UNROLL for (int n = 0; n < N; ++n) acc[n] = 0.f;
+    for (int pBase = 0; pBase < L; pBase += 256) {
+        const int p = pBase + i, cnt = L - pBase < 256 ? L - pBase : 256, groups = (cnt + 31) / 32;
+        float d[N]; UNROLL for (int n = 0; n < N; ++n) d[n] = -__builtin_inff();
         if (p < L) {
-            float kv[32];
-            ld_i8_32(kv, Kq_base + (size_t)p * 512 + lane * 32, Ks_base[(size_t)p * 2]);
-            UNROLL for (int t = 0; t < 32; ++t) UNROLL for (int n = 0; n < AQ; ++n) d[n] += ql[n][t] * kv[t];
+            const float ks = Ks_base[(size_t)p * 2];
+            for (int lane = 0; lane < 8; ++lane) {
+                float kv[32], e[N]; ld_i8_32(kv, Kq_base + (size_t)p * 512 + lane * 32, ks);
+                UNROLL for (int n = 0; n < N; ++n) {
+                    const float4 *ql = (const float4 *)(q[n] + lane * 32); e[n] = 0.f;
+                    UNROLL for (int t = 0; t < 32; t += 4) { const float4 x = ql[t / 4]; e[n] += x.x * kv[t]; e[n] += x.y * kv[t + 1]; e[n] += x.z * kv[t + 2]; e[n] += x.w * kv[t + 3]; }
+                }
+                UNROLL for (int n = 0; n < N; ++n) d[n] = lane ? d[n] + e[n] : e[n];
+            }
+            UNROLL for (int n = 0; n < N; ++n) d[n] *= 1.f / 16.f;
         }
-        UNROLL for (int n = 0; n < AQ; ++n) ss[n][i] = d[n];
+        UNROLL for (int n = 0; n < N; ++n) sc[i][n] = d[n];
         __syncthreads();
-        if (lane == 0 && p0 < cnt) UNROLL for (int n = 0; n < AQ; ++n) { UNROLL for (int t = 1; t < 8; ++t) d[n] += ss[n][i + t]; sc[n][p0] = d[n] * (1.f / 16.f); }
+        for (int k = i; k < G * N; k += 256) { float mx = -__builtin_inff(); const int b = k / N * 32, n = k % N; for (int t = 0; t < 32; ++t) mx = fmaxf(mx, sc[b + t][n]); gm[k / N][n] = mx; }
         __syncthreads();
-        float tmx[AQ], alpha[AQ], my_sc[AQ];
-        UNROLL for (int n = 0; n < AQ; ++n) {
-            my_sc[n] = i < cnt ? sc[n][i] : 0.f;
-            tmx[n] = mx[n];
-            for (int t = 0; t < cnt; ++t) tmx[n] = fmaxf(tmx[n], sc[n][t]);
-            alpha[n] = mx[n] > -1e29f ? expf(mx[n] - tmx[n]) : 0.f;
-            mx[n] = tmx[n];
+        if (i < N) {
+            float mx = mxs[i];
+            for (int k = 0; k < groups; ++k) { const float old = mx; mx = fmaxf(mx, gm[k][i]); al[k][i] = old > -1e29f ? expf(old - mx) : 0.f; gm[k][i] = mx; }
+            mxs[i] = mx;
         }
         __syncthreads();
-        if (i < cnt) {
-            float vs = Vs_base[(size_t)(pBase + i) * 2];
-            UNROLL for (int n = 0; n < AQ; ++n) { float w = expf(my_sc[n] - mx[n]); sc[n][i] = w; sv[n][i] = w * vs; }
-        }
+        if (p < L) {
+            const float vs = Vs_base[(size_t)p * 2];
+            UNROLL for (int n = 0; n < N; ++n) { const float w = expf(d[n] - gm[i / 32][n]); sc[i][n] = w; sv[i][n] = w * vs; }
+        } else UNROLL for (int n = 0; n < N; ++n) sc[i][n] = 0.f;
         __syncthreads();
-        float te[AQ];
-        UNROLL for (int n = 0; n < AQ; ++n) { acc[n] *= alpha[n]; sum_e[n] *= alpha[n]; te[n] = 0.f; }
+        for (int k = i; k < G * N; k += 256) { float te = 0.f; const int b = k / N * 32, n = k % N; for (int t = 0; t < 32; ++t) te += sc[b + t][n]; gm[k / N][n] = te; }
+        __syncthreads();
+        if (i < N) for (int k = 0; k < groups; ++k) sum[i] = sum[i] * al[k][i] + gm[k][i];
         const signed char *vp = Vq_base + (size_t)pBase * 512 + i;
         for (int t = 0; t < cnt; ++t) {
+            if (!(t & 31)) UNROLL for (int n = 0; n < N; n += 4) { const float4 a = *(const float4 *)(al[t / 32] + n); acc[n] *= a.x; acc[n + 1] *= a.y; acc[n + 2] *= a.z; acc[n + 3] *= a.w; }
             const float x = (float)vp[(size_t)t * 512];
-            UNROLL for (int n = 0; n < AQ; ++n) { te[n] += sc[n][t]; acc[n] += sv[n][t] * x; }
+            UNROLL for (int n = 0; n < N; n += 4) { const float4 w = *(const float4 *)(sv[t] + n); acc[n] += w.x * x; acc[n + 1] += w.y * x; acc[n + 2] += w.z * x; acc[n + 3] += w.w * x; }
         }
-        UNROLL for (int n = 0; n < AQ; ++n) sum_e[n] += te[n];
         __syncthreads();
     }
-    UNROLL for (int n = 0; n < AQ; ++n) out[((size_t)m * 16 + blockIdx.x * AQ + n) * 256 + i] = acc[n] * (1.f / sum_e[n]) * sigm(qr[n * 512 + 256 + i]);
+    UNROLL for (int n = 0; n < N; ++n) out[((size_t)m * 16 + hk * N + n) * 256 + i] = acc[n] * (1.f / sum[n]) * sigm(g[n]);
 }
 
 // --- mixture of experts ---------------------------------------------------------------------------

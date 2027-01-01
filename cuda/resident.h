@@ -776,7 +776,7 @@ static inline void r_attend(LinferResident *r, const RLayer *y, int M, int off) 
     if (r->kv_i8) {
         if (r->par) GO(attnpi8, 16, M, 256, A(r->bufA), A(y->qn), A(y->cK), A(y->cV), A(r->att), A(r->crow), A(r->rope), I(mp), I(r->chats), A(r->qo), I(rot_o));
         else if (M > RSTEP) {
-            GO(attnwi8, 4, M, 256, A(r->bufA), A(y->qn), A(y->K), A(y->V), A(r->att), A(r->st), A(r->rope), I(mp));
+            GO(attnwi8, 2, M, 256, A(r->bufA), A(y->qn), A(y->K), A(y->V), A(r->att), A(r->st), A(r->rope), I(mp));
             if (!skip_qo) GO(quant, 8, M, 64, A(r->att), I(4096), I(64), A(rot_o ? 0 : r->qo), A(rot_o ? r->qo : 0));
         } else GO(attni8, 16, M, 256, A(r->bufA), A(y->qn), A(y->K), A(y->V), A(r->att), A(r->st), I(off), A(r->rope), I(mp), A(r->qo), I(rot_o));
     } else {
