@@ -130,7 +130,9 @@ It executes no kernel. `tests/cuda_head.sh` needs a GPU: it compares the two-sta
 with the argmax of the full product on 202 random and crafted cases (NaN and infinite scales
 and activations, huge scores, ties, large terms that cancel). `tests/cuda_attention.sh` also needs a
 GPU: it checks that the attention kernels of prompt chunks (four query heads per block, eight with
-8-bit keys and values) give the same bits as the usual ones in 354 cases. `tests/cuda_experts.sh` does the same for the expert
+8-bit keys and values) give the same bits as the usual ones in 354 cases. It also compares the 8-bit
+kernel for written tokens, for one chat and for parallel chats, with plain C in double precision (180 cases: plain, quantized and
+rotated outputs). `tests/cuda_experts.sh` does the same for the expert
 kernels of prompt chunks (up to 16 tokens per expert, two weight rows per thread) in 40 cases.
 `tests/cuda_parallel.sh` runs five chats at different
 positions for 24 steps of 1 to 8 rows per chat, of which a part is rejected, and compares every output and state of the four slot kernels with the
