@@ -29,11 +29,16 @@ chunk of more than 8 tokens, up to 16 tokens that picked the same expert share o
 its weights.
 
 - **Long prompts.** Every token looks at all earlier ones, so the time per token grows with the prompt. In prompt chunks one
-  block per token and key head reads the 8-bit keys and values once for its 8 query heads, and waits for its threads once per 256
+  block per token and key head reads the 8-bit keys and values once for its 8 query heads, and synchronizes its threads in rounds of 256
   positions (`k_attnw_i8`). It adds in the order of the single-token kernel, so the bits are the same (`tests/cuda_attention.sh`, up to
   position 32,128). On a GB10 a chunk at position 32,001 takes 13 ms per layer instead of 100 ms with the kernel before, which read them
   for 4 heads at a time and waited every 32 positions. Whole prompts of 2,000, 8,000 and 12,000 tokens are read at 1,430, 1,260 and
   1,160 tokens/s instead of 1,250, 830 and 670 (one run each), and one of 42,000 tokens at 740.
+- **Writing in long chats.** The single-token kernel (`k_attn_i8`, also for parallel chats) scores a whole position per thread and
+  synchronizes in rounds of 256 positions instead of 32. The bits are those of the kernel before: 450 cases of 1 to 9 tokens up to position
+  32,009, with plain and quantized outputs, compared while both were in the tree. On a GB10 300 tokens after a prompt of 335, 2,535,
+  10,035 and 20,035 tokens are written at 98, 93, 59 and 49 tokens/s instead of 94, 81, 40 and 29 (one run each, drafts on), with
+  the same text.
 - **Rejected drafts.** Keys, values and convolution inputs are stored by position, so a
   rejected token is overwritten later. Recurrent updates wait in a list and enter the state
   every 16 tokens. Accepting `n` tokens only shortens that list.
@@ -124,8 +129,8 @@ sticky driver errors, kept prompt starts (every buffer, both cache formats) and 
 It executes no kernel. `tests/cuda_head.sh` needs a GPU: it compares the two-stage output head
 with the argmax of the full product on 202 random and crafted cases (NaN and infinite scales
 and activations, huge scores, ties, large terms that cancel). `tests/cuda_attention.sh` also needs a
-GPU: it checks that the attention kernel of prompt chunks (four query heads per block) gives the
-same bits as the usual one in 144 cases. `tests/cuda_experts.sh` does the same for the expert
+GPU: it checks that the attention kernels of prompt chunks (four query heads per block, eight with
+8-bit keys and values) give the same bits as the usual ones in 354 cases. `tests/cuda_experts.sh` does the same for the expert
 kernels of prompt chunks (up to 16 tokens per expert, two weight rows per thread) in 40 cases.
 `tests/cuda_parallel.sh` runs five chats at different
 positions for 24 steps of 1 to 8 rows per chat, of which a part is rejected, and compares every output and state of the four slot kernels with the
