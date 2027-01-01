@@ -318,7 +318,7 @@ addressing. PTX compilation alone leaves GPU execution and parity unverified.
 ## Optional Linux CUDA driver adapter
 
 `cuda/driver.h`, 239 lines, fnv1a64=0x840bcce2ec4f7702
-`cuda/embed.py`, 90 lines, fnv1a64=0xe6daaca06ad29827
+`cuda/embed.py`, 90 lines, fnv1a64=0x284db487b9d319e3
 `tests/cuda_driver.c`, 207 lines, fnv1a64=0x55342fb95f3f9520
 
 The driver adapter is excluded unless `LINFER_ENABLE_CUDA` is defined. The
@@ -350,7 +350,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `cuda/sm121a.cu`, 355 lines, fnv1a64=0x30562029c4ef9922
 `cuda/vit.cu`, 609 lines, fnv1a64=0x416680cab5b8ceea
 `cuda/vit.h`, 646 lines, fnv1a64=0x8f42790f0bfba3d2
-`cuda/resident.cu`, 1886 lines, fnv1a64=0x19de45d5f4737330
+`cuda/resident.cu`, 1890 lines, fnv1a64=0x5ff5e7429871d03d
 `cuda/resident.h`, 1428 lines, fnv1a64=0xab5d3289c765f463
 `cuda/mistral5_format.h`, 151 lines, fnv1a64=0x07fbe52d53e664a3
 `cuda/mistral5_cuda.cu`, 3430 lines, fnv1a64=0x9b2e541d15da3aab
@@ -364,7 +364,7 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `cuda/share.h`, 61 lines, fnv1a64=0xab4790e3c9a3f4e3
 `tests/cuda_resident.c`, 313 lines, fnv1a64=0x03d762df9d916457
 `tests/cuda_head.c`, 99 lines, fnv1a64=0x02daa88a4edf33a6
-`tests/cuda_attention.c`, 63 lines, fnv1a64=0x7235502083c68571
+`tests/cuda_attention.c`, 63 lines, fnv1a64=0x31cb954c0560e0a9
 `tests/cuda_experts.c`, 101 lines, fnv1a64=0xcf7d35bb40ab8282
 `tests/cuda_parallel.c`, 83 lines, fnv1a64=0x02329b88ba79db48
 `tests/cuda_mistral5.c`, 549 lines, fnv1a64=0xc6bd2dd1a32a6d99

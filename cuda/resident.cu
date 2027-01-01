@@ -863,18 +863,21 @@ DEV void ld_i8_32(float *dst, const signed char *src, float sc) {
     }
 }
 
+// 256 positions between two rounds of waiting: a thread scores a whole position, the running maximum is taken per group of 32 positions.
 DEV void attn_body_i8(const float *qg, const float *qn, const uint8_t *Kbuf, const uint8_t *Vbuf,
                       float *out, int pos, size_t slot_off, size_t total_cap, const float2 *rope,
                       QA *qout, int rot_out) {
-    __shared__ float q[256], ss[256], sc[32];
+    enum { G = 8 }; // groups of 32 positions
+    __shared__ __align__(16) float q[256], sc[256], sv[256];
+    __shared__ float al[G], gm[G];
     __shared__ QShared QS;
-    int hq = blockIdx.x, m = blockIdx.y, i = threadIdx.x, hk = hq >> 3, L = pos + 1;
+    const int hq = blockIdx.x, m = blockIdx.y, i = threadIdx.x, hk = hq >> 3, L = pos + 1;
     const float *qr = qg + ((size_t)m * 16 + hq) * 512;
     float v = qr[i];
-    ss[i] = v * v;
+    sc[i] = v * v;
     __syncthreads();
-    for (int l = 128; l; l >>= 1) { if (i < l) ss[i] += ss[i + l]; __syncthreads(); }
-    q[i] = v = v / sqrtf(ss[0] / 256.f + 1e-6f) * (1.f + qn[i]);
+    for (int l = 128; l; l >>= 1) { if (i < l) sc[i] += sc[i + l]; __syncthreads(); }
+    q[i] = v = v / sqrtf(sc[0] / 256.f + 1e-6f) * (1.f + qn[i]);
     __syncthreads();
     if (i < 64) {
         const float2 w = rope[pos * 32 + (i & 31)]; const float c = w.x, s = w.y;
@@ -889,41 +892,42 @@ DEV void attn_body_i8(const float *qg, const float *qn, const uint8_t *Kbuf, con
     const float *Ks_base = (const float *)(Kbuf + total_cap * 512) + slot_off * 2 + (size_t)hk;
     const float *Vs_base = (const float *)(Vbuf + total_cap * 512) + slot_off * 2 + (size_t)hk;
 
-    float mx = -1e30f, sum_e = 0.f, acc = 0.f;
-    int lane = i & 7, p0 = i >> 3;
-    float ql[32]; ld4(ql, q + lane * 32, 32);
-    for (int it = 0; it <= (L - 1) / 32; ++it) {
-        int pBase = 32 * it, p = pBase + p0, cnt = L - pBase < 32 ? L - pBase : 32;
-        float d = 0.f;
+    float mx = -1e30f, sum = 0.f, acc = 0.f; // mx and sum: thread 0 only
+    for (int pBase = 0; pBase < L; pBase += 256) {
+        const int p = pBase + i, cnt = L - pBase < 256 ? L - pBase : 256, groups = (cnt + 31) / 32;
+        float d = -__builtin_inff();
         if (p < L) {
-            float kv[32];
-            ld_i8_32(kv, Kq_base + (size_t)p * 512 + lane * 32, Ks_base[(size_t)p * 2]);
-            UNROLL for (int t = 0; t < 32; ++t) d += ql[t] * kv[t];
+            const float ks = Ks_base[(size_t)p * 2];
+            for (int lane = 0; lane < 8; ++lane) {
+                float kv[32], e = 0.f; ld_i8_32(kv, Kq_base + (size_t)p * 512 + lane * 32, ks);
+                const float4 *ql = (const float4 *)(q + lane * 32);
+                UNROLL for (int t = 0; t < 32; t += 4) { const float4 x = ql[t / 4]; e += x.x * kv[t]; e += x.y * kv[t + 1]; e += x.z * kv[t + 2]; e += x.w * kv[t + 3]; }
+                d = lane ? d + e : e;
+            }
+            d *= 1.f / 16.f;
         }
-        ss[i] = d;
+        sc[i] = d;
         __syncthreads();
-        if (lane == 0 && p0 < cnt) { for (int t = 1; t < 8; ++t) d += ss[i + t]; sc[p0] = d * (1.f / 16.f); }
+        if (i < G) { float x = -__builtin_inff(); for (int t = 0; t < 32; ++t) x = fmaxf(x, sc[i * 32 + t]); gm[i] = x; }
         __syncthreads();
-        float tmx = mx, my_sc = i < cnt ? sc[i] : 0.f;
-        for (int t = 0; t < cnt; ++t) tmx = fmaxf(tmx, sc[t]);
-        float alpha = mx > -1e29f ? expf(mx - tmx) : 0.f;
-        mx = tmx;
+        if (!i) for (int k = 0; k < groups; ++k) { const float old = mx; mx = fmaxf(mx, gm[k]); al[k] = old > -1e29f ? expf(old - mx) : 0.f; gm[k] = mx; }
         __syncthreads();
-        if (i < cnt) sc[i] = expf(my_sc - mx);
+        if (p < L) { const float w = expf(d - gm[i / 32]); sc[i] = w; sv[i] = w * Vs_base[(size_t)p * 2]; } else sc[i] = 0.f;
         __syncthreads();
-        if (i < cnt) ss[i] = sc[i] * Vs_base[(size_t)(pBase + i) * 2];
-        __syncthreads();
-        acc *= alpha; sum_e *= alpha;
-        float te = 0.f;
+        if (i < G) { float te = 0.f; for (int t = 0; t < 32; ++t) te += sc[i * 32 + t]; gm[i] = te; }
         const signed char *vp = Vq_base + (size_t)pBase * 512 + i;
-        for (int t = 0; t < cnt; ++t) {
-            te += sc[t];
-            acc += ss[t] * (float)vp[(size_t)t * 512];
+        for (int g = 0; g < groups; ++g) {
+            acc *= al[g];
+            const int n = cnt - 32 * g < 32 ? cnt - 32 * g : 32;
+            for (int t = 0; t < n; ++t) acc += sv[32 * g + t] * (float)vp[(size_t)(32 * g + t) * 512];
         }
-        sum_e += te;
+        __syncthreads();
+        if (!i) for (int k = 0; k < groups; ++k) sum = sum * al[k] + gm[k];
         __syncthreads();
     }
-    float fv = acc * (1.f / sum_e) * sigm(qr[256 + i]);
+    if (!i) gm[0] = sum;
+    __syncthreads();
+    float fv = acc * (1.f / gm[0]) * sigm(qr[256 + i]);
     if (qout) {
         q[i] = fv;
         __syncthreads();
@@ -949,8 +953,8 @@ __global__ void k_attn_par_i8(const float *qg, const float *qn, const uint8_t *K
     attn_body_i8(qg, qn, Kbuf, Vbuf, out, w0->s.pos, (size_t)w0->slot * (size_t)maxpos, (size_t)nslots * (size_t)maxpos, rope, qout, rot_out);
 }
 
-// k_attn_i8 for prompt chunks: one block per (key head with its 8 query heads, token), so that one read of the keys and values serves 8 queries,
-// and 256 positions between two rounds of waiting instead of 32. Every sum keeps k_attn_i8's order, so the results are the same bits.
+// k_attn_i8 for prompt chunks: one block per (key head with its 8 query heads, token), so that one read of the keys and values serves 8 queries.
+// Every sum keeps k_attn_i8's order, so the results are the same bits. With few tokens k_attn_i8 is faster, because it keeps more blocks busy.
 __global__ void k_attnw_i8(const float *qg, const float *qn, const uint8_t *Kbuf, const uint8_t *Vbuf,
                            float *out, const Step *st, const float2 *rope, int maxpos) {
     enum { N = 8, G = 8 }; // queries; groups of 32 positions between two waits; the running maximum is taken group by group, as in k_attn_i8

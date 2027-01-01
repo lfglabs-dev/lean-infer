@@ -1,4 +1,4 @@
-/* k_attnw (prompt chunks, four query heads per block) against k_attn on a GPU: every output must have the same bits. No model. */
+/* The attention kernels of prompt chunks (k_attnw, k_attnw_i8) against the usual ones (k_attn, k_attn_i8) on a GPU: every output must have the same bits. No model. */
 #include "../cuda/resident.h"
 #include <math.h>
 #include <time.h>
@@ -37,7 +37,7 @@ int main(void) {
         }
     }
     { /* 8-bit keys and values: k_attnw_i8 against k_attn_i8, with noise behind the last position */
-        const int mp = 40000; static const int at[] = { 0, 1, 23, 31, 32, 127, 250, 1500, 8192, 32001 }, wide[] = { 9, 17, 100, 127, RCHUNK }; float *rp = malloc(((size_t)mp + 64) * 256); CHECK(rp);
+        const int mp = 40000; static const int at[] = { 0, 1, 23, 31, 32, 127, 250, 1500, 8192, 32001 }, wide[] = { 1, 8, 9, 17, 100, 127, RCHUNK }; float *rp = malloc(((size_t)mp + 64) * 256); CHECK(rp);
         for (int p = 0; p < mp + 64; ++p) for (int k = 0; k < 32; ++k) { const double t = p / pow(1e6, k / 32.); rp[64 * p + 2 * k] = (float)cos(t); rp[64 * p + 2 * k + 1] = (float)sin(t); }
         Dev ro = r_new(r, ((size_t)mp + 64) * 256); CHECK(!r->err[0]); DO(cuMemcpyHtoD_v2(ro, rp, ((size_t)mp + 64) * 256)); free(rp);
         for (int round = 0; round < 3; ++round) {
@@ -45,7 +45,7 @@ int main(void) {
             for (int z = 0; z < 2; ++z) { for (size_t x = 0; x < (size_t)mp * 512; ++x) u[x] = (uint8_t)(int8_t)(127 * rnd()); float *f = (float *)(u + (size_t)mp * 512); for (int x = 0; x < 2 * mp; ++x) f[x] = (z ? 3 : sharp[round]) * (1.1f + rnd()) / 127;
                 c[z] = r_new(r, by); CHECK(!r->err[0]); DO(cuMemcpyHtoD_v2(c[z], u, by)); }
             free(u);
-            for (int i = 0; i < 10; ++i) for (int j = 0; j < 5; ++j) {
+            for (int i = 0; i < 10; ++i) for (int j = 0; j < 7; ++j) {
                 int M = wide[j], off = 0, m = mp, rot = 0; RStep h = { at[i], 0, 0 }; Dev none = 0; double t[2]; DO(cuMemcpyHtoD_v2(st, &h, sizeof h));
                 for (int k = 0; k < 2; ++k) {
                     DO(cuMemsetD8_v2(out, 0xff, 4 * N)); DO(cuStreamSynchronize(r->s)); t[k] = now();
@@ -54,7 +54,7 @@ int main(void) {
                     }
                 ++cases; if (memcmp(a, b, 4 * N)) { ++wrong; printf("8 bits, position %d, %d tokens: outputs differ\n", at[i], M); }
                 for (size_t x = 0; x < (size_t)M * 4096; ++x) CHECK(isfinite(a[x]));
-                if (round == 1 && j == 4 && i > 6) printf("8 bits, position %5d, %d tokens: %.2f -> %.2f ms\n", at[i], M, t[0], t[1]);
+                if (round == 1 && j == 6 && i > 6) printf("8 bits, position %5d, %d tokens: %.2f -> %.2f ms\n", at[i], M, t[0], t[1]);
             }
         }
     }
