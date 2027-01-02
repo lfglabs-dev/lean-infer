@@ -50,7 +50,6 @@ enum {
     X(gdp_conv_prefill,   "k_m5_gdp_conv_prefill") \
     X(gdp_conv_state,     "k_m5_gdp_conv_state") \
     X(gdp_recurrence,     "k_m5_gdp_recurrence") \
-    X(gdp_prep_prefill,   "k_m5_gdp_prep_prefill") \
     X(gdp_rec_prefill,    "k_m5_gdp_rec_prefill") \
     X(gdp_gate_q,         "k_m5_gdp_gate_q") \
     X(dsa_cache_write,    "k_m5_dsa_cache_write") \
@@ -153,10 +152,10 @@ typedef struct {
     Dev d_tokens;                 // I32[M5_CHUNK]
     Dev d_pos;                    // M5SlotPosH[M5_CHUNK]
     Dev d_alpha;                  // F32[M5_CHUNK], steering strength of each row
-    Dev d_streams;                // F32[M5_CHUNK, 3, 3072]
+    Dev d_streams;                // BF16[M5_CHUNK, 3, 3072]
     Dev d_norm1_f, d_norm1_q, d_norm1_s; // [M5_CHUNK, 3072]
     Dev d_norm2_f, d_norm2_q, d_norm2_s; // [M5_CHUNK, 3072] (shortcut MoE input)
-    Dev d_qkvg;                   // F32[M5_CHUNK, 18432]
+    Dev d_qkvg;                   // F32[M5_CHUNK, 18432]; BF16 in the same memory while a prompt of more than 16 tokens runs the decay product
     Dev d_gdp_db;                 // F32[M5_CHUNK, 96]
     Dev d_gdp_conv_out;           // F32[M5_CHUNK, 16896]
     Dev d_mix_q, d_mix_s;         // E4M3[M5_CHUNK, 4096], UE8M0[M5_CHUNK, 128]
@@ -267,17 +266,18 @@ static inline void m5_launch(LinferMistral5 *r, void *stream, int kid, unsigned 
 #define M5FL(x) &(float){(x)}
 #define M5GO(st, k, gx, gy, th, ...) m5_launch(r, (st), M5K_##k, (unsigned)(gx), (unsigned)(gy), (unsigned)(th), (void *[]){ __VA_ARGS__ })
 
-static inline void m5_linear_mxfp8(LinferMistral5 *r, void *st, Dev w, Dev ws, Dev xq, Dev xs, Dev y, int N, int K, int M) {
+// `half`: the result is stored as BF16 instead of 32-bit numbers that are rounded to BF16; only the kernels for more than 16 rows can
+static inline void m5_linear_mxfp8(LinferMistral5 *r, void *st, Dev w, Dev ws, Dev xq, Dev xs, Dev y, int N, int K, int M, int half) {
     if (M <= 4) {
         M5GO(st, gemv_mxfp8, (N + 31) / 32, 1, 256, M5A(w), M5A(ws), M5A(xq), M5A(xs), M5A(y), M5I(N), M5I(K), M5I(M));
     } else {
-        M5GO(st, gemm_mxfp8_tc, (N + 63) / 64, (M + 63) / 64, 256, M5A(w), M5A(ws), M5A(xq), M5A(xs), M5A(y), M5I(N), M5I(K), M5I(M));
+        M5GO(st, gemm_mxfp8_tc, (N + 63) / 64, (M + 63) / 64, 256, M5A(w), M5A(ws), M5A(xq), M5A(xs), M5A(y), M5I(N), M5I(K), M5I(M), M5I(half));
     }
 }
 
-static inline void m5_linear_mxfp(LinferMistral5 *r, void *st, int is_fp4, Dev w, Dev ws, Dev xq, Dev xs, Dev y, int N, int K, int M) {
+static inline void m5_linear_mxfp(LinferMistral5 *r, void *st, int is_fp4, Dev w, Dev ws, Dev xq, Dev xs, Dev y, int N, int K, int M, int half) {
     if (!is_fp4) {
-        m5_linear_mxfp8(r, st, w, ws, xq, xs, y, N, K, M);
+        m5_linear_mxfp8(r, st, w, ws, xq, xs, y, N, K, M, half);
     } else if (M == 1) {
         M5GO(st, gemv_mxfp4, (N + 31) / 32, 1, 256, M5A(w), M5A(ws), M5A(xq), M5A(xs), M5A(y), M5I(N), M5I(K), M5I(M));
     } else if (M <= 8) {
@@ -286,7 +286,7 @@ static inline void m5_linear_mxfp(LinferMistral5 *r, void *st, int is_fp4, Dev w
     } else if (M <= 16) {
         M5GO(st, gemm_mxfp4_m16, (N + 63) / 64, 1, 128, M5A(w), M5A(ws), M5A(xq), M5A(xs), M5A(y), M5I(N), M5I(K), M5I(M));
     } else {
-        M5GO(st, gemm_mxfp4_tc, (N + 127) / 128, (M + 127) / 128, 256, M5A(w), M5A(ws), M5A(xq), M5A(xs), M5A(y), M5I(N), M5I(K), M5I(M));
+        M5GO(st, gemm_mxfp4_tc, (N + 127) / 128, (M + 127) / 128, 256, M5A(w), M5A(ws), M5A(xq), M5A(xs), M5A(y), M5I(N), M5I(K), M5I(M), M5I(half));
     }
 }
 
@@ -430,12 +430,12 @@ static inline void m5_run_dsa(LinferMistral5 *r, void *st, const Lmn5BlockOffset
                               Dev kv_fp8, Dev kv_s, Dev kv_bf16, Dev ik_fp8, Dev ik_s,
                               int is_fp8_kv, int max_seq_hint, int M, int cache_only) {
     Dev B = r->G, zero = 0;
-    m5_linear_mxfp8(r, st, B + bo->mix_qkv_w, B + bo->mix_qkv_s, norm_q, norm_s, r->d_qkvg, 4608, LMN5_HIDDEN, M);
+    m5_linear_mxfp8(r, st, B + bo->mix_qkv_w, B + bo->mix_qkv_s, norm_q, norm_s, r->d_qkvg, 4608, LMN5_HIDDEN, M, 0);
 
     M5GO(st, layernorm_q, M, 1, 256,
          M5A(norm_f), M5A(B + bo->dsa_q_norm_w), M5A(B + bo->dsa_q_norm_b),
          M5A(zero), M5A(r->d_ffn_q), M5A(r->d_ffn_s), M5I(LMN5_HIDDEN), M5FL(1e-6f), M5I(M));
-    m5_linear_mxfp8(r, st, B + bo->dsa_wqb_w, B + bo->dsa_wqb_s, r->d_ffn_q, r->d_ffn_s, r->d_dsa_iq, 512, LMN5_HIDDEN, M);
+    m5_linear_mxfp8(r, st, B + bo->dsa_wqb_w, B + bo->dsa_wqb_s, r->d_ffn_q, r->d_ffn_s, r->d_dsa_iq, 512, LMN5_HIDDEN, M, 0);
     m5_linear_bf16(r, st, B + bo->dsa_wkw_bf16, norm_f, r->d_dsa_ikw, 132, LMN5_HIDDEN, M, 0);
 
     M5GO(st, dsa_cache_write, M, 1, 128,
@@ -478,7 +478,7 @@ static inline void m5_run_dsa(LinferMistral5 *r, void *st, const Lmn5BlockOffset
              M5I(r->maxpos), M5I(is_fp8_kv), M5I(M));
     }
 
-    m5_linear_mxfp8(r, st, B + bo->mix_wo_w, B + bo->mix_wo_s, r->d_mix_q, r->d_mix_s, r->d_mix_out, LMN5_HIDDEN, 4096, M);
+    m5_linear_mxfp8(r, st, B + bo->mix_wo_w, B + bo->mix_wo_s, r->d_mix_q, r->d_mix_s, r->d_mix_out, LMN5_HIDDEN, 4096, M, 0);
 }
 
 // Forward pass through all 40 fused Wide-Residual trunk blocks!
@@ -522,20 +522,19 @@ static inline void m5_trunk_forward(LinferMistral5 *r, int M, int seq_mode, int 
 
         // Mixer (GDP or DSA) on main stream r->s
         if (mkind == LMN5_MIXER_GDP) {
+            const int half = seq_mode && M > 16 && !save_snaps; // the products for fewer rows write 32-bit numbers
             int gi = r->gdp_idx[bi];
             m5_linear_mxfp(r, r->s, mix_fp4, B + bo->mix_qkv_w, B + bo->mix_qkv_s,
-                           r->d_norm1_q, r->d_norm1_s, r->d_qkvg, 18432, LMN5_HIDDEN, M);
+                           r->d_norm1_q, r->d_norm1_s, r->d_qkvg, 18432, LMN5_HIDDEN, M, half);
             m5_linear_bf16(r, r->s, B + bo->gdp_decay_beta, r->d_norm1_f, r->d_gdp_db, 96, LMN5_HIDDEN, M, 0);
 
             if (seq_mode && M > 8 && !save_snaps) {
-                M5GO(r->s, gdp_conv_prefill, (16896 + 255) / 256, M, 256,
+                M5GO(r->s, gdp_conv_prefill, 24, M, 192,
                      M5A(r->d_qkvg), M5A(B + bo->gdp_conv1d), M5A(r->gdp_conv[gi]),
-                     M5A(r->d_pos), M5A(r->d_gdp_conv_out), M5I(M));
+                     M5A(r->d_pos), M5A(r->d_gdp_conv_out), M5A(r->d_gdp_db),
+                     M5A(B + bo->gdp_a_log), M5A(B + bo->gdp_dt_bias), M5I(M), M5I(half));
                 M5GO(r->s, gdp_conv_state, (16896 + 255) / 256, 1, 256,
-                     M5A(r->d_qkvg), M5A(r->gdp_conv[gi]), M5A(r->d_pos), M5I(M));
-                M5GO(r->s, gdp_prep_prefill, 24, M, 128,
-                     M5A(r->d_gdp_conv_out), M5A(r->d_gdp_db),
-                     M5A(B + bo->gdp_a_log), M5A(B + bo->gdp_dt_bias), M5I(M));
+                     M5A(r->d_qkvg), M5A(r->gdp_conv[gi]), M5A(r->d_pos), M5I(M), M5I(half));
                 M5GO(r->s, gdp_rec_prefill, 24, 4, 128,
                      M5A(r->d_gdp_conv_out), M5A(r->d_gdp_db),
                      M5A(B + bo->gdp_a_log), M5A(B + bo->gdp_dt_bias),
@@ -543,7 +542,7 @@ static inline void m5_trunk_forward(LinferMistral5 *r, int M, int seq_mode, int 
                      M5A(r->d_mix_out), M5I(M));
                 M5GO(r->s, gdp_gate_q, M, 6, 256,
                      M5A(r->d_mix_out), M5A(r->d_qkvg), M5A(B + bo->gdp_o_norm),
-                     M5A(r->d_mix_q), M5A(r->d_mix_s), M5I(M));
+                     M5A(r->d_mix_q), M5A(r->d_mix_s), M5I(M), M5I(half));
             } else {
                 Dev snap_c = save_snaps ? r->gdp_snap_conv[gi] : 0;
                 Dev snap_s = save_snaps ? r->gdp_snap_ssm[gi]  : 0;
@@ -558,7 +557,7 @@ static inline void m5_trunk_forward(LinferMistral5 *r, int M, int seq_mode, int 
             }
 
             m5_linear_mxfp(r, r->s, mix_fp4, B + bo->mix_wo_w, B + bo->mix_wo_s,
-                           r->d_mix_q, r->d_mix_s, r->d_mix_out, LMN5_HIDDEN, 1536, M);
+                           r->d_mix_q, r->d_mix_s, r->d_mix_out, LMN5_HIDDEN, 1536, M, M > 16);
         } else {
             int di = r->dsa_idx[bi];
             m5_run_dsa(r, r->s, bo, r->d_norm1_f, r->d_norm1_q, r->d_norm1_s,
@@ -588,7 +587,7 @@ static inline void m5_trunk_forward(LinferMistral5 *r, int M, int seq_mode, int 
                  M5A(u_attn), M5A(r->d_alpha),
                  M5A(rl1), M5A(nw1), M5A(of1), M5A(oq1), M5A(os1),
                  M5A(rl2), M5A(nw2), M5A(r->d_norm2_f), M5A(zero), M5A(zero),
-                 M5I(1), M5I(M));
+                 M5I(mkind == LMN5_MIXER_GDP && M > 16 ? 3 : 1), M5I(M));
         } else {
             // Write attention update + read FFN norm into MXFP8 (d_norm1_q/s)
             M5GO(r->s, wide_write_read, M, 1, 256,
@@ -598,15 +597,15 @@ static inline void m5_trunk_forward(LinferMistral5 *r, int M, int seq_mode, int 
                  M5A(B + bo->ffn_read_logit), M5A(B + bo->ffn_norm),
                  M5A(zero), M5A(r->d_norm1_q), M5A(r->d_norm1_s),
                  M5A(zero), M5A(zero), M5A(zero), M5A(zero), M5A(zero),
-                 M5I(1), M5I(M));
+                 M5I(mkind == LMN5_MIXER_GDP && M > 16 ? 3 : 1), M5I(M));
 
             int interm_d = (fkind == LMN5_FFN_DENSE) ? LMN5_DENSE_INTERM : LMN5_EXP_INTERM;
             m5_linear_mxfp(r, r->s, ffn_fp4, B + bo->ffn_w1_w, B + bo->ffn_w1_s,
-                           r->d_norm1_q, r->d_norm1_s, r->d_ffn_mid, interm_d, LMN5_HIDDEN, M);
+                           r->d_norm1_q, r->d_norm1_s, r->d_ffn_mid, interm_d, LMN5_HIDDEN, M, M > 16);
             M5GO(r->s, clamped_relu2_q, M, (interm_d / 32 + 7) / 8, 256,
-                 M5A(r->d_ffn_mid), M5A(r->d_ffn_q), M5A(r->d_ffn_s), M5I(interm_d), M5I(M));
+                 M5A(r->d_ffn_mid), M5A(r->d_ffn_q), M5A(r->d_ffn_s), M5I(interm_d), M5I(M), M5I(M > 16));
             m5_linear_mxfp(r, r->s, ffn_fp4, B + bo->ffn_w2_w, B + bo->ffn_w2_s,
-                           r->d_ffn_q, r->d_ffn_s, r->d_shared_out, LMN5_HIDDEN, interm_d, M);
+                           r->d_ffn_q, r->d_ffn_s, r->d_shared_out, LMN5_HIDDEN, interm_d, M, M > 16);
 
             Dev extra_up = 0;
             if (is_moe) {
@@ -635,7 +634,7 @@ static inline void m5_trunk_forward(LinferMistral5 *r, int M, int seq_mode, int 
                  M5A(u_ffn), M5A(r->d_alpha),
                  M5A(rl1), M5A(nw1), M5A(of1), M5A(oq1), M5A(os1),
                  M5A(rl2), M5A(nw2), M5A(r->d_norm2_f), M5A(zero), M5A(zero),
-                 M5I(1), M5I(M));
+                 M5I(M > 16 ? 3 : 1), M5I(M));
         }
     }
 
@@ -663,7 +662,7 @@ static inline void m5_trunk_forward(LinferMistral5 *r, int M, int seq_mode, int 
              M5A(pval), M5A(pidx), M5A(r->d_best_tok), M5I(hm));
     } else {
         m5_linear_mxfp8(r, r->s, B + r->hdr.off_lm_head_w, B + r->hdr.off_lm_head_s,
-                        hq, hs, r->d_logits, LMN5_VOCAB, LMN5_HIDDEN, hm);
+                        hq, hs, r->d_logits, LMN5_VOCAB, LMN5_HIDDEN, hm, 0);
         M5GO(r->s, argmax_full, hm, 1, 256,
              M5A(r->d_logits), M5A(r->d_best_tok), M5I(LMN5_VOCAB), M5I(hm));
     }
@@ -683,7 +682,7 @@ static inline void m5_mtp_forward(LinferMistral5 *r, Dev target_h, int M, int ma
 
     // x = mtp_linear([e || h]) -> d_mtp_h
     m5_linear_mxfp8(r, r->s, B + mo->linear_w, B + mo->linear_s,
-                    r->d_mtp_in_q, r->d_mtp_in_s, r->d_mtp_h, LMN5_HIDDEN, 6144, M);
+                    r->d_mtp_in_q, r->d_mtp_in_s, r->d_mtp_h, LMN5_HIDDEN, 6144, M, 0);
 
     // attention_norm(d_mtp_h) -> d_norm1_{f,q,s}
     M5GO(r->s, rmsnorm_q, M, 1, 256,
@@ -716,11 +715,11 @@ static inline void m5_mtp_forward(LinferMistral5 *r, Dev target_h, int M, int ma
     // Shared expert on r->s
     int mtp_ffn_fp4 = (bo->ffn_kind & LMN5_FLAG_MXFP4) != 0;
     m5_linear_mxfp(r, r->s, mtp_ffn_fp4, B + bo->ffn_w1_w, B + bo->ffn_w1_s,
-                   r->d_norm1_q, r->d_norm1_s, r->d_ffn_mid, LMN5_EXP_INTERM, LMN5_HIDDEN, M);
+                   r->d_norm1_q, r->d_norm1_s, r->d_ffn_mid, LMN5_EXP_INTERM, LMN5_HIDDEN, M, 0);
     M5GO(r->s, clamped_relu2_q, M, (LMN5_EXP_INTERM / 32 + 7) / 8, 256,
-         M5A(r->d_ffn_mid), M5A(r->d_ffn_q), M5A(r->d_ffn_s), M5I(LMN5_EXP_INTERM), M5I(M));
+         M5A(r->d_ffn_mid), M5A(r->d_ffn_q), M5A(r->d_ffn_s), M5I(LMN5_EXP_INTERM), M5I(M), M5I(0));
     m5_linear_mxfp(r, r->s, mtp_ffn_fp4, B + bo->ffn_w2_w, B + bo->ffn_w2_s,
-                   r->d_ffn_q, r->d_ffn_s, r->d_shared_out, LMN5_HIDDEN, LMN5_EXP_INTERM, M);
+                   r->d_ffn_q, r->d_ffn_s, r->d_shared_out, LMN5_HIDDEN, LMN5_EXP_INTERM, M, 0);
 
     if (overlap) {
         M5C(cuEventRecord(r->ev_join, r->s_moe));
@@ -965,7 +964,7 @@ static inline int linfer_m5_open(LinferMistral5 **out, const char *model_path) {
     r->d_tokens      = m5_alloc(r, M5_CHUNK * 4);
     r->d_pos         = m5_alloc(r, M5_CHUNK * sizeof(M5SlotPosH));
     r->d_alpha       = m5_alloc(r, (size_t)M5_CHUNK * 4);
-    r->d_streams     = m5_alloc(r, (size_t)M5_CHUNK * 3 * LMN5_HIDDEN * 4);
+    r->d_streams     = m5_alloc(r, (size_t)M5_CHUNK * 3 * LMN5_HIDDEN * 2);
     r->d_norm1_f     = m5_alloc(r, (size_t)M5_CHUNK * LMN5_HIDDEN * 4);
     r->d_norm1_q     = m5_alloc(r, (size_t)M5_CHUNK * LMN5_HIDDEN);
     r->d_norm1_s     = m5_alloc(r, (size_t)M5_CHUNK * (LMN5_HIDDEN / 32));
@@ -1566,7 +1565,7 @@ static inline void m5_scores(LinferMistral5 *r, int M) {
     if (r->err[0]) return;
     r->h_logits = (float *)h;
     m5_linear_mxfp8(r, r->s, r->G + r->hdr.off_lm_head_w, r->G + r->hdr.off_lm_head_s,
-                    r->d_final_q, r->d_final_s, r->d_logits, LMN5_VOCAB, LMN5_HIDDEN, M);
+                    r->d_final_q, r->d_final_s, r->d_logits, LMN5_VOCAB, LMN5_HIDDEN, M, 0);
     M5C(cuMemcpyDtoHAsync_v2(h, r->d_logits, (size_t)M * LMN5_VOCAB * 4, r->s));
 }
 

@@ -318,7 +318,7 @@ addressing. PTX compilation alone leaves GPU execution and parity unverified.
 ## Optional Linux CUDA driver adapter
 
 `cuda/driver.h`, 239 lines, fnv1a64=0x840bcce2ec4f7702
-`cuda/embed.py`, 90 lines, fnv1a64=0x284db487b9d319e3
+`cuda/embed.py`, 90 lines, fnv1a64=0xae8238cfffe03d71
 `tests/cuda_driver.c`, 207 lines, fnv1a64=0x55342fb95f3f9520
 
 The driver adapter is excluded unless `LINFER_ENABLE_CUDA` is defined. The
@@ -353,8 +353,8 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `cuda/resident.cu`, 1890 lines, fnv1a64=0x5ff5e7429871d03d
 `cuda/resident.h`, 1428 lines, fnv1a64=0xab5d3289c765f463
 `cuda/mistral5_format.h`, 151 lines, fnv1a64=0x07fbe52d53e664a3
-`cuda/mistral5_cuda.cu`, 3430 lines, fnv1a64=0x9b2e541d15da3aab
-`cuda/mistral5_cuda.h`, 1937 lines, fnv1a64=0xe1e8e747e696f418
+`cuda/mistral5_cuda.cu`, 3451 lines, fnv1a64=0x9619968d72317206
+`cuda/mistral5_cuda.h`, 1936 lines, fnv1a64=0xcfbad21b20469cf7
 `cuda/cohere_asr.cu`, 1015 lines, fnv1a64=0x1f99f0b0dba37733
 `cuda/cohere_asr.h`, 2035 lines, fnv1a64=0x493aedcd16d7d45c
 `cuda/qwen35_ocr.cu`, 1616 lines, fnv1a64=0xf5897f5465f4192e
@@ -367,8 +367,8 @@ See [routed CUDA projections](SPEC_CARDS/CUDA_MOE.md) for proof scope.
 `tests/cuda_attention.c`, 109 lines, fnv1a64=0xddc684feac9bcc7e
 `tests/cuda_experts.c`, 101 lines, fnv1a64=0xcf7d35bb40ab8282
 `tests/cuda_parallel.c`, 83 lines, fnv1a64=0x02329b88ba79db48
-`tests/cuda_mistral5.c`, 549 lines, fnv1a64=0xc6bd2dd1a32a6d99
-`scripts/eval/steer_record.c`, 91 lines, fnv1a64=0x695e027df9757d2e
+`tests/cuda_mistral5.c`, 623 lines, fnv1a64=0x3ffde39aa2b526a0
+`scripts/eval/steer_record.c`, 96 lines, fnv1a64=0x9e80221b2ae9f2c6
 `scripts/eval/steer_cost.c`, 79 lines, fnv1a64=0x9989d01d59a856d2
 `scripts/eval/step_bytes.c`, 123 lines, fnv1a64=0x9d7c6a108bac47f0
 

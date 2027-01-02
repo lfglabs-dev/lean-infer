@@ -121,6 +121,13 @@ static void between(void *arg) { (void)arg; const int M = rows; step(1, (int[]){
 static int wait_idle(void *s) { idle = 1; return settle(s); }
 static float at(Dev a, int write) { return (float)((a / 4 + (Dev)write * 7919) % 1000003); }
 static int download(void *to, Dev from, size_t n) { CHECK(idle); for (size_t i = 0; i < n / 4; ++i) ((float *)to)[i] = at(from + i * 4, sr.seen); return broken; }
+/* number `i` of an update whose last row is `row`: 32 bits, or BF16 where the engine stores it so */
+static float update(Dev a, Dev row, int i, int write, int half) {
+    if (!half) return at(a + row * LMN5_HIDDEN * 4 + i * 4, write);
+    float f = at(a + row * LMN5_HIDDEN * 2 + i / 2 * 4, write); uint32_t u; memcpy(&u, &f, 4);
+    u = (i & 1 ? u >> 16 : u & 0xffff) << 16; memcpy(&f, &u, 4); return f;
+}
+static int equal(float a, float b) { return a == b || (isnan(a) && isnan(b)); } /* half of a made-up number may be NaN */
 static void recorder(const int32_t *prompt) {
     int32_t t[4];
     CHECK(sr_line("5 6 7\n", t, 4) == 3 && t[2] == 7 && sr_line("\n", t, 4) == 0 && sr_line("1 2 3 4 5", t, 4) == -1);
@@ -128,20 +135,21 @@ static void recorder(const int32_t *prompt) {
     CHECK(sr_line("-0", t, 4) == -1 && sr_line("+5", t, 4) == -1 && sr_line("\t5", t, 4) == -1 && sr_line("99999999999999999999", t, 4) == -1);
     r->cuMemcpyDtoH_v2 = download; r->cuStreamSynchronize = wait_idle; r->hdr.off_refusal_dirs = 1 << 20;
     r->d_mix_out = 3ull << 41; r->d_shared_out = 5ull << 41; r->d_routed_out = 7ull << 41;
+    for (int b = 0; b < LMN5_NUM_BLOCKS; ++b) r->blks[b].mixer_kind = b % 4 == 3 ? LMN5_MIXER_DSA : LMN5_MIXER_GDP;
     for (int b = 0; b < LMN5_NUM_BLOCKS; ++b) r->blks[b].ffn_kind = b % 3 == 0 ? LMN5_FFN_NONE : b % 3 == 1 ? LMN5_FFN_DENSE : LMN5_FFN_LATENT_MOE;
     r->kept_cap = 1 << 30;
     for (int k = 0; k < 2; ++k) {
-        const int n = k ? M5_CHUNK + 5 : 9; const Dev last = (k ? M5_SHORT : 8) * LMN5_HIDDEN * 4ull; /* no short piece at the end */
+        const int n = k ? M5_CHUNK + 5 : 9; const Dev row = k ? M5_SHORT : 8, last = row * LMN5_HIDDEN * 4; /* no short piece at the end */
         __typeof__(r->cuLaunchKernel) before = r->cuLaunchKernel;
         expect(k ? M5_CHUNK : n, 0.f);
         if (k) r->cuLaunchKernel = any; /* chunks of two sizes */
         CHECK(!sr_record(r, prompt, n) && r->cuLaunchKernel != sr_launch);
         r->cuLaunchKernel = before;
         for (int b = 0, w = k * sr.seen / 2; b < LMN5_NUM_BLOCKS; ++b, ++w) { /* w: writes before this one, in both chunks */
-            for (int i = 0; i < LMN5_HIDDEN; ++i) CHECK(sr.out[b * 2][i] == at(r->d_mix_out + last + i * 4, w));
+            for (int i = 0; i < LMN5_HIDDEN; ++i) CHECK(equal(sr.out[b * 2][i], update(r->d_mix_out, row, i, w, row >= 16 && b % 4 != 3)));
             if (b % 3) ++w;
             for (int i = 0; i < LMN5_HIDDEN; ++i)
-                CHECK(sr.out[b * 2 + 1][i] == (b % 3 ? at(r->d_shared_out + last + i * 4, w) : 0.f) + (b % 3 == 2 ? at(r->d_routed_out + last + i * 4, w) : 0.f));
+                CHECK(equal(sr.out[b * 2 + 1][i], (b % 3 ? update(r->d_shared_out, row, i, w, row >= 16) : 0.f) + (b % 3 == 2 ? at(r->d_routed_out + last + i * 4, w) : 0.f)));
         }
     }
     CHECK(!r->kept_clock && !r->fresh); r->kept_cap = 0; /* it keeps and uses no kept states */
@@ -341,6 +349,7 @@ static uint64_t state = 88172645463325252ull;
 static float rnd(void) { state ^= state << 13; state ^= state >> 7; state ^= state << 17; return (float)((int)(state >> 40) - (1 << 23)) / (1 << 23); }
 static Dev room(size_t n) { Dev d = m5_alloc(r, n); CHECK(!r->err[0]); return d; }
 static Dev fill(size_t n) { float *h = malloc(n * 4); CHECK(h); for (size_t i = 0; i < n; ++i) h[i] = rnd(); Dev d = room(n * 4); CHECK(!r->cuMemcpyHtoD_v2(d, h, n * 4)); free(h); return d; }
+static Dev fill16(size_t n) { uint16_t *h = malloc(n * 2); CHECK(h); for (size_t i = 0; i < n; ++i) { const float f = rnd(); memcpy(h + i, (const char *)&f + 2, 2); } Dev d = room(n * 2); CHECK(!r->cuMemcpyHtoD_v2(d, h, n * 2)); free(h); return d; }
 static void unit(Dev d) { float h[LMN5_HIDDEN], s = 0; CHECK(!r->cuMemcpyDtoH_v2(h, d, sizeof h)); for (int i = 0; i < LMN5_HIDDEN; ++i) s += h[i] * h[i]; s = sqrtf(s); for (int i = 0; i < LMN5_HIDDEN; ++i) h[i] /= s; CHECK(!r->cuMemcpyHtoD_v2(d, h, sizeof h)); }
 
 #define P(x) &(Dev){ x }
@@ -415,7 +424,7 @@ static void product(void) {
     for (size_t i = 0; i < sizeof xs; ++i) xs[i] = (uint8_t)(118 + i * 3 % 13);
     Dev dw = room(sizeof w), dws = room(sizeof ws), dx = room(sizeof x), dxs = room(sizeof xs), da = room(sizeof a), db = room(sizeof b);
     CHECK(!r->cuMemcpyHtoD_v2(dw, w, sizeof w) && !r->cuMemcpyHtoD_v2(dws, ws, sizeof ws) && !r->cuMemcpyHtoD_v2(dx, x, sizeof x) && !r->cuMemcpyHtoD_v2(dxs, xs, sizeof xs));
-    RUN(gemm_mxfp4_tc, 256, (N + 127) / 128, (M + 127) / 128, P(dw), P(dws), P(dx), P(dxs), P(da), &(int32_t){ N }, &(int32_t){ K }, &(int32_t){ M });
+    RUN(gemm_mxfp4_tc, 256, (N + 127) / 128, (M + 127) / 128, P(dw), P(dws), P(dx), P(dxs), P(da), &(int32_t){ N }, &(int32_t){ K }, &(int32_t){ M }, &(int32_t){ 0 });
     for (int m = 0; m < M; m += 16) {
         const int n = M - m < 16 ? M - m : 16;
         RUN(gemm_mxfp4_m16, 128, (N + 63) / 64, 1, P(dw), P(dws), P(dx + (uint64_t)m * K), P(dxs + (uint64_t)m * K / 32), P(db + (uint64_t)m * N * 4), &(int32_t){ N }, &(int32_t){ K }, &(int32_t){ n });
@@ -423,6 +432,20 @@ static void product(void) {
     CHECK(!r->cuMemcpyDtoH_v2(a, da, sizeof a) && !r->cuMemcpyDtoH_v2(b, db, sizeof b) && !memcmp(a, b, sizeof a));
     int busy = 0; for (int i = 0; i < M * N; ++i) busy += a[i] != 0.f && isfinite(a[i]);
     CHECK(busy > M * N * 9 / 10);
+    /* stored as BF16: the same numbers, nothing past them; also for the 8-bit weights, here the same bytes read as such */
+    static uint8_t w8[N * K]; for (size_t i = 0; i < sizeof w8; ++i) w8[i] = (uint8_t)((i * 37 + i / 5) % 0x78 | (i % 3 ? 0 : 0x80));
+    Dev dw8 = room(sizeof w8); CHECK(!r->cuMemcpyHtoD_v2(dw8, w8, sizeof w8));
+    for (int eight = 0; eight < 2; ++eight) {
+        static uint32_t full[M * N]; static uint16_t half[M * N * 2]; int set = 0;
+        for (int h = 0; h < 2; ++h) {
+            memset(half, 0x55, sizeof half); CHECK(!r->cuMemcpyHtoD_v2(db, half, sizeof half));
+            if (eight) RUN(gemm_mxfp8_tc, 256, (N + 63) / 64, (M + 63) / 64, P(dw8), P(dws), P(dx), P(dxs), P(db), &(int32_t){ N }, &(int32_t){ K }, &(int32_t){ M }, &(int32_t){ h });
+            else RUN(gemm_mxfp4_tc, 256, (N + 127) / 128, (M + 127) / 128, P(dw), P(dws), P(dx), P(dxs), P(db), &(int32_t){ N }, &(int32_t){ K }, &(int32_t){ M }, &(int32_t){ h });
+            CHECK(!r->cuMemcpyDtoH_v2(h ? (void *)half : (void *)full, db, sizeof half));
+        }
+        for (int i = 0; i < M * N; ++i) { CHECK(full[i] == (uint32_t)half[i] << 16 && half[M * N + i] == 0x5555); set += half[i] != 0; }
+        CHECK(set > M * N * 9 / 10);
+    }
     for (int kind = 0; kind < 3; ++kind) for (int n = 1; n <= (kind == 2 ? 16 : 8); ++n) { // the kernels of a writing step, for every number of rows
         memset(b, 0x55, sizeof b); CHECK(!r->cuMemcpyHtoD_v2(db, b, sizeof b));
         if (kind == 2) RUN(gemm_mxfp4_m16, 128, (N + 63) / 64, 1, P(dw), P(dws), P(dx), P(dxs), P(db), &(int32_t){ N }, &(int32_t){ K }, &(int32_t){ n });
@@ -516,15 +539,56 @@ static void few(void) {
     }
 }
 
+/* the decay product's convolution for prompts: against the kernel of writing steps, for both forms of its input, from a state of its own */
+static float wide(uint16_t b) { const uint32_t u = (uint32_t)b << 16; float f; memcpy(&f, &u, 4); return f; }
+static uint16_t narrow(float f) { uint32_t u; memcpy(&u, &f, 4); return (uint16_t)(u >> 16); }
+static void convolution(void) {
+    enum { C = 16896, IN = 18432, M = 21, SLOT = 1, HEADS = 24 };
+    static uint16_t w[C * 4], st[2][(SLOT + 1) * C * 3], in16[M * IN]; static float in[M * IN], db[M * 96], a_log[HEADS], bias[HEADS], step[M * C], out[2][M * C], got[2][M * 96];
+    const M5SlotPosH pos[M] = { { .slot = SLOT } };
+    for (int i = 0; i < C * 4; ++i) w[i] = narrow(rnd());
+    for (int i = 0; i < (SLOT + 1) * C * 3; ++i) st[0][i] = narrow(rnd() * 3.f);
+    for (int i = 0; i < M * IN; ++i) { in16[i] = narrow(rnd() * 3.f); in[i] = wide(in16[i]); }
+    for (int i = 0; i < M * 96; ++i) db[i] = rnd() * 2.f;
+    for (int i = 0; i < HEADS; ++i) { a_log[i] = rnd(); bias[i] = rnd(); }
+    Dev dw = room(sizeof w), ds = room(sizeof st[0]), di = room(sizeof in), dd = room(sizeof db), da = room(sizeof a_log), dt = room(sizeof bias), dp = room(sizeof pos), dy = room(sizeof step), none = 0;
+    CHECK(!r->cuMemcpyHtoD_v2(dw, w, sizeof w) && !r->cuMemcpyHtoD_v2(da, a_log, sizeof a_log) && !r->cuMemcpyHtoD_v2(dt, bias, sizeof bias) && !r->cuMemcpyHtoD_v2(dp, pos, sizeof pos));
+    CHECK(!r->cuMemcpyHtoD_v2(ds, st[0], sizeof st[0]) && !r->cuMemcpyHtoD_v2(di, in, sizeof in));
+    RUN(gdp_conv, 256, (C + 255) / 256, 1, P(di), P(dw), P(ds), &none, P(dp), P(dy), &(int32_t){ M }, &(int32_t){ 1 });
+    CHECK(!r->cuMemcpyDtoH_v2(step, dy, sizeof step) && !r->cuMemcpyDtoH_v2(st[1], ds, sizeof st[1]));
+    for (int half = 0; half < 2; ++half) {
+        static uint16_t left[(SLOT + 1) * C * 3];
+        CHECK(!r->cuMemcpyHtoD_v2(ds, st[0], sizeof st[0]) && !r->cuMemcpyHtoD_v2(dd, db, sizeof db) && !(half ? r->cuMemcpyHtoD_v2(di, in16, sizeof in16) : r->cuMemcpyHtoD_v2(di, in, sizeof in)));
+        RUN(gdp_conv_prefill, 192, HEADS, M, P(di), P(dw), P(ds), P(dp), P(dy), P(dd), P(da), P(dt), &(int32_t){ M }, &(int32_t){ half });
+        RUN(gdp_conv_state, 256, (C + 255) / 256, 1, P(di), P(ds), P(dp), &(int32_t){ M }, &(int32_t){ half });
+        CHECK(!r->cuMemcpyDtoH_v2(out[half], dy, sizeof out[half]) && !r->cuMemcpyDtoH_v2(got[half], dd, sizeof got[half]) && !r->cuMemcpyDtoH_v2(left, ds, sizeof left));
+        CHECK(!memcmp(left, st[1], sizeof left)); /* the same last three tokens, and the other chat untouched */
+    }
+    CHECK(!memcmp(out[0], out[1], sizeof out[0]) && !memcmp(got[0], got[1], sizeof got[0]));
+    for (int t = 0; t < M; ++t) {
+        const float *s = step + t * C, *o = out[0] + t * C, *d = db + t * 96, *g = got[0] + t * 96;
+        CHECK(!memcmp(s + 12288, o + 12288, (C - 12288) * 4)); /* v is not scaled */
+        for (int v = 0; v < 96; ++v) { /* 24 q, 72 k */
+            double sq = 1e-6; for (int i = 0; i < 128; ++i) sq += (double)s[v * 128 + i] * s[v * 128 + i];
+            const double scale = (v < HEADS ? sqrt(1. / 128) : 1.) / sqrt(sq);
+            for (int i = 0; i < 128; ++i) CHECK(fabs(o[v * 128 + i] - s[v * 128 + i] * scale) <= 1e-6 * fabs(s[v * 128 + i] * scale));
+        }
+        for (int h = 0; h < HEADS; ++h) {
+            CHECK(fabs(g[h] - exp(-exp(a_log[h]) * log1p(exp((double)d[h] + bias[h])))) < 2e-6);
+            for (int k = 0; k < 3; ++k) CHECK(fabs(g[HEADS + h * 3 + k] - 1 / (1 + exp(-(double)d[HEADS + h * 3 + k]))) < 1e-6);
+        }
+    }
+}
+
 static int gpu(void) {
-    enum { H = LMN5_HIDDEN, ROWS = 24, S = 3 * H * 4, Q = H + H / 32 };
+    enum { H = LMN5_HIDDEN, ROWS = 24, S = 3 * H * 2, Q = H + H / 32 };
     int dev; r = calloc(1, sizeof *r); CHECK(r && (r->lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL)));
 #define X(name, args) CHECK(*(void **)&r->name = dlsym(r->lib, #name));
     RDRIVER(X)
 #undef X
     CHECK(!r->cuInit(0) && !r->cuDeviceGet(&dev, 0) && !r->cuCtxCreate_v2(&r->ctx, 0, dev) && !r->cuModuleLoadData(&r->mod, linfer_mistral5_ptx));
     CHECK(!r->cuModuleGetFunction(&r->k[M5K_wide_write_read], r->mod, "k_m5_wide_write_read") && !r->cuStreamCreate(&r->s, 0));
-    Dev base = fill(ROWS * 3 * H), up = fill(ROWS * H), extra = fill(ROWS * H), w = fill(3), ret = fill(3), rd = fill(3), nw = fill(H), u = fill(H), zero = 0;
+    Dev base = fill16(ROWS * 3 * H), up = fill(ROWS * H), extra = fill(ROWS * H), w = fill(3), ret = fill(3), rd = fill(3), nw = fill(H), u = fill(H), zero = 0;
     unit(u);
     float a[ROWS]; for (int m = 0; m < ROWS; ++m) a[m] = (float)(m % 3) / 2; /* 0, 0.5 and 1 side by side */
     Dev al = room(sizeof a), one = room(4), st[3], f[3], q[3]; CHECK(!r->cuMemcpyHtoD_v2(al, a, sizeof a));
@@ -541,7 +605,17 @@ static int gpu(void) {
         const int s = memcmp(h[0] + m * S, h[2] + m * S, S), o = memcmp(h[0] + ROWS * S + m * H * 4, h[2] + ROWS * S + m * H * 4, H * 4);
         CHECK(a[m] == 0.f ? !s && !o : s && o);
     }
-    shortlist(); sums(); product(); crowd(); few(); screen();
+    /* an update stored as BF16 is the same update */
+    static uint32_t wide_up[ROWS * H]; static uint16_t half_up[ROWS * H]; CHECK(!r->cuMemcpyDtoH_v2(wide_up, up, sizeof wide_up));
+    for (int i = 0; i < ROWS * H; ++i) { half_up[i] = (uint16_t)(wide_up[i] >> 16); wide_up[i] &= 0xffff0000u; }
+    Dev up16 = room(sizeof half_up); CHECK(!r->cuMemcpyHtoD_v2(up16, half_up, sizeof half_up) && !r->cuMemcpyHtoD_v2(up, wide_up, sizeof wide_up));
+    for (int i = 0; i < 2; ++i) {
+        CHECK(!r->cuMemcpyDtoDAsync_v2(st[i], base, ROWS * S, r->s));
+        RUN(wide_write_read, 256, ROWS, 1, P(st[i]), P(i ? up16 : up), P(extra), &w, &ret, P(u), P(al), &rd, &nw, P(f[i]), P(q[i]), P(q[i] + (uint64_t)ROWS * H), &zero, &zero, &zero, &zero, &zero, &(int32_t){ i ? 3 : 1 }, &(int32_t){ ROWS });
+        CHECK(!r->cuMemcpyDtoH_v2(h[i], st[i], ROWS * S) && !r->cuMemcpyDtoH_v2(h[i] + ROWS * S, f[i], ROWS * H * 4) && !r->cuMemcpyDtoH_v2(h[i] + ROWS * (S + H * 4), q[i], ROWS * Q));
+    }
+    CHECK(!memcmp(h[0], h[1], sizeof h[0]));
+    shortlist(); sums(); product(); convolution(); crowd(); few(); screen();
     puts("rows of mixed strength equal single rows, strength 0 equals no steering");
     return 0;
 }
