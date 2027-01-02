@@ -297,8 +297,8 @@ The [spec card](SPEC_CARDS/OP_PROFILE.md) describes the bounds and checks.
 
 [scripts/eval](scripts/eval) holds the parts of a paired comparison of models that must not be wrong. They contain no
 prompts and no model output. Formal proofs in this repository cover layouts, schedules and arithmetic, never the quality
-of a model's answers: that is only measured. First results: [Mistral 5 Nano, first trial](docs/MISTRAL5_FIRST_TRIAL.md)
-and the [held-out evaluation](docs/HELD_OUT_EVALUATION.md), of which only Qwen4 Heretic-v3 is finished.
+of a model's answers: that is only measured. Results: the [held-out evaluation](docs/HELD_OUT_EVALUATION.md) of Mistral 5 Nano,
+its steered variant, vLLM (unfinished) and Qwen4 Heretic-v3, and before it a small [first trial](docs/MISTRAL5_FIRST_TRIAL.md).
 
 - [stats.py](scripts/eval/stats.py): exact McNemar test, Wilson and paired bootstrap intervals, Holm correction, the
   smallest difference a sample can show, a split into calibration, validation and held-out sets that depends on the

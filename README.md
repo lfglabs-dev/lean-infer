@@ -31,7 +31,7 @@ Lowest and highest result of two (Qwen4) and three (Mistral) runs on one GB10 wi
 
 An optimized vLLM fork was faster on the same chip: 67 alone, 182 for eight, about 3,500 reading long prompts ([earlier results and their limits](docs/MISTRAL5_EARLIER_RESULTS.md)). These are example measurements, not guaranteed rates. Prompt mix and speculative acceptance affect throughput. On a cut-down pack, activation steering cost [below 1% of a step](SPEC_CARDS/MISTRAL5_NANO.md). See [benchmark guidance](BENCHMARKS.md).
 
-A later version, measured with [other prompts and longer answers](docs/MISTRAL5_FIRST_TRIAL.md), wrote 58 tok/s alone and 165-171 for eight, and read 2,048 tokens at about 2,440 tok/s. This small trial on validation questions, with refusals judged by another model, showed no benefit from steering and a warning sign: fewer harmful requests were declined. **The original remains the recommended variant.**
+A later version, measured with [other prompts and longer answers](docs/MISTRAL5_FIRST_TRIAL.md), wrote 58 tok/s alone and 165-171 for eight, and read 2,048 tokens at about 2,440 tok/s. In the [held-out evaluation](docs/HELD_OUT_EVALUATION.md), with refusals judged by other models, activation steering answered 9 points more harmless requests but declined 7 points fewer harmful ones. It failed the safety gate fixed beforehand. **The original remains the recommended variant.**
 
 ## Compiler and runtime architecture
 
