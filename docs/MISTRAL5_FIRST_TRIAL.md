@@ -11,7 +11,7 @@ Reading, starting and eight chats became faster than in [earlier measurements](M
 used other prompts and answers of 256 instead of up to 1,024 tokens, so the comparison is rough.
 
 This is a small trial on the *validation* part of the questions, meant to find large problems and to plan a larger one. It is not the
-held-out evaluation, which has not been run. The answers are private, so the totals cannot be checked from this repository; the
+[held-out evaluation](HELD_OUT_EVALUATION.md), which was run afterwards and replaces its conclusions on quality. The answers are private, so the totals cannot be checked from this repository; the
 tests can be repeated with [scripts/eval](../BENCHMARKS.md#model-quality-comparisons).
 
 ## Conditions

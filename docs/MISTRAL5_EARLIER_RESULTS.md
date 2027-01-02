@@ -1,6 +1,6 @@
 # Mistral 5 Nano: what the first evaluation showed, and what it did not
 
-The first evaluation ran on 2026-12-29, on one DGX Spark (GB10), before the tools in [scripts/eval](../scripts/eval) existed. Its prompts and answers are private and not in this repository, so nobody else can check these numbers. This page gives its totals as they stand in the saved result files, and corrects claims that the files do not support. **It is not evidence for choosing a model.** A larger evaluation is planned and has not been run.
+The first evaluation ran on 2026-12-29, on one DGX Spark (GB10), before the tools in [scripts/eval](../scripts/eval) existed. Its prompts and answers are private and not in this repository, so nobody else can check these numbers. This page gives its totals as they stand in the saved result files, and corrects claims that the files do not support. **It is not evidence for choosing a model.** For that, see the later [held-out evaluation](HELD_OUT_EVALUATION.md).
 
 ## Speed
 
