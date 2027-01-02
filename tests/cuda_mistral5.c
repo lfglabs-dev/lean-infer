@@ -502,6 +502,12 @@ static void product(void) {
             for (int c = 0; c < K; ++c) { const double v = (double)e4m3(w8[n * K + c]) * ue8(ws[(n * K + c) / 32]) * e4m3(x[m * K + c]) * ue8(xs[(m * K + c) / 32]); sum += v; size += fabs(v); }
             float f; memcpy(&f, full + m * N + n, 4); CHECK(fabs(f - sum) <= size * 1e-4 + fabs(sum) * 0.0040);
         }
+        if (eight) for (int few = 196; few > 0; few -= 65) { /* fewer weight rows than whole tiles of 64: the same numbers, nothing past them */
+            static uint32_t part[M * N]; memset(part, 0x55, sizeof part); CHECK(!r->cuMemcpyHtoD_v2(db, part, sizeof b));
+            RUN(gemm_mxfp8_tc, 256, (few + 63) / 64, (M + 63) / 64, P(dw8), P(dws), P(dx), P(dxs), P(db), &(int32_t){ few }, &(int32_t){ K }, &(int32_t){ M }, &(int32_t){ 0 });
+            CHECK(!r->cuMemcpyDtoH_v2(part, db, sizeof b));
+            for (int i = 0; i < M * N; ++i) CHECK(part[i] == (i < M * few ? full[i / few * N + i % few] : 0x55555555u));
+        }
     }
     for (int kind = 0; kind < 3; ++kind) for (int n = 1; n <= (kind == 2 ? 16 : 8); ++n) { // the kernels of a writing step, for every number of rows
         memset(b, 0x55, sizeof b); CHECK(!r->cuMemcpyHtoD_v2(db, b, sizeof b));
