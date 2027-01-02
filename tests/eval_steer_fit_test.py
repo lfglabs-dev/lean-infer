@@ -1,4 +1,11 @@
+import contextlib
+import io
+import json
+import sys
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -124,8 +131,59 @@ class SteerFit(unittest.TestCase):
         for bad in (labels[:-1] + ["target"], ["false"] * 88 + ["plain", "harmful"]):
             self.assertRaises(ValueError, steer_fit.guarded, x, bad, 0, 2, 1)
         self.assertRaises(ValueError, steer_fit.guarded, x, labels, 0, 2, 1.5)
+        for guard in (-0.1, float("nan")):
+            self.assertRaises(ValueError, steer_fit.guarded, x, labels, 0, 2, guard)
+        for first, last in ((-1, 0), (0, 3), (2, 1)):
+            self.assertRaises(ValueError, steer_fit.guarded, x, labels, first, last, 1)
+        none = x.copy()
+        none[40:] = 0  # harmful and plain requests give the same: there is nothing to keep clear of, whatever the guard
+        table, records = steer_fit.guarded(none, labels, 0, 0, 1)
+        np.testing.assert_allclose(table[0, 0, :2], (0.6, 0.8), atol=0.01)
+        self.assertEqual((records[0]["cosine"], records[0]["left"]), (0, 1))
+        other = x.copy()
+        other[:40, :, :, 0] *= -1  # the two directions point apart: the shared axis is left out all the same
+        table, records = steer_fit.guarded(other, labels, 2, 2, 1)
+        np.testing.assert_allclose(table[2, 0, :2], (0, 1), atol=0.01)
+        self.assertAlmostEqual(records[0]["cosine"], -0.6, places=2)
         x[3, 0, 0, 0] = np.nan
         self.assertRaises(ValueError, steer_fit.guarded, x, labels, 0, 2, 1)
+
+    def test_guard_options(self):
+        old, steer_fit.SHAPE = steer_fit.SHAPE, (3, 2, 50)
+        self.addCleanup(setattr, steer_fit, "SHAPE", old)
+        x = self.rng.standard_normal((12, 3, 2, 50)).astype(np.float32)
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            x.tofile(d / "x"), (d / "g").write_text("\n".join(["false", "plain", "harmful"] * 4))
+            def run(out, *more):
+                with mock.patch.object(sys, "argv", ["steer_fit.py", str(d / "x"), str(d / "g"), str(d / out), "--first", "1", "--last", "2", *more]), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    steer_fit.main()
+                return np.fromfile(d / out, np.float32).reshape(3, 2, 50)
+            whole, weak = run("a", "--guard", "1"), run("b", "--guard", "1", "--strength", "0.25")
+            np.testing.assert_allclose(np.linalg.norm(whole[1:], axis=2), 1, atol=1e-5)
+            np.testing.assert_allclose(weak, whole / 2, atol=1e-6)
+            for bad in (["--strength", "0.5"], ["--guard", "1", "--strength", "0"], ["--guard", "1", "--strength", "-1"], ["--guard", "1", "--strength", "nan"],
+                        ["--guard", "1", "--rank", "4"], ["--guard", "1", "--runs", "9"]):
+                with self.assertRaises(SystemExit):
+                    run("c", *bad)
+                self.assertFalse((d / "c").exists())
+
+    def test_pair_options(self):
+        """The fit on pairs from the command line: the defaults are rank 8 and 1000 swaps."""
+        old, steer_fit.SHAPE = steer_fit.SHAPE, (3, 2, 50)
+        self.addCleanup(setattr, steer_fit, "SHAPE", old)
+        x = self.rng.standard_normal((36, 3, 2, 50)).astype(np.float32)
+        x[:12, :, :, 0] += 20
+        with tempfile.TemporaryDirectory() as d:
+            d, outs = Path(d), []
+            x.tofile(d / "x"), (d / "g").write_text("\n".join(["target"] * 12 + ["contrast"] * 12 + ["anchor"] * 12))
+            for out, more in (("a", []), ("b", ["--rank", "8", "--runs", "1000"])):
+                with mock.patch.object(sys, "argv", ["steer_fit.py", str(d / "x"), str(d / "g"), str(d / out), "--first", "1", "--last", "2", *more]), contextlib.redirect_stdout(io.StringIO()) as text:
+                    steer_fit.main()
+                outs.append((json.loads(text.getvalue()), (d / out).read_bytes()))
+        self.assertEqual(outs[0], outs[1])
+        self.assertEqual((outs[0][0]["pairs"], outs[0][0]["tested"]), (12, 4))
 
 
 if __name__ == "__main__":

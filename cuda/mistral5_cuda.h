@@ -262,7 +262,7 @@ static inline void m5_steer_table(LinferMistral5 *r, const char *path) {
     enum { ROWS = LMN5_NUM_BLOCKS * 2 };
     float (*t)[LMN5_HIDDEN] = malloc(sizeof(float[ROWS][LMN5_HIDDEN]));
     FILE *f = fopen(path, "rb");
-    if (!t || !f || fread(t, sizeof *t, ROWS, f) != ROWS || fgetc(f) != EOF) M5F(r, "LINFER_STEER_TABLE: %.100s is not a table of %d x %d numbers", path, ROWS, LMN5_HIDDEN);
+    if (!t || !f || fread(t, sizeof *t, ROWS, f) != ROWS || fgetc(f) != EOF || ferror(f)) M5F(r, "LINFER_STEER_TABLE: %.100s is not a table of %d x %d numbers", path, ROWS, LMN5_HIDDEN);
     for (int i = 0; i < ROWS && !r->err[0]; ++i) {
         double size = 0;
         for (int d = 0; d < LMN5_HIDDEN; ++d) size += (double)t[i][d] * t[i][d];
