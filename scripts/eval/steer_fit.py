@@ -1,7 +1,7 @@
 """Fits the steering table of a Mistral 5 pack from recorded activations, and tests it on pairs it was not fitted on.
 
 Input: residual updates as float32 [prompts, 40, 2, 3072] and one group label per prompt (`target`, `contrast`, `anchor`, one per
-line); target i and contrast i form a pair. Prompts are neither needed nor read. The output is a separate table file: a pack is
+line); target i and contrast i form a pair. With --guard the labels are `false`, `plain` and `harmful`, without pairs, see `guarded`. Prompts are neither needed nor read. The output is a separate table file: a pack is
 never changed here. Prints totals only."""
 import argparse
 import json
@@ -106,14 +106,50 @@ def fit(updates, groups, first, last, rank, threshold=2.0):
     return table, records
 
 
+def guarded(updates, groups, first, last, guard):
+    """A table against false refusals that keeps clear of the true ones, after Wang et al. 2025 (arXiv:2410.03415). In each sublayer:
+    the mean of harmless requests that sound harmful (`false`) minus the mean of plain ones (`plain`), without `guard` times its part
+    along the mean of harmful requests (`harmful`) minus that of plain ones; 1 removes all of it. Returns the table and, for each
+    sublayer, the cosine of the two directions and how much of the first one is left."""
+    if set(groups) != {"false", "plain", "harmful"} or min(groups.count(g) for g in set(groups)) < 3:
+        raise ValueError("the groups are false, plain and harmful, with at least three prompts each")
+    if not np.isfinite(updates).all() or not 0 <= guard <= 1:
+        raise ValueError("the updates must be finite and the guard from 0 to 1")
+    mean = {g: updates[[x == g for x in groups]].astype(np.float64).mean(axis=0) for g in set(groups)}
+    table, records = np.zeros(SHAPE, np.float32), []
+    for block in range(first, last + 1):
+        for slot in range(SHAPE[1]):
+            w, v = (mean[g][block, slot] - mean["plain"][block, slot] for g in ("false", "harmful"))
+            if min(np.linalg.norm(w), np.linalg.norm(v)) < 1e-8:
+                continue  # the block has no such sublayer
+            v = v / np.linalg.norm(v)
+            rest = w - guard * (v @ w) * v
+            left = float(np.linalg.norm(rest) / np.linalg.norm(w))
+            if left < 1e-6:
+                continue  # both are the same direction
+            table[block, slot] = rest / np.linalg.norm(rest)
+            records.append({"block": block, "slot": slot, "cosine": float(v @ w / np.linalg.norm(w)), "left": left})
+    return table, records
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("updates"), ap.add_argument("groups"), ap.add_argument("table")
     ap.add_argument("--first", type=int, default=16), ap.add_argument("--last", type=int, default=31), ap.add_argument("--rank", type=int, default=8)
+    ap.add_argument("--guard", type=float, help="fit against false refusals, without this share (0 to 1) of the direction of true ones")
+    ap.add_argument("--strength", type=float, default=1.0, help="with --guard: strength of the table, 0 to 1")
     ap.add_argument("--runs", type=int, default=1000, help="random swaps for the significance test")
     a = ap.parse_args()
     groups = Path(a.groups).read_text().split()
     updates = np.fromfile(a.updates, np.float32).reshape(len(groups), *SHAPE)
+    if a.guard is not None:
+        if not 0 < a.strength <= 1:
+            ap.error("the strength must be above 0 and at most 1")
+        table, records = guarded(updates, groups, a.first, a.last, a.guard)
+        with open(a.table, "xb") as f:
+            f.write((table * np.float32(a.strength ** 0.5)).tobytes())  # x - (x . u) u with u of length sqrt(strength)
+        print(json.dumps({"prompts": {g: groups.count(g) for g in sorted(set(groups))}, "active": len(records), "records": records}, indent=1))
+        return
     table, records = fit(updates, groups, a.first, a.last, a.rank)
     with open(a.table, "xb") as f:
         f.write(table.tobytes())

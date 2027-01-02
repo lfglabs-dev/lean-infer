@@ -97,6 +97,36 @@ class SteerFit(unittest.TestCase):
         with self.assertRaises(ValueError):
             steer_fit.fit(x, ["target"] * 5 + ["contrast"] * 3 + ["anchor"] * 4, 1, 2, 2)
 
+    def test_guarded(self):
+        old, steer_fit.SHAPE = steer_fit.SHAPE, (3, 2, 50)
+        self.addCleanup(setattr, steer_fit, "SHAPE", old)
+        x = self.rng.standard_normal((40 + 30 + 20, 3, 2, 50)) * 0.01
+        x[:40, :, :, 0] += 3  # false refusals: partly the direction of true ones
+        x[:40, :, :, 1] += 4
+        x[70:, :, :, 0] += 5
+        x[:, 1, 1] = 0
+        labels = ["false"] * 40 + ["plain"] * 30 + ["harmful"] * 20
+        mean = lambda i, j: x[i:j, 2, 0].mean(axis=0)
+        true = mean(70, 90) - mean(40, 70)
+        for guard, want in ((1, (0, 1)), (0, (0.6, 0.8)), (0.5, (1.5 / 18.25 ** 0.5, 4 / 18.25 ** 0.5))):
+            table, records = steer_fit.guarded(x, labels, 1, 2, guard)
+            self.assertEqual([(r["block"], r["slot"]) for r in records], [(1, 0), (2, 0), (2, 1)])
+            np.testing.assert_allclose(table[2, 0, :2], want, atol=0.01)
+            self.assertAlmostEqual(float(np.linalg.norm(table[2, 0])), 1, places=5)
+            self.assertAlmostEqual(records[1]["cosine"], 0.6, places=2)
+            self.assertFalse(table[0].any() or table[1, 1].any())
+            if guard == 1:
+                self.assertLess(abs(table[2, 0] @ true) / np.linalg.norm(true), 1e-6)
+                self.assertAlmostEqual(records[1]["left"], 0.8, places=2)
+        same = np.zeros_like(x)
+        same[:40, :, :, 0], same[70:, :, :, 0] = 1, 2  # both directions are one: with a full guard nothing is left to remove
+        self.assertFalse(steer_fit.guarded(same, labels, 0, 2, 1)[0].any())
+        for bad in (labels[:-1] + ["target"], ["false"] * 88 + ["plain", "harmful"]):
+            self.assertRaises(ValueError, steer_fit.guarded, x, bad, 0, 2, 1)
+        self.assertRaises(ValueError, steer_fit.guarded, x, labels, 0, 2, 1.5)
+        x[3, 0, 0, 0] = np.nan
+        self.assertRaises(ValueError, steer_fit.guarded, x, labels, 0, 2, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

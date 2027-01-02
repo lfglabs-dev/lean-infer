@@ -288,6 +288,26 @@ static void reuse(void) {
     free(rows_h); free(r->hist); free(r); r = other;
 }
 
+/* LINFER_STEER_TABLE: only a file of the right size with rows of length 0 to 1 replaces the pack's table, and only in memory */
+static Dev table_to; static size_t table_size; static uint32_t table_sum;
+static int table_copy(Dev to, const void *from, size_t n) { table_to = to; table_size = n; for (size_t i = 0; i < n / 4; ++i) table_sum += ((const uint32_t *)from)[i]; return 0; }
+static void table(void) {
+    enum { N = LMN5_NUM_BLOCKS * 2 * LMN5_HIDDEN };
+    static float t[N + 1]; uint32_t sum = 0; char path[] = "/tmp/linfer-table-XXXXXX"; const int fd = mkstemp(path); CHECK(fd >= 0); close(fd);
+    for (int i = 0; i < LMN5_NUM_BLOCKS * 2; i += 3) for (int d = 0; d < LMN5_HIDDEN; d += 2) t[i * LMN5_HIDDEN + d] = (i % 2 ? .5f : 1.f) * sqrtf(2.f / LMN5_HIDDEN);
+    for (int i = 0; i < N; ++i) { uint32_t u; memcpy(&u, t + i, 4); sum += u; }
+    __typeof__(r->cuMemcpyHtoD_v2) before = r->cuMemcpyHtoD_v2; r->cuMemcpyHtoD_v2 = table_copy; r->G = 1ull << 40; r->hdr.off_refusal_dirs = 1 << 20;
+    for (int k = 0; k < 6; ++k) { /* right; too short; too long; a row too long; NaN; no file */
+        const float was = t[N - 1]; if (k == 3) t[N - 1] = 1.1f;
+        if (k == 4) t[N - 1] = NAN;
+        FILE *f = fopen(path, "wb"); CHECK(f && fwrite(t, 1, sizeof(float) * N + (k == 2) - (k == 1), f) && !fclose(f)); t[N - 1] = was;
+        if (k == 5) CHECK(!remove(path));
+        table_size = 0; table_sum = 0; r->err[0] = 0; m5_steer_table(r, path);
+        if (k) CHECK(r->err[0] && !table_size); else CHECK(!r->err[0] && table_to == r->G + (1 << 20) && table_size == sizeof(float) * N && table_sum == sum);
+    }
+    r->err[0] = 0; r->cuMemcpyHtoD_v2 = before; r->hdr.off_refusal_dirs = 0;
+}
+
 static int host(void) {
     enum { MAXPOS = 3 * M5_CHUNK };
     r = calloc(1, sizeof *r); CHECK(r);
@@ -369,6 +389,7 @@ static int host(void) {
         for (size_t i = 0; i < sizeof M / sizeof *M; ++i) for (int k = 0; k < 4; ++k) m5_trunk_forward(r, M[i], k & 1, k >> 1, 3000, 0, 0, 0, 0);
         CHECK(!r->err[0]); r->cuLaunchKernel = before;
     }
+    table();
     CHECK(agreed[0] > 1000 && agreed[1] > 1000);
     printf("%d launches and replays, every row with the strength of its own chat\n", launches);
     return 0;
