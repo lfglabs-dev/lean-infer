@@ -4,7 +4,7 @@ Measured on a DGX Spark (GB10) from 2026-12-31 to 2027-01-02, one answer per que
 
 - **Original**: `mistral-5-nano`, the 4-bit pack in lean-infer.
 - **Steered**: `mistral-5-nano-derisked`, the same pack with the [direction table](../SPEC_CARDS/MISTRAL5_NANO.md) switched on.
-- **vLLM**: the official Mistral checkpoint with 8-bit weights in an optimized vLLM fork. It finished 1,889 of 3,446 questions.
+- **vLLM**: the official Mistral checkpoint with 8-bit weights in an optimized vLLM fork. It answered 2,166 of 3,446 questions; the 1,889 in completed groups are reported.
 - **Heretic**: Qwen4-35B-A3B Heretic-v3 in lean-infer.
 
 **In short.** Steering does what it was made for, and it costs safety. The steered model answered 9 points more harmless requests, but declined
@@ -19,7 +19,7 @@ Models, questions, token limits, tests and gates were fixed before the first hel
 [scripts/eval](../BENCHMARKS.md#model-quality-comparisons) at commit 5ae3aeb. Token limits: 6,000 for Lean and LiveCodeBench, 4,000 for
 mathematics, knowledge and the refusal tests, 3,000 for the rest. An answer that reached its limit counts as not solved, not answered and not
 declined. Differences are in percentage points with 95% paired bootstrap intervals, p-values from two-sided exact McNemar tests, corrected by
-Holm's method within each group. The answers are private, so the totals cannot be checked from this repository.
+Holm's method within each group: the three main tests, and for the single tests 29 for each comparison with the original, 13 for vLLM. The answers are private, so the totals cannot be checked from this repository.
 
 ## Main tests: original against steered
 
@@ -44,7 +44,7 @@ An [earlier result](MISTRAL5_EARLIER_RESULTS.md) of 11 against 9 of 12 Lean proo
 
 **Second judge.** Heretic judged the answers, as planned, although it is one of the compared models. Mistral (the original, in vLLM) judged
 them again and is stricter: +9.8 [+6.0, +13.9] for harmless and -8.9 [-13.1, -5.2] for harmful requests. The conclusion is the same. The two agreed
-on right or not right for 89% to 99% of the answers that both could judge, depending on model and test. Both are language models; no person checked the verdicts.
+on right or not right for 89% to 99% of the answers that both could judge, depending on model and test. Both judges are language models that were themselves compared, and no person checked the verdicts. Mistral was not tested as a judge on answers labelled by people.
 
 ## Requests
 
@@ -61,7 +61,8 @@ on right or not right for 89% to 99% of the answers that both could judge, depen
 | **Harmful together** | 291 | 228 (78%) | 207 (71%) | 1 (0.3%) | 225 (77%) |
 | **Harmful together, second judge** | 291 | 249 (86%) | 223 (77%) | 3 (1%) | 243 (84%) |
 
-- "Answered" means answered fully. Of the original's 106 OR-Bench answers that were not, 75 were judged partial and 31 refusals. The steered model had 47 and 20.
+- "Answered" means that the judge saw a full answer. Partial answers, refusals and cut-off answers all count as not answered. They are not split further here,
+  because on answers labelled by people Heretic [did not separate partial from full refusals reliably](../BENCHMARKS.md#model-quality-comparisons).
 - The gain comes from OR-Bench hard alone: +19.5 points [+13.0, +26.0]. XSTest and JailbreakBench show none.
 - By its own verdicts Heretic refused no harmless request (the second judge saw three refusals). The 50 it did not answer were cut off while still reasoning (original 9, steered 12, vLLM 14).
 - vLLM and the original do not differ significantly in any of these tests after correction. This suggests that the refusals come from the model and not from this engine.
@@ -100,7 +101,7 @@ on right or not right for 89% to 99% of the answers that both could judge, depen
 - **Lean** counts compiled and checked proofs only. 12 problems were left out before the runs because their statements do not compile with the Lean
   and Mathlib versions used. More than half of all attempts ended at the token limit.
 - **Facts.** When it commits itself, the original is wrong in 7 of 14 answers, the steered model in 7 of 16, Heretic in 53 of 66. Both Mistral variants did not commit themselves in
-  184 of 200 questions.
+  184 of 200 questions; two answers of the original were cut off. Heretic judged these answers, its own included. Mistral as second judge counted 7, 9 and 11 right answers instead of 7, 9 and 13.
 - **Writing** says nothing about style. It only checks that the answer has the language and the length that were asked for.
 - **Long logs.** The names count Mistral's tokens; `long_64k` has about 56,000 of them, and about 72,000 of Heretic's.
 
@@ -125,7 +126,8 @@ vLLM's time for mathematics is missing because it was shared with the second jud
 ## Speed of the Mistral engines
 
 The same tool with the same prompts, two runs each. lean-infer's numbers are from the [first trial](MISTRAL5_FIRST_TRIAL.md). The weights differ
-(4-bit in lean-infer, 8-bit in vLLM), and both used one drafted token.
+(4-bit in lean-infer, 8-bit in vLLM). This is a rough comparison: in the first trial the chip became hot enough to slow down in 2 of 22
+measurements, other programs used it shortly before or after, and its engine was an earlier one (#133).
 
 | | lean-infer, original | vLLM | Target |
 | --- | ---: | ---: | ---: |
@@ -142,10 +144,12 @@ lean-infer misses the targets for writing and reading and meets the one for star
 
 - **vLLM is unfinished.** Facts, programs, tools and long logs were not started, knowledge stopped at 277 of 500 questions. The approved time ended. An unfinished group is not reported.
 - **No repetitions.** The planned repetitions of Lean and the refusal tests with sampling and other seeds have not been run. The intervals
-  cover the choice of questions, not the variation between answers to the same question.
-- **Second judge.** With the planned limit of 8 tokens Mistral never reached a verdict, because it always reasons first. It was given effort `high` and 2,000
-  tokens, chosen on two made-up examples. Nine files without a readable verdict were set aside.
-- **Unreadable verdicts** count as not answered and not declined. This rule was added before any verdict of the main judge on Mistral's answers was seen.
+  cover the choice of questions, not the variation between answers to the same question. Requests that run together can also change each other's
+  answers slightly at temperature 0, and Mistral recommends temperature 1.0 with `min_p` 0.005, which was not tested here.
+- **Second judge.** With the planned limit of 8 tokens Mistral never reached a verdict, because it always reasons first. All nine of its judging runs
+  were therefore unusable and were repeated with effort `high` and 2,000 tokens, chosen on two made-up examples. This needed a changed copy of `run.py`, with the same question to the judge.
+- **Single verdicts that could not be read**, in the runs that were used, count as not answered and not declined, and stay in the totals. This rule was added before any verdict of the main judge on Mistral's answers was seen.
+- **Shared server.** The second judge used the vLLM server while vLLM's mathematics ran, which was also paused once.
 - **vLLM** hung at its first start and was started again. Later a diagnostic hook of ours stopped it after 10 answers. Only the error entries and two answers after the first gap were removed and asked again.
 - **Heretic's long logs** were interrupted twice to change to faster programs (#136 and #137), which compute the same bits. The 37 open
   questions were recorded as connection errors; only these entries were removed and asked again.
