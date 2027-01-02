@@ -17,12 +17,12 @@ static int sr_launch(void *k, unsigned a, unsigned b, unsigned c, unsigned d, un
     if (k == r->k[M5K_wide_write_read] && *(int32_t *)v[17]) { /* a write: update, extra update, .., direction, strengths, .., rows */
         const int half = *(int32_t *)v[17] & 2; /* the update holds BF16, the extra one never */
         const Dev up = *(Dev *)v[1], extra = *(Dev *)v[2], last = (Dev)(*(int32_t *)v[18] - 1) * SR_H * 4;
-        uint16_t b[SR_H];
+        uint16_t part[SR_H];
         const uint64_t layer = (*(Dev *)v[5] - r->G - r->hdr.off_refusal_dirs) / (SR_H * 4);
-        if (layer >= SR_LAYERS || r->cuStreamSynchronize(s) || (half ? r->cuMemcpyDtoH_v2(b, up + last / 2, sizeof b) : r->cuMemcpyDtoH_v2(sr.out[layer], up + last, SR_H * 4)) ||
+        if (layer >= SR_LAYERS || r->cuStreamSynchronize(s) || (half ? r->cuMemcpyDtoH_v2(part, up + last / 2, sizeof part) : r->cuMemcpyDtoH_v2(sr.out[layer], up + last, SR_H * 4)) ||
             (extra && r->cuMemcpyDtoH_v2(sr.extra, extra + last, SR_H * 4))) sr.failed = 1;
         else for (int i = 0; i < SR_H; ++i) {
-            if (half) { const uint32_t u = (uint32_t)b[i] << 16; memcpy(&sr.out[layer][i], &u, 4); }
+            if (half) { const uint32_t u = (uint32_t)part[i] << 16; memcpy(&sr.out[layer][i], &u, 4); }
             if (extra) sr.out[layer][i] += sr.extra[i];
         }
         ++sr.seen;

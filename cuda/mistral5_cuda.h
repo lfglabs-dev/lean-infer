@@ -447,7 +447,7 @@ static inline void m5_run_dsa(LinferMistral5 *r, void *st, const Lmn5BlockOffset
     if (cache_only) return;
 
     // Score & top-2048 in sub-batches of score_rows_cap so prefill M=256 never needs 256*64K*4B = 64MB*8!
-    int score_grid_x = (max_seq_hint + 15) / 16;
+    int score_grid_x = (max_seq_hint + 127) / 128;
     if (score_grid_x < 1) score_grid_x = 1;
     for (int m0 = 0; m0 < M; m0 += r->score_rows_cap) {
         int mb = (M - m0 < r->score_rows_cap) ? (M - m0) : r->score_rows_cap;

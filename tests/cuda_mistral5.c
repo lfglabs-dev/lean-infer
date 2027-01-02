@@ -24,6 +24,7 @@ static int broken, idle;
 /* copies read their source late: at the next wait it must still hold what it held when the copy was asked for */
 static struct { const uint8_t *from; uint8_t *was; size_t n; } copy[64];
 static int copies;
+static int agreed[2]; /* reads of 32-bit and of BF16 results */
 static int clearing; /* a clear without a stream runs on the default stream, for which the engine's own streams do not wait */
 static int clear(Dev d, unsigned char v, size_t n) { (void)d; (void)v; (void)n; clearing = 1; return 0; }
 static int settle(void *s) {
@@ -38,11 +39,30 @@ static int upload(Dev to, const void *from, size_t n, void *s) {
     if (to >= r->d_alpha && to < r->d_alpha + sizeof device) memcpy((char *)device + (to - r->d_alpha), from, n);
     return 0;
 }
+/* every kernel must read a result in the form, BF16 or 32 bits, in which the last one wrote it */
+static void forms(void *k, void **args) {
+    static struct { Dev at; int half, set; } last[4];
+    const Dev buffer[4] = { r->d_qkvg, r->d_ffn_mid, r->d_mix_out, r->d_shared_out };
+    for (int i = 0; i < 4; ++i) if (last[i].at != buffer[i]) { last[i].at = buffer[i]; last[i].set = 0; }
+    const struct { int kernel, result, half; } write[] = { { M5K_gemv_mxfp8, 4, 0 }, { M5K_gemm_mxfp8_tc, 4, 8 }, { M5K_gemv_mxfp4, 4, 0 }, { M5K_gemm_mxfp4_m8, 4, 0 }, { M5K_gemm_mxfp4_m8_small, 4, 0 },
+        { M5K_gemm_mxfp4_m16, 4, 0 }, { M5K_gemm_mxfp4_tc, 4, 8 }, { M5K_gdp_rec_prefill, 6, 0 } },
+        read[] = { { M5K_clamped_relu2_q, 0, 5 }, { M5K_gdp_conv_prefill, 0, 9 }, { M5K_gdp_conv_state, 0, 4 }, { M5K_gdp_gate_q, 1, 6 }, { M5K_gdp_gate_q, 0, 0 }, { M5K_gdp_conv, 0, 0 }, { M5K_gdp_recurrence, 1, 0 },
+        { M5K_dsa_cache_write, 0, 0 }, { M5K_dsa_mqa, 0, 0 }, { M5K_dsa_mqa_batch, 0, 0 } };
+    for (size_t j = 0; j < sizeof write / sizeof *write; ++j) if (k == r->k[write[j].kernel])
+        for (int i = 0; i < 4; ++i) if (*(Dev *)args[write[j].result] == buffer[i]) { last[i].half = write[j].half ? *(int32_t *)args[write[j].half] : 0; last[i].set = 1; }
+    for (size_t j = 0; j < sizeof read / sizeof *read; ++j) if (k == r->k[read[j].kernel])
+        for (int i = 0; i < 4; ++i) if (*(Dev *)args[read[j].result] == buffer[i]) { CHECK(last[i].set && last[i].half == (read[j].half ? *(int32_t *)args[read[j].half] : 0)); ++agreed[last[i].half]; }
+    if (k == r->k[M5K_wide_write_read] && *(int32_t *)args[17])
+        for (int i = 2; i < 4; ++i) if (*(Dev *)args[1] == buffer[i]) { CHECK(last[i].set && last[i].half == !!(*(int32_t *)args[17] & 2)); ++agreed[last[i].half]; }
+}
 static int launch(void *k, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned f, unsigned g, void *s, void **args, void **x) {
     (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)s; (void)x;
     if (k == r->k[M5K_wide_write_read] && *(int32_t *)args[17]) { CHECK(*(Dev *)args[6] == r->d_alpha); same(*(int32_t *)args[18]); }
-    idle = 0; CHECK(!clearing);
+    idle = 0; CHECK(!clearing); forms(k, args);
     return 0;
+}
+static int form(void *k, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned f, unsigned g, void *s, void **args, void **x) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)s; (void)x; forms(k, args); return 0;
 }
 static int any(void *k, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned f, unsigned g, void *s, void **args, void **x) {
     (void)k; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)s; (void)args; (void)x; idle = 0; CHECK(!clearing); return 0;
@@ -277,6 +297,8 @@ static int host(void) {
     r->cuEventRecord = ok_event; r->cuStreamWaitEvent = ok_wait;
     r->s = r; r->s_moe = &r->s_moe; r->cuMemsetD8_v2 = clear; r->cuMemcpyHtoDAsync_v2 = upload; r->cuLaunchKernel = launch; r->cuStreamSynchronize = settle; r->cuGraphLaunch = replay; r->cuGraphInstantiateWithFlags = instantiate;
     for (int i = 0; i < M5K_COUNT; ++i) r->k[i] = (char *)r + i + 1;
+    r->d_qkvg = 9ull << 41; r->d_ffn_mid = 11ull << 41; r->d_mix_out = 13ull << 41; r->d_shared_out = 15ull << 41; /* for forms */
+    for (int b = 0; b < LMN5_NUM_BLOCKS; ++b) { r->blks[b].mixer_kind = (b % 4 == 3 ? LMN5_MIXER_DSA : LMN5_MIXER_GDP) | (b % 2 ? LMN5_FLAG_MXFP4 : 0); r->blks[b].ffn_kind = (b % 3 == 0 ? LMN5_FFN_NONE : b % 3 == 1 ? LMN5_FFN_DENSE : LMN5_FFN_LATENT_MOE) | (b % 5 ? LMN5_FLAG_MXFP4 : 0); }
     r->G = 1ull << 40; r->d_alpha = 1ull << 41; r->d_streams = 1ull << 42; r->maxpos = MAXPOS; r->chats = 8; r->num_slots_alloc = 9; r->par_cn_width = 4;
     r->score_rows_cap = 64;
     r->hist = calloc(MAXPOS + M5_STEP, 4); r->h_stage = calloc(M5_STAGES, M5_STAGE_BYTES);
@@ -341,6 +363,13 @@ static int host(void) {
         broken = 0; CHECK(linfer_m5_prefill(r, prompt, 5, 0, bits(0.75f), next) == EIO && launches == before && device[0] == now);
         r->err[0] = 0; r->verified = 0; r->chat[0].open = 0; for (int m = 0; m < M5_CHUNK; ++m) r->h_alpha[m] = device[m]; /* only for the next case */
     }
+    { /* and for every kind of step around the limits of the products */
+        static const int M[] = { 1, 2, 4, 5, 8, 9, 16, 17, 24, 32 }; __typeof__(r->cuLaunchKernel) before = r->cuLaunchKernel; r->cuLaunchKernel = form;
+        for (int b = 0; b < LMN5_NUM_BLOCKS; ++b) { r->blks[b].mixer_kind = (b % 4 == 3 ? LMN5_MIXER_DSA : LMN5_MIXER_GDP) | (b % 2 ? LMN5_FLAG_MXFP4 : 0); r->blks[b].ffn_kind = (b % 3 == 0 ? LMN5_FFN_NONE : b % 3 == 1 ? LMN5_FFN_DENSE : LMN5_FFN_LATENT_MOE) | (b % 5 ? LMN5_FLAG_MXFP4 : 0); }
+        for (size_t i = 0; i < sizeof M / sizeof *M; ++i) for (int k = 0; k < 4; ++k) m5_trunk_forward(r, M[i], k & 1, k >> 1, 3000, 0, 0, 0, 0);
+        CHECK(!r->err[0]); r->cuLaunchKernel = before;
+    }
+    CHECK(agreed[0] > 1000 && agreed[1] > 1000);
     printf("%d launches and replays, every row with the strength of its own chat\n", launches);
     return 0;
 }
@@ -414,6 +443,8 @@ static void sums(void) {
     }
 }
 
+static float e4m3(uint8_t b) { const int e = b >> 3 & 15, m = b & 7; const float v = e ? ldexpf(8 + m, e - 10) : ldexpf(m, -9); return b & 0x80 ? -v : v; }
+static float ue8(uint8_t b) { return ldexpf(1, b - 127); }
 /* the product of many tokens against the kernel for up to 16, bit for bit; 300 tokens leave a tile partly empty */
 static void product(void) {
     enum { N = 256, K = 384, M = 300 };
@@ -432,7 +463,7 @@ static void product(void) {
     CHECK(!r->cuMemcpyDtoH_v2(a, da, sizeof a) && !r->cuMemcpyDtoH_v2(b, db, sizeof b) && !memcmp(a, b, sizeof a));
     int busy = 0; for (int i = 0; i < M * N; ++i) busy += a[i] != 0.f && isfinite(a[i]);
     CHECK(busy > M * N * 9 / 10);
-    /* stored as BF16: the same numbers, nothing past them; also for the 8-bit weights, here the same bytes read as such */
+    /* stored as BF16: the same numbers, nothing past them; also for 8-bit weights, whose kernel is compared with plain C below */
     static uint8_t w8[N * K]; for (size_t i = 0; i < sizeof w8; ++i) w8[i] = (uint8_t)((i * 37 + i / 5) % 0x78 | (i % 3 ? 0 : 0x80));
     Dev dw8 = room(sizeof w8); CHECK(!r->cuMemcpyHtoD_v2(dw8, w8, sizeof w8));
     for (int eight = 0; eight < 2; ++eight) {
@@ -445,6 +476,11 @@ static void product(void) {
         }
         for (int i = 0; i < M * N; ++i) { CHECK(full[i] == (uint32_t)half[i] << 16 && half[M * N + i] == 0x5555); set += half[i] != 0; }
         CHECK(set > M * N * 9 / 10);
+        if (eight) for (int m = 0; m < M; m += 7) for (int n = 0; n < N; ++n) {
+            double sum = 0, size = 0;
+            for (int c = 0; c < K; ++c) { const double v = (double)e4m3(w8[n * K + c]) * ue8(ws[(n * K + c) / 32]) * e4m3(x[m * K + c]) * ue8(xs[(m * K + c) / 32]); sum += v; size += fabs(v); }
+            float f; memcpy(&f, full + m * N + n, 4); CHECK(fabs(f - sum) <= size * 1e-4 + fabs(sum) * 0.0040);
+        }
     }
     for (int kind = 0; kind < 3; ++kind) for (int n = 1; n <= (kind == 2 ? 16 : 8); ++n) { // the kernels of a writing step, for every number of rows
         memset(b, 0x55, sizeof b); CHECK(!r->cuMemcpyHtoD_v2(db, b, sizeof b));
@@ -580,6 +616,55 @@ static void convolution(void) {
     }
 }
 
+/* sparse attention of prompts against plain C: two chats, rows with few, a partly empty last tile of, and chosen positions */
+static void attention(void) {
+    enum { MAX = 4096, ROWS = 12, SLOTS = 2, TOP = 2048 };
+    static uint8_t ik[SLOTS * MAX * 128], iks[SLOTS * MAX], iq[ROWS * 512], kv8[SLOTS * MAX * 512], kvs[SLOTS * MAX * 4], q8[ROWS * 4096], qs[ROWS * 128];
+    static uint16_t kv16[SLOTS * MAX * 512]; static float iw[ROWS * 4], qkv[ROWS * 4608], score[ROWS * MAX]; static int32_t top[ROWS * TOP];
+    static const int len[ROWS] = { 1, 2, 31, 32, 33, 300, 2047, 2048, 2049, 3000, 4000, 4096 };
+    M5SlotPosH pos[ROWS]; for (int m = 0; m < ROWS; ++m) pos[m] = (M5SlotPosH){ .slot = m & 1, .pos = len[m] - 1, .seq_len = len[m] };
+#define BYTE ((uint8_t)((int)(rnd() * 59.f + 60.f) | (rnd() > 0 ? 0x80 : 0)))
+    for (size_t i = 0; i < sizeof ik; ++i) ik[i] = BYTE;
+    for (size_t i = 0; i < sizeof iq; ++i) iq[i] = BYTE;
+    for (size_t i = 0; i < sizeof kv8; ++i) kv8[i] = BYTE;
+    for (size_t i = 0; i < sizeof iks; ++i) iks[i] = (uint8_t)(120 + i * 5 % 11);
+    for (size_t i = 0; i < sizeof kvs; ++i) kvs[i] = (uint8_t)(122 + i * 7 % 5);
+    for (int i = 0; i < ROWS * 4; ++i) iw[i] = rnd() + 1.f;
+    for (int i = 0; i < ROWS * 4608; ++i) qkv[i] = wide(narrow(rnd()));
+    for (size_t i = 0; i < sizeof kv16 / 2; ++i) kv16[i] = narrow(e4m3(kv8[i]) * ue8(kvs[i / 512 * 4 + i % 512 / 128]));
+    for (int m = 0; m < ROWS; ++m) for (int i = 0; i < TOP; ++i) top[m * TOP + i] = len[m] <= TOP ? 0 : (int)((long)i * len[m] / TOP); /* rising; 0 must not be read */
+    Dev dik = room(sizeof ik), diks = room(sizeof iks), diq = room(sizeof iq), diw = room(sizeof iw), dp = room(sizeof pos), ds = room(sizeof score), dq = room(sizeof qkv), dt = room(sizeof top),
+        d8 = room(sizeof kv8), dks = room(sizeof kvs), d16 = room(sizeof kv16), dout = room(sizeof q8), dos = room(sizeof qs);
+    memset(score, 0x55, sizeof score);
+    CHECK(!r->cuMemcpyHtoD_v2(dik, ik, sizeof ik) && !r->cuMemcpyHtoD_v2(diks, iks, sizeof iks) && !r->cuMemcpyHtoD_v2(diq, iq, sizeof iq) && !r->cuMemcpyHtoD_v2(diw, iw, sizeof iw) && !r->cuMemcpyHtoD_v2(dp, pos, sizeof pos));
+    CHECK(!r->cuMemcpyHtoD_v2(ds, score, sizeof score) && !r->cuMemcpyHtoD_v2(dq, qkv, sizeof qkv) && !r->cuMemcpyHtoD_v2(dt, top, sizeof top) && !r->cuMemcpyHtoD_v2(d8, kv8, sizeof kv8) && !r->cuMemcpyHtoD_v2(dks, kvs, sizeof kvs) && !r->cuMemcpyHtoD_v2(d16, kv16, sizeof kv16));
+    RUN(dsa_scores, 256, (MAX + 127) / 128, ROWS, P(diq), P(diw), P(dik), P(diks), P(dp), P(ds), &(int32_t){ MAX }, &(int32_t){ MAX }, &(int32_t){ ROWS });
+    CHECK(!r->cuMemcpyDtoH_v2(score, ds, sizeof score));
+    for (int m = 0; m < ROWS; ++m) for (int p = 0; p < MAX; ++p) {
+        uint32_t u; memcpy(&u, score + m * MAX + p, 4);
+        if (len[m] <= TOP || p >= len[m]) { CHECK(u == 0x55555555u); continue; } /* none written where none is needed */
+        const int at = (m & 1) * MAX + p; double sum = 0, size = 0;
+        for (int h = 0; h < 4; ++h) { double d = 0, a = 0; for (int i = 0; i < 128; ++i) { const double v = (double)e4m3(iq[m * 512 + h * 128 + i]) * e4m3(ik[at * 128 + i]); d += v; a += fabs(v); } sum += iw[m * 4 + h] * fmax(d, 0); size += iw[m * 4 + h] * a; }
+        CHECK(fabs(score[m * MAX + p] - sum * ue8(iks[at])) <= size * ue8(iks[at]) * 1e-5);
+    }
+    for (int eight = 0; eight < 2; ++eight) {
+        memset(q8, 0, sizeof q8); CHECK(!r->cuMemcpyHtoD_v2(dout, q8, sizeof q8));
+        RUN(dsa_mqa_batch, 128, 1, ROWS, P(dq), P(dt), P(d8), P(dks), P(d16), P(dp), P(dout), P(dos), &(int32_t){ MAX }, &(int32_t){ eight }, &(int32_t){ ROWS });
+        CHECK(!r->cuMemcpyDtoH_v2(q8, dout, sizeof q8) && !r->cuMemcpyDtoH_v2(qs, dos, sizeof qs));
+        for (int m = 0; m < ROWS; ++m) for (int h = 0; h < 16; ++h) {
+            const int n = len[m] < TOP ? len[m] : TOP; static double w[TOP]; double best = -1e9, all = 0, want[256] = { 0 };
+#define AT(k) ((size_t)((m & 1) * MAX + (len[m] <= TOP ? (k) : top[m * TOP + (k)])) * 512)
+            for (int k = 0; k < n; ++k) { w[k] = 0; for (int i = 0; i < 256; ++i) w[k] += (double)qkv[m * 4608 + h * 256 + i] / 16 * wide(kv16[AT(k) + i]); if (w[k] > best) best = w[k]; }
+            for (int k = 0; k < n; ++k) { w[k] = exp(w[k] - best); all += w[k]; for (int i = 0; i < 256; ++i) want[i] += w[k] * wide(kv16[AT(k) + 256 + i]); }
+            for (int i = 0; i < 256; ++i) { /* the result has 4 significant bits, and at least 2^-9 of its group's largest */
+                double big = 0; for (int j = i & ~31, e = j + 32; j < e; ++j) big = fmax(big, fabs(want[j] / all));
+                const float got = e4m3(q8[m * 4096 + h * 256 + i]) * ue8(qs[m * 128 + h * 8 + i / 32]);
+                CHECK(fabs(got - want[i] / all) <= fabs(want[i] / all) * 0.065 + big * 0.02);
+            }
+        }
+    }
+}
+
 static int gpu(void) {
     enum { H = LMN5_HIDDEN, ROWS = 24, S = 3 * H * 2, Q = H + H / 32 };
     int dev; r = calloc(1, sizeof *r); CHECK(r && (r->lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL)));
@@ -615,7 +700,7 @@ static int gpu(void) {
         CHECK(!r->cuMemcpyDtoH_v2(h[i], st[i], ROWS * S) && !r->cuMemcpyDtoH_v2(h[i] + ROWS * S, f[i], ROWS * H * 4) && !r->cuMemcpyDtoH_v2(h[i] + ROWS * (S + H * 4), q[i], ROWS * Q));
     }
     CHECK(!memcmp(h[0], h[1], sizeof h[0]));
-    shortlist(); sums(); product(); convolution(); crowd(); few(); screen();
+    shortlist(); sums(); product(); convolution(); attention(); crowd(); few(); screen();
     puts("rows of mixed strength equal single rows, strength 0 equals no steering");
     return 0;
 }
