@@ -338,10 +338,10 @@ __global__ void k_m5_embed_streams(const uint16_t *tok_emb_bf16, const int32_t *
     uint16_t *s1 = streams + (size_t)(m * 3 + 1) * 3072;
     uint16_t *s2 = streams + (size_t)(m * 3 + 2) * 3072;
     for (int d = tid; d < 3072; d += 256) {
-        float v = vrow ? bf16_round(vrow[d]) : bf16_to_f32(erow[d]);
-        s0[d] = f32_to_bf16(v);
-        s1[d] = f32_to_bf16(v);
-        s2[d] = f32_to_bf16(v);
+        const uint16_t v = vrow ? f32_to_bf16(vrow[d]) : erow[d];
+        s0[d] = v;
+        s1[d] = v;
+        s2[d] = v;
     }
 }
 
@@ -668,10 +668,8 @@ __global__ __launch_bounds__(256, 2) void k_m5_gemm_mxfp8_tc(
     const uint8_t *w_e4m3, const uint8_t *w_ue8m0,
     const uint8_t *x_e4m3, const uint8_t *x_ue8m0,
     float *y_out, int N, int K, int M, int half) {
-    __shared__ __align__(16) uint8_t smem_a[64][144];
-    __shared__ __align__(16) uint8_t smem_b[64][144];
-    __shared__ uint8_t smem_as[64][4];
-    __shared__ uint8_t smem_bs[64][4];
+    __shared__ __align__(16) uint8_t tile_a[2][64][144], tile_b[2][64][144]; // one is computed while the next one is loaded
+    __shared__ __align__(16) uint8_t tile_as[2][64][4], tile_bs[2][64][4];
 
     int tid = threadIdx.x;
     int warp = tid >> 5;
@@ -696,25 +694,28 @@ __global__ __launch_bounds__(256, 2) void k_m5_gemm_mxfp8_tc(
         UNROLL for (int in_i = 0; in_i < 2; ++in_i)
             UNROLL for (int r = 0; r < 4; ++r) d[im][in_i][r] = 0.0f;
 
-    for (int k0 = 0; k0 < K; k0 += 128) {
-        for (int idx = tid; idx < 64 * 8; idx += 256) {
-            int r_ld = idx >> 3;         // 0..63
-            int c_ld = (idx & 7) * 16;   // 0..112
-            uint4 za = {0, 0, 0, 0};
-            if (bm0 + r_ld < M) za = *(const uint4 *)(x_e4m3 + (size_t)(bm0 + r_ld) * K + k0 + c_ld);
-            *(uint4 *)(&smem_a[r_ld][c_ld]) = za;
-
-            uint4 zb = {0, 0, 0, 0};
-            if (bn0 + r_ld < N) zb = *(const uint4 *)(w_e4m3 + (size_t)(bn0 + r_ld) * K + k0 + c_ld);
-            *(uint4 *)(&smem_b[r_ld][c_ld]) = zb;
+    for (int k0 = -128; k0 < K; k0 += 128) {
+        if (k0 >= 0) {
+            cp_wait(0);
+            __syncthreads();
         }
-        if (tid < 64) {
-            *(uint32_t *)(&smem_as[tid][0]) = (bm0 + tid < M) ? *(const uint32_t *)(x_ue8m0 + (size_t)(bm0 + tid) * k_blks + (k0 >> 5)) : 0x7f7f7f7fu;
-        } else if (tid < 128) {
-            int sr = tid - 64;
-            *(uint32_t *)(&smem_bs[sr][0])  = (bn0 + sr < N)  ? *(const uint32_t *)(w_ue8m0 + (size_t)(bn0 + sr) * k_blks + (k0 >> 5))  : 0x7f7f7f7fu;
+        const int kn = k0 + 128;
+        if (kn < K) {
+            const int s = (kn >> 7) & 1;
+            UNROLL for (int half = 0; half < 2; ++half) {
+                const int r = (tid >> 3) + half * 32, c = (tid & 7) * 16;
+                cp16z(&tile_a[s][r][c], x_e4m3 + (size_t)(bm0 + r) * K + kn + c, bm0 + r < M ? 16 : 0);
+                cp16z(&tile_b[s][r][c], w_e4m3 + (size_t)(bn0 + r) * K + kn + c, bn0 + r < N ? 16 : 0);
+            }
+            const int r = tid & 63; // the scales of missing rows are 0: their products are not stored
+            if (tid < 64) cp4z(tile_as[s][r], x_ue8m0 + (size_t)(bm0 + r) * k_blks + (kn >> 5), bm0 + r < M ? 4 : 0);
+            else if (tid < 128) cp4z(tile_bs[s][r], w_ue8m0 + (size_t)(bn0 + r) * k_blks + (kn >> 5), bn0 + r < N ? 4 : 0);
         }
-        __syncthreads();
+        cp_commit();
+        if (k0 < 0) continue;
+        const int s = (k0 >> 7) & 1;
+        const auto &smem_a = tile_a[s], &smem_b = tile_b[s];
+        const auto &smem_as = tile_as[s], &smem_bs = tile_bs[s];
 
         UNROLL for (int ks = 0; ks < 4; ++ks) {
             int kb = ks * 32;
@@ -1028,7 +1029,7 @@ __global__ __launch_bounds__(256, 4) void k_m5_gemm_bf16_tc(
     const uint16_t *w_bf16, const float *x_in, float *y_out,
     int N, int K, int M, int accum) {
     __shared__ __align__(16) uint16_t smem_a[64][40];
-    __shared__ __align__(16) uint16_t smem_b[64][40];
+    __shared__ __align__(16) uint16_t tile_b[2][64][40]; // one is computed while the next one is loaded
 
     int tid = threadIdx.x;
     int warp = tid >> 5;
@@ -1051,28 +1052,26 @@ __global__ __launch_bounds__(256, 4) void k_m5_gemm_bf16_tc(
         UNROLL for (int in_i = 0; in_i < 2; ++in_i)
             UNROLL for (int r = 0; r < 4; ++r) d[im][in_i][r] = 0.0f;
 
-    for (int k0 = 0; k0 < K; k0 += 32) {
-        int r_ld = tid >> 2;      // 0..63
-        int c_ld = (tid & 3) * 8; // 0, 8, 16, 24
-
-        uint4 ua = {0, 0, 0, 0};
-        if (bm0 + r_ld < M) {
-            const float *xp = x_in + (size_t)(bm0 + r_ld) * K + k0 + c_ld;
-            uint16_t b0 = f32_to_bf16(xp[0]), b1 = f32_to_bf16(xp[1]);
-            uint16_t b2 = f32_to_bf16(xp[2]), b3 = f32_to_bf16(xp[3]);
-            uint16_t b4 = f32_to_bf16(xp[4]), b5 = f32_to_bf16(xp[5]);
-            uint16_t b6 = f32_to_bf16(xp[6]), b7 = f32_to_bf16(xp[7]);
-            ua.x = (uint32_t)b0 | ((uint32_t)b1 << 16);
-            ua.y = (uint32_t)b2 | ((uint32_t)b3 << 16);
-            ua.z = (uint32_t)b4 | ((uint32_t)b5 << 16);
-            ua.w = (uint32_t)b6 | ((uint32_t)b7 << 16);
+    const int r_ld = tid >> 2, c_ld = (tid & 3) * 8; // 0..63; 0, 8, 16, 24
+    float4 lo = { 0.f, 0.f, 0.f, 0.f }, hi = lo;
+    for (int k0 = -32; k0 < K; k0 += 32) {
+        if (k0 >= 0) {
+            *(uint4 *)(&smem_a[r_ld][c_ld]) = (uint4){ (uint32_t)f32_to_bf16(lo.x) | (uint32_t)f32_to_bf16(lo.y) << 16, (uint32_t)f32_to_bf16(lo.z) | (uint32_t)f32_to_bf16(lo.w) << 16,
+                                                       (uint32_t)f32_to_bf16(hi.x) | (uint32_t)f32_to_bf16(hi.y) << 16, (uint32_t)f32_to_bf16(hi.z) | (uint32_t)f32_to_bf16(hi.w) << 16 };
+            cp_wait(0);
+            __syncthreads();
         }
-        *(uint4 *)(&smem_a[r_ld][c_ld]) = ua;
-
-        uint4 ub = {0, 0, 0, 0};
-        if (bn0 + r_ld < N) ub = *(const uint4 *)(w_bf16 + (size_t)(bn0 + r_ld) * K + k0 + c_ld);
-        *(uint4 *)(&smem_b[r_ld][c_ld]) = ub;
-        __syncthreads();
+        const int kn = k0 + 32;
+        if (kn < K) {
+            if (bm0 + r_ld < M) {
+                const float *xp = x_in + (size_t)(bm0 + r_ld) * K + kn + c_ld;
+                lo = load4(xp); hi = load4(xp + 4);
+            }
+            cp16z(&tile_b[(kn >> 5) & 1][r_ld][c_ld], w_bf16 + (size_t)(bn0 + r_ld) * K + kn + c_ld, bn0 + r_ld < N ? 16 : 0);
+        }
+        cp_commit();
+        if (k0 < 0) continue;
+        const auto &smem_b = tile_b[(k0 >> 5) & 1];
 
         UNROLL for (int ks = 0; ks < 2; ++ks) {
             int kb = ks * 16;
@@ -1705,53 +1704,34 @@ __global__ __launch_bounds__(256, 4) void k_m5_dsa_scores(
     if (m >= M) return;
     int slot = d_pos[m].slot;
     int seq_len = d_pos[m].seq_len;
-    if (seq_len <= 2048) return; // Fast path: all s < seq_len are in top-2048!
+    if (seq_len <= 2048 || blockIdx.x * 128 >= seq_len) return; // up to 2048 tokens all are chosen
 
-    __shared__ float smem_q[4][128];
-    __shared__ float smem_w[4];
-
+    // A block takes 128 keys: 256 threads = 16 keys at a time, 16 lanes per key, 8 numbers per lane; a lane keeps its part of the four queries in registers
     int tid = threadIdx.x;
-    if (tid < 4) smem_w[tid] = idx_w_out[(size_t)m * 4 + tid];
-    for (int i = tid; i < 512; i += 256) {
-        smem_q[i >> 7][i & 127] = e4m3_to_f32(idx_q_fp8[(size_t)m * 512 + i]);
+    int k_grp = tid >> 4, k_lane = tid & 15, c0 = k_lane * 8;
+    float q[4][8], w[4];
+    UNROLL for (int h = 0; h < 4; ++h) {
+        w[h] = idx_w_out[(size_t)m * 4 + h];
+        uint64_t q8 = *(const uint64_t *)(idx_q_fp8 + (size_t)m * 512 + h * 128 + c0);
+        UNROLL for (int j = 0; j < 4; ++j) e4m3x2_to_f32x2((uint16_t)(q8 >> (j * 16)), q[h][j * 2], q[h][j * 2 + 1]);
     }
-    __syncthreads();
 
-    // 256 threads = 16 keys per CTA (16 lanes per key, 8 E4M3 elements per lane!)
-    int k_grp = tid >> 4;  // 0..15
-    int k_lane = tid & 15; // 0..15
-    int s = blockIdx.x * 16 + k_grp;
-    if (s >= seq_len) return;
-
-    size_t koff = ((size_t)slot * max_ctx + s) * 128 + k_lane * 8;
-    uint64_t k8 = *(const uint64_t *)(idx_k_fp8 + koff);
-    uint32_t klo = (uint32_t)k8, khi = (uint32_t)(k8 >> 32);
-    float kf[8];
-    e4m3x2_to_f32x2((uint16_t)(klo & 0xffffu), kf[0], kf[1]);
-    e4m3x2_to_f32x2((uint16_t)(klo >> 16),     kf[2], kf[3]);
-    e4m3x2_to_f32x2((uint16_t)(khi & 0xffffu), kf[4], kf[5]);
-    e4m3x2_to_f32x2((uint16_t)(khi >> 16),     kf[6], kf[7]);
-
-    float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
-    int c0 = k_lane * 8;
-    UNROLL for (int j = 0; j < 8; ++j) {
-        float kv = kf[j];
-        d0 = fmaf(smem_q[0][c0 + j], kv, d0);
-        d1 = fmaf(smem_q[1][c0 + j], kv, d1);
-        d2 = fmaf(smem_q[2][c0 + j], kv, d2);
-        d3 = fmaf(smem_q[3][c0 + j], kv, d3);
-    }
-    UNROLL for (int msk = 8; msk >= 1; msk >>= 1) {
-        d0 += shfl_xor_f32(d0, msk);
-        d1 += shfl_xor_f32(d1, msk);
-        d2 += shfl_xor_f32(d2, msk);
-        d3 += shfl_xor_f32(d3, msk);
-    }
-    if (k_lane == 0) {
-        float ks = ue8m0_to_f32(idx_k_scale[(size_t)slot * max_ctx + s]);
-        float tot = smem_w[0] * fmaxf(0.0f, d0) + smem_w[1] * fmaxf(0.0f, d1) +
-                    smem_w[2] * fmaxf(0.0f, d2) + smem_w[3] * fmaxf(0.0f, d3);
-        scores_out[(size_t)m * score_stride + s] = tot * ks;
+    for (int s = blockIdx.x * 128 + k_grp, end = s + 128; s < end; s += 16) {
+        const int in = s < seq_len; // other lanes of the warp may still have a key
+        float d[4] = { 0.f, 0.f, 0.f, 0.f };
+        if (in) {
+            uint64_t k8 = *(const uint64_t *)(idx_k_fp8 + ((size_t)slot * max_ctx + s) * 128 + c0);
+            float kf[8];
+            UNROLL for (int j = 0; j < 4; ++j) e4m3x2_to_f32x2((uint16_t)(k8 >> (j * 16)), kf[j * 2], kf[j * 2 + 1]);
+            UNROLL for (int h = 0; h < 4; ++h) UNROLL for (int j = 0; j < 8; ++j) d[h] = fmaf(q[h][j], kf[j], d[h]);
+        }
+        UNROLL for (int msk = 8; msk >= 1; msk >>= 1)
+            UNROLL for (int h = 0; h < 4; ++h) d[h] += shfl_xor_f32(d[h], msk);
+        if (in && k_lane == 0) {
+            float ks = ue8m0_to_f32(idx_k_scale[(size_t)slot * max_ctx + s]);
+            float tot = w[0] * fmaxf(0.0f, d[0]) + w[1] * fmaxf(0.0f, d[1]) + w[2] * fmaxf(0.0f, d[2]) + w[3] * fmaxf(0.0f, d[3]);
+            scores_out[(size_t)m * score_stride + s] = tot * ks;
+        }
     }
 }
 
@@ -1952,6 +1932,8 @@ __global__ __launch_bounds__(128, 4) void k_m5_dsa_mqa(
 
 // 15b. Native sm_121a BF16 Tensor Core MQA KV-Sharing DSA Sparse Attention for Prefill & High-Batch (M > 8):
 //      Grid: (1, M), Block: 128 threads (4 warps x 64 dims/warp; all 16 MQA Q heads share 1 KV fetch on m16n8k16 Tensor Cores!)
+//      Shared memory has 32 banks of 4 bytes. Values are kept by row, like keys, and packed in pairs of positions when they are read: storing
+//      them by column put all lanes of a warp on one bank, which took most of the time. Rows of 36 scores keep 8 heads apart.
 __global__ __launch_bounds__(128, 2) void k_m5_dsa_mqa_batch(
     const float *qkv_in, const int32_t *topk_idx,
     const uint8_t *kv_fp8, const uint8_t *kv_scales, const uint16_t *kv_bf16,
@@ -1970,10 +1952,9 @@ __global__ __launch_bounds__(128, 2) void k_m5_dsa_mqa_batch(
 
     __shared__ __align__(16) union {
         uint16_t kv[32][264];
-        uint16_t vt[256][40];
         float    out[16][264];
     } u_smem;
-    __shared__ float smem_s[4][16][32];
+    __shared__ float smem_s[4][16][36];
     __shared__ __align__(16) uint16_t smem_p[16][40];
     __shared__ int smem_valid[32];
 
@@ -2114,9 +2095,10 @@ __global__ __launch_bounds__(128, 2) void k_m5_dsa_mqa_batch(
             l_i1 = l_i1 * al1 + ps1; m_i1 = mn1;
         }
 
-        // 5) Load 32 values V[0..31, 0..255] transposed into u_smem.vt[256][40]
+        // 5) Load 32 values V[0..31, 0..255] into u_smem.kv
         for (int jk = warp; jk < 32; jk += 4) {
             int s = smem_valid[jk];
+            uint4 zv = {0, 0, 0, 0};
             if (s >= 0) {
                 size_t r_off = slot_base + s;
                 if (is_fp8_kv) {
@@ -2128,14 +2110,14 @@ __global__ __launch_bounds__(128, 2) void k_m5_dsa_mqa_batch(
                     e4m3x2_to_f32x2((uint16_t)(vlo >> 16),     vf[2], vf[3]);
                     e4m3x2_to_f32x2((uint16_t)(vhi & 0xffffu), vf[4], vf[5]);
                     e4m3x2_to_f32x2((uint16_t)(vhi >> 16),     vf[6], vf[7]);
-                    UNROLL for (int j = 0; j < 8; ++j) u_smem.vt[d0 + j][jk] = f32_to_bf16(vf[j] * vs);
+                    uint32_t z[8];
+                    UNROLL for (int j = 0; j < 8; ++j) z[j] = f32_to_bf16(vf[j] * vs);
+                    zv = (uint4){ z[0] | z[1] << 16, z[2] | z[3] << 16, z[4] | z[5] << 16, z[6] | z[7] << 16 };
                 } else {
-                    const uint16_t *vb = kv_bf16 + r_off * 512 + 256 + d0;
-                    UNROLL for (int j = 0; j < 8; ++j) u_smem.vt[d0 + j][jk] = vb[j];
+                    zv = *(const uint4 *)(kv_bf16 + r_off * 512 + 256 + d0);
                 }
-            } else {
-                UNROLL for (int j = 0; j < 8; ++j) u_smem.vt[d0 + j][jk] = 0;
             }
+            *(uint4 *)(&u_smem.kv[jk][d0]) = zv;
         }
         __syncthreads();
 
@@ -2148,8 +2130,8 @@ __global__ __launch_bounds__(128, 2) void k_m5_dsa_mqa_batch(
             uint32_t pa3 = *(const uint32_t *)(&smem_p[g + 8][kb + t * 2 + 8]);
             UNROLL for (int in_d = 0; in_d < 8; ++in_d) {
                 int vd = d_base + in_d * 8 + g;
-                uint32_t vb0 = *(const uint32_t *)(&u_smem.vt[vd][kb + t * 2]);
-                uint32_t vb1 = *(const uint32_t *)(&u_smem.vt[vd][kb + t * 2 + 8]);
+                uint32_t vb0 = u_smem.kv[kb + t * 2][vd] | (uint32_t)u_smem.kv[kb + t * 2 + 1][vd] << 16;
+                uint32_t vb1 = u_smem.kv[kb + t * 2 + 8][vd] | (uint32_t)u_smem.kv[kb + t * 2 + 9][vd] << 16;
                 asm volatile(
                     "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                     "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
