@@ -702,8 +702,8 @@ __global__ __launch_bounds__(256, 2) void k_m5_gemm_mxfp8_tc(
         const int kn = k0 + 128;
         if (kn < K) {
             const int s = (kn >> 7) & 1;
-            UNROLL for (int half = 0; half < 2; ++half) {
-                const int r = (tid >> 3) + half * 32, c = (tid & 7) * 16;
+            UNROLL for (int p = 0; p < 2; ++p) {
+                const int r = (tid >> 3) + p * 32, c = (tid & 7) * 16;
                 cp16z(&tile_a[s][r][c], x_e4m3 + (size_t)(bm0 + r) * K + kn + c, bm0 + r < M ? 16 : 0);
                 cp16z(&tile_b[s][r][c], w_e4m3 + (size_t)(bn0 + r) * K + kn + c, bn0 + r < N ? 16 : 0);
             }
@@ -745,7 +745,6 @@ __global__ __launch_bounds__(256, 2) void k_m5_gemm_mxfp8_tc(
                 }
             }
         }
-        __syncthreads();
     }
 
     UNROLL for (int im = 0; im < 2; ++im) {

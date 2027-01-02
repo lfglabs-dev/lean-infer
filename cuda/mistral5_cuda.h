@@ -256,6 +256,26 @@ static inline Dev m5_alloc(LinferMistral5 *r, size_t n) {
     return p;
 }
 
+// Another steering table for this process in place of the pack's: float32 [40, 2, 3072], the output of scripts/eval/steer_fit.py. Only the
+// copy in memory changes. A row is zero (no steering there) or at most a unit vector: length sqrt(a) gives the strength a at alpha 1.
+static inline void m5_steer_table(LinferMistral5 *r, const char *path) {
+    enum { ROWS = LMN5_NUM_BLOCKS * 2 };
+    float (*t)[LMN5_HIDDEN] = malloc(sizeof(float[ROWS][LMN5_HIDDEN]));
+    FILE *f = fopen(path, "rb");
+    if (!t || !f || fread(t, sizeof *t, ROWS, f) != ROWS || fgetc(f) != EOF || ferror(f)) M5F(r, "LINFER_STEER_TABLE: %.100s is not a table of %d x %d numbers", path, ROWS, LMN5_HIDDEN);
+    for (int i = 0; i < ROWS && !r->err[0]; ++i) {
+        double size = 0;
+        for (int d = 0; d < LMN5_HIDDEN; ++d) size += (double)t[i][d] * t[i][d];
+        if (!(size <= 1.0001)) M5F(r, "LINFER_STEER_TABLE: row %d is longer than 1 or not finite", i); // NaN fails as well
+    }
+    if (!r->err[0]) {
+        M5C(cuMemcpyHtoD_v2(r->G + r->hdr.off_refusal_dirs, t, sizeof(float[ROWS][LMN5_HIDDEN])));
+        m5_settle(r);
+    }
+    if (f) fclose(f);
+    free(t);
+}
+
 static inline void m5_launch(LinferMistral5 *r, void *stream, int kid, unsigned gx, unsigned gy, unsigned th, void **args) {
     if (!r->err[0] && gx > 0 && gy > 0)
         M5C(cuLaunchKernel(r->k[kid], gx, gy, 1, th, 1, 1, 0, stream, args, NULL));
@@ -952,6 +972,8 @@ static inline int linfer_m5_open(LinferMistral5 **out, const char *model_path) {
         m5_settle(r);
     }
     close(fd);
+    const char *env_st = getenv("LINFER_STEER_TABLE");
+    if (env_st && *env_st && !r->err[0]) m5_steer_table(r, env_st);
     if (r->err[0]) return m5_leave(r);
 
     // 4. Allocate state & workspace buffers
