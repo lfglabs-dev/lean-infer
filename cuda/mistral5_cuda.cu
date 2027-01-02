@@ -304,12 +304,28 @@ DEV void quant_smem_to_mxfp8(const float *smem_row, uint8_t *out_q, uint8_t *out
     }
 }
 
+// Results of products are rounded to BF16: store them so, or as 32-bit numbers
+DEV void put(float *y, size_t i, float v, int half) {
+    if (half) ((uint16_t *)y)[i] = f32_to_bf16(v);
+    else y[i] = bf16_round(v);
+}
+// One or four of them
+DEV float get(const float *y, int64_t i, int half) { return half ? bf16_to_f32(((const uint16_t *)y)[i]) : bf16_round(y[i]); }
+DEV float4 get4(const float *y, int64_t i, int half) {
+    if (half) {
+        uint64_t q = *(const uint64_t *)((const uint16_t *)y + i);
+        return (float4){ bf16_to_f32((uint16_t)q), bf16_to_f32((uint16_t)(q >> 16)), bf16_to_f32((uint16_t)(q >> 32)), bf16_to_f32((uint16_t)(q >> 48)) };
+    }
+    float4 v = *(const float4 *)(y + i);
+    return (float4){ bf16_round(v.x), bf16_round(v.y), bf16_round(v.z), bf16_round(v.w) };
+}
+
 extern "C" {
 
 // 1. Token / visual embedding -> replicate across 3 Wide-Residual streams [M, 3, 3072]
 __global__ void k_m5_embed_streams(const uint16_t *tok_emb_bf16, const int32_t *d_tokens,
                                    const float *vis_emb, const int32_t *vis_map,
-                                   float *streams, int M) {
+                                   uint16_t *streams, int M) {
     int m = blockIdx.x;
     if (m >= M) return;
     int tid = threadIdx.x;
@@ -318,19 +334,19 @@ __global__ void k_m5_embed_streams(const uint16_t *tok_emb_bf16, const int32_t *
     if (tok < 0 || tok >= 262144) tok = 0;
     const uint16_t *erow = tok_emb_bf16 + (size_t)tok * 3072;
     const float *vrow = (v_idx >= 0 && vis_emb) ? (vis_emb + (size_t)v_idx * 3072) : nullptr;
-    float *s0 = streams + (size_t)(m * 3 + 0) * 3072;
-    float *s1 = streams + (size_t)(m * 3 + 1) * 3072;
-    float *s2 = streams + (size_t)(m * 3 + 2) * 3072;
+    uint16_t *s0 = streams + (size_t)(m * 3 + 0) * 3072;
+    uint16_t *s1 = streams + (size_t)(m * 3 + 1) * 3072;
+    uint16_t *s2 = streams + (size_t)(m * 3 + 2) * 3072;
     for (int d = tid; d < 3072; d += 256) {
         float v = vrow ? bf16_round(vrow[d]) : bf16_to_f32(erow[d]);
-        s0[d] = v;
-        s1[d] = v;
-        s2[d] = v;
+        s0[d] = f32_to_bf16(v);
+        s1[d] = f32_to_bf16(v);
+        s2[d] = f32_to_bf16(v);
     }
 }
 
 // 2. Fused Wide-Residual Write (+ optional reversible rank-1 orthogonal projection) + Dual Read + RMSNorm + MXFP8 Quant
-__global__ void k_m5_wide_write_read(float *streams,
+__global__ void k_m5_wide_write_read(uint16_t *streams,
                                      const float *update, const float *extra_update,
                                      const float *write_logit, const float *ret_logit,
                                      const float *u_dir, const float *d_alpha,
@@ -345,17 +361,24 @@ __global__ void k_m5_wide_write_read(float *streams,
     __shared__ float smem_red[16];
     __shared__ float smem_y[3072];
 
-    float *s0 = streams + (size_t)(m * 3 + 0) * 3072;
-    float *s1 = streams + (size_t)(m * 3 + 1) * 3072;
-    float *s2 = streams + (size_t)(m * 3 + 2) * 3072;
+    uint16_t *s0 = streams + (size_t)(m * 3 + 0) * 3072;
+    uint16_t *s1 = streams + (size_t)(m * 3 + 1) * 3072;
+    uint16_t *s2 = streams + (size_t)(m * 3 + 2) * 3072;
+
+    float S[3][12]; // this thread's part of the streams
+    UNROLL for (int i = 0; i < 12; ++i) {
+        S[0][i] = bf16_to_f32(s0[tid + i * 256]);
+        S[1][i] = bf16_to_f32(s1[tid + i * 256]);
+        S[2][i] = bf16_to_f32(s2[tid + i * 256]);
+    }
 
     if (do_write) {
-        const float *u0 = update + (size_t)m * 3072;
+        const int half = do_write & 2; // `update` holds BF16
         const float *ue = extra_update ? (extra_update + (size_t)m * 3072) : nullptr;
         float up[12];
         UNROLL for (int i = 0; i < 12; ++i) {
             int d = tid + i * 256;
-            up[i] = u0[d] + (ue ? ue[d] : 0.0f);
+            up[i] = (half ? get(update, (int64_t)m * 3072 + d, 1) : update[(size_t)m * 3072 + d]) + (ue ? ue[d] : 0.0f);
         }
         if (u_dir && d_alpha) {
             float alpha = d_alpha[m];
@@ -374,9 +397,12 @@ __global__ void k_m5_wide_write_read(float *streams,
         float r2 = 1.0f - 0.1f * sigm(-ret_logit[2]);
         UNROLL for (int i = 0; i < 12; ++i) {
             int d = tid + i * 256;
-            s0[d] = bf16_round(fmaf(up[i], w0, s0[d] * r0));
-            s1[d] = bf16_round(fmaf(up[i], w1, s1[d] * r1));
-            s2[d] = bf16_round(fmaf(up[i], w2, s2[d] * r2));
+            S[0][i] = bf16_round(fmaf(up[i], w0, S[0][i] * r0));
+            s0[d] = f32_to_bf16(S[0][i]);
+            S[1][i] = bf16_round(fmaf(up[i], w1, S[1][i] * r1));
+            s1[d] = f32_to_bf16(S[1][i]);
+            S[2][i] = bf16_round(fmaf(up[i], w2, S[2][i] * r2));
+            s2[d] = f32_to_bf16(S[2][i]);
         }
     }
 
@@ -387,8 +413,7 @@ __global__ void k_m5_wide_write_read(float *streams,
         float mix[12];
         float sq = 0.0f;
         UNROLL for (int i = 0; i < 12; ++i) {
-            int d = tid + i * 256;
-            float v = fmaf(f2, s2[d], fmaf(f1, s1[d], f0 * s0[d]));
+            float v = fmaf(f2, S[2][i], fmaf(f1, S[1][i], f0 * S[0][i]));
             mix[i] = v;
             sq = fmaf(v, v, sq);
         }
@@ -413,8 +438,7 @@ __global__ void k_m5_wide_write_read(float *streams,
         float mix[12];
         float sq = 0.0f;
         UNROLL for (int i = 0; i < 12; ++i) {
-            int d = tid + i * 256;
-            float v = fmaf(f2, s2[d], fmaf(f1, s1[d], f0 * s0[d]));
+            float v = fmaf(f2, S[2][i], fmaf(f1, S[1][i], f0 * S[0][i]));
             mix[i] = v;
             sq = fmaf(v, v, sq);
         }
@@ -550,7 +574,7 @@ __global__ void k_m5_mtp_concat_norm_q(const uint16_t *tok_emb_bf16, const int32
 
 // 6. Clamped ReLU^2 + MXFP8 quantize (for Dense FFN & Shared Expert w1 -> w2):
 //    c = bf16(16 * tanh(x / 16)); y = c > 0 ? bf16(c * c) : 0.
-__global__ void k_m5_clamped_relu2_q(const float *x_in, uint8_t *out_q, uint8_t *out_s, int D, int M) {
+__global__ void k_m5_clamped_relu2_q(const float *x_in, uint8_t *out_q, uint8_t *out_s, int D, int M, int half) {
     int m = blockIdx.x;
     int blk_base = blockIdx.y * 8; // 8 blocks of 32 = 256 elements per CTA
     int tid = threadIdx.x;
@@ -559,7 +583,7 @@ __global__ void k_m5_clamped_relu2_q(const float *x_in, uint8_t *out_q, uint8_t 
     int nblk = D >> 5;
     if (m >= M || b >= nblk) return;
     int col = b * 32 + lane;
-    float x = x_in[(size_t)m * D + col];
+    float x = get(x_in, (size_t)m * D + col, half);
     float c = bf16_round(16.0f * tanhf_exact(x * 0.0625f));
     float y = (c > 0.0f) ? bf16_round(c * c) : 0.0f;
     float amax = warp_max(fabsf(y));
@@ -643,7 +667,7 @@ __global__ __launch_bounds__(256, 3) void k_m5_gemv_mxfp8(
 __global__ __launch_bounds__(256, 2) void k_m5_gemm_mxfp8_tc(
     const uint8_t *w_e4m3, const uint8_t *w_ue8m0,
     const uint8_t *x_e4m3, const uint8_t *x_ue8m0,
-    float *y_out, int N, int K, int M) {
+    float *y_out, int N, int K, int M, int half) {
     __shared__ __align__(16) uint8_t smem_a[64][144];
     __shared__ __align__(16) uint8_t smem_b[64][144];
     __shared__ uint8_t smem_as[64][4];
@@ -729,12 +753,12 @@ __global__ __launch_bounds__(256, 2) void k_m5_gemm_mxfp8_tc(
             int m1 = m0 + 8;
             int n0 = bn0 + wn + in_i * 8 + t * 2;
             if (m0 < M) {
-                if (n0 < N)     y_out[(size_t)m0 * N + n0]     = bf16_round(d[im][in_i][0]);
-                if (n0 + 1 < N) y_out[(size_t)m0 * N + n0 + 1] = bf16_round(d[im][in_i][1]);
+                if (n0 < N)     put(y_out, (size_t)m0 * N + n0, d[im][in_i][0], half);
+                if (n0 + 1 < N) put(y_out, (size_t)m0 * N + n0 + 1, d[im][in_i][1], half);
             }
             if (m1 < M) {
-                if (n0 < N)     y_out[(size_t)m1 * N + n0]     = bf16_round(d[im][in_i][2]);
-                if (n0 + 1 < N) y_out[(size_t)m1 * N + n0 + 1] = bf16_round(d[im][in_i][3]);
+                if (n0 < N)     put(y_out, (size_t)m1 * N + n0, d[im][in_i][2], half);
+                if (n0 + 1 < N) put(y_out, (size_t)m1 * N + n0 + 1, d[im][in_i][3], half);
             }
         }
     }
@@ -894,7 +918,7 @@ __global__ __launch_bounds__(128, 4) void k_m5_gemm_mxfp4_m16(const uint8_t *w, 
 __global__ __launch_bounds__(256, 2) void k_m5_gemm_mxfp4_tc(
     const uint8_t *w_e2m1, const uint8_t *w_ue8m0,
     const uint8_t *x_e4m3, const uint8_t *x_ue8m0,
-    float *y_out, int N, int K, int M) {
+    float *y_out, int N, int K, int M, int half) {
     __shared__ __align__(16) uint8_t smem_w[2][128][48]; // rows are longer than 32 and 64 bytes to avoid bank conflicts
     __shared__ __align__(16) uint8_t smem_x[2][128][80];
     __shared__ __align__(16) uint8_t smem_ws[3][128][4]; // scales of 128 columns, two tiles
@@ -987,12 +1011,12 @@ __global__ __launch_bounds__(256, 2) void k_m5_gemm_mxfp4_tc(
             int n1 = n0 + 8;
             int m0 = bm0 + wm + im * 8 + t * 2;
             if (m0 < M) {
-                y_out[(size_t)m0 * N + n0] = bf16_round(d[in_i][im][0]);
-                y_out[(size_t)m0 * N + n1] = bf16_round(d[in_i][im][2]);
+                put(y_out, (size_t)m0 * N + n0, d[in_i][im][0], half);
+                put(y_out, (size_t)m0 * N + n1, d[in_i][im][2], half);
             }
             if (m0 + 1 < M) {
-                y_out[(size_t)(m0 + 1) * N + n0] = bf16_round(d[in_i][im][1]);
-                y_out[(size_t)(m0 + 1) * N + n1] = bf16_round(d[in_i][im][3]);
+                put(y_out, (size_t)(m0 + 1) * N + n0, d[in_i][im][1], half);
+                put(y_out, (size_t)(m0 + 1) * N + n1, d[in_i][im][3], half);
             }
         }
     }
@@ -1262,40 +1286,68 @@ __global__ void k_m5_gdp_conv(const float *qkv_gate_in, const uint16_t *conv_w_b
     }
 }
 
-// 10b. 2D Parallel GDP Causal Conv1d (K=4, SiLU) for Prefill (seq_mode == 1, M > 8):
-//      Grid: ((16896+255)/256 = 66, M), Block: 256 -> 135,168 parallel CTAs at M=2048 (0 serial token loop!)
-__global__ void k_m5_gdp_conv_prefill(const float *qkv_gate_in, const uint16_t *conv_w_bf16,
-                                      const uint16_t *conv_state_bf16, const M5SlotPos *d_pos,
-                                      float *qkv_conv_out, int M) {
-    int ch = blockIdx.x * 256 + threadIdx.x;
-    int t  = blockIdx.y;
-    if (ch >= 16896 || t >= M) return;
-
-    const uint16_t *cw = conv_w_bf16 + (size_t)ch * 4;
-    float w0 = bf16_to_f32(cw[0]), w1 = bf16_to_f32(cw[1]), w2 = bf16_to_f32(cw[2]), w3 = bf16_to_f32(cw[3]);
-
-    int slot = d_pos[0].slot;
-    const uint16_t *st = conv_state_bf16 + ((size_t)slot * 16896 + ch) * 3;
-
-    float s0 = (t >= 3) ? bf16_round(qkv_gate_in[(size_t)(t - 3) * 18432 + ch]) : bf16_to_f32(st[t]);
-    float s1 = (t >= 2) ? bf16_round(qkv_gate_in[(size_t)(t - 2) * 18432 + ch]) : bf16_to_f32(st[t + 1]);
-    float s2 = (t >= 1) ? bf16_round(qkv_gate_in[(size_t)(t - 1) * 18432 + ch]) : bf16_to_f32(st[t + 2]);
-    float x  = bf16_round(qkv_gate_in[(size_t)t * 18432 + ch]);
-
-    float acc = fmaf(w3, x, fmaf(w2, s2, fmaf(w1, s1, w0 * s0)));
-    qkv_conv_out[(size_t)t * 16896 + ch] = bf16_round(siluf(acc));
+// 10b. The same convolution for reading prompts. It also scales each k vector to length 1 and each q vector to 128^-0.5, and computes the
+//      decay and beta of each head in place, so that the recurrence (11b) has no such work and the vectors are written once. Grid: (24 heads, M), block: 4 warps for q and three k, 2 for the three v.
+//      `half`: the products hold BF16, otherwise 32-bit numbers.
+__global__ __launch_bounds__(192, 4) void k_m5_gdp_conv_prefill(const float *qkv_gate_in, const uint16_t *conv_w_bf16,
+        const uint16_t *conv_state_bf16, const M5SlotPos *d_pos, float *qkv_conv_out, float *decay_beta,
+        const float *a_log, const float *dt_bias, int M, int half) {
+    int h = blockIdx.x, t = blockIdx.y;
+    if (h >= 24 || t >= M) return;
+    int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const uint16_t *st = conv_state_bf16 + (size_t)d_pos[0].slot * 16896 * 3;
+    const int64_t at = (int64_t)t * 18432;
+    float *out = qkv_conv_out + (size_t)t * 16896;
+    if (w < 4) {
+        int ch = (w == 0 ? h * 128 : 3072 + (h * 3 + w - 1) * 128) + lane * 4;
+        float4 x[4];
+        UNROLL for (int b = 0; b < 4; ++b) { // b tokens back
+            if (t >= b) x[b] = get4(qkv_gate_in, at - (int64_t)b * 18432 + ch, half);
+            else {
+                const uint16_t *p = st + ch * 3 + 3 + t - b;
+                x[b] = (float4){ bf16_to_f32(p[0]), bf16_to_f32(p[3]), bf16_to_f32(p[6]), bf16_to_f32(p[9]) };
+            }
+        }
+        const uint16_t *cw = conv_w_bf16 + (size_t)ch * 4;
+        float v[4];
+        UNROLL for (int i = 0; i < 4; ++i) {
+            float y[4];
+            UNROLL for (int b = 0; b < 4; ++b) y[b] = i == 0 ? x[b].x : i == 1 ? x[b].y : i == 2 ? x[b].z : x[b].w;
+            uint64_t q = *(const uint64_t *)(cw + i * 4);
+            float w0 = bf16_to_f32((uint16_t)q), w1 = bf16_to_f32((uint16_t)(q >> 16)), w2 = bf16_to_f32((uint16_t)(q >> 32)), w3 = bf16_to_f32((uint16_t)(q >> 48));
+            v[i] = bf16_round(siluf(fmaf(w3, y[0], fmaf(w2, y[1], fmaf(w1, y[2], w0 * y[3])))));
+        }
+        float sc = rsqrtf_exact(warp_sum(fmaf(v[3], v[3], fmaf(v[2], v[2], fmaf(v[1], v[1], v[0] * v[0])))) + 1e-6f);
+        if (w == 0) sc *= 0.0883883476f;
+        *(float4 *)(out + ch) = (float4){ v[0] * sc, v[1] * sc, v[2] * sc, v[3] * sc };
+        if (tid == 0) {
+            float *db_t = decay_beta + (size_t)t * 96;
+            float g = -expf_exact(a_log[h]) * softplusf(db_t[h] + dt_bias[h]);
+            db_t[h] = expf_exact(g);
+            UNROLL for (int r = 0; r < 3; ++r) db_t[24 + h * 3 + r] = sigm(db_t[24 + h * 3 + r]);
+        }
+    } else {
+        UNROLL for (int r = 0; r < 3; ++r) {
+            int ch = 12288 + (h * 3 + r) * 64 + tid - 128;
+            float y[4];
+            UNROLL for (int b = 0; b < 4; ++b) y[b] = t >= b ? get(qkv_gate_in, at - (int64_t)b * 18432 + ch, half) : bf16_to_f32(st[ch * 3 + 3 + t - b]);
+            uint64_t q = *(const uint64_t *)(conv_w_bf16 + (size_t)ch * 4);
+            float w0 = bf16_to_f32((uint16_t)q), w1 = bf16_to_f32((uint16_t)(q >> 16)), w2 = bf16_to_f32((uint16_t)(q >> 32)), w3 = bf16_to_f32((uint16_t)(q >> 48));
+            out[ch] = bf16_round(siluf(fmaf(w3, y[0], fmaf(w2, y[1], fmaf(w1, y[2], w0 * y[3])))));
+        }
+    }
 }
 
-// 10c. Commit final 3 tokens into conv_state_bf16 after k_m5_gdp_conv_prefill completes (M >= 3)!
+// 10c. Commit final 3 tokens into conv_state_bf16 after k_m5_gdp_conv_prefill completes (M >= 3)
 __global__ void k_m5_gdp_conv_state(const float *qkv_gate_in, uint16_t *conv_state_bf16,
-                                    const M5SlotPos *d_pos, int M) {
+                                    const M5SlotPos *d_pos, int M, int half) {
     int ch = blockIdx.x * 256 + threadIdx.x;
     if (ch >= 16896 || M < 3) return;
     int slot = d_pos[0].slot;
     uint16_t *st = conv_state_bf16 + ((size_t)slot * 16896 + ch) * 3;
-    st[0] = f32_to_bf16(qkv_gate_in[(size_t)(M - 3) * 18432 + ch]);
-    st[1] = f32_to_bf16(qkv_gate_in[(size_t)(M - 2) * 18432 + ch]);
-    st[2] = f32_to_bf16(qkv_gate_in[(size_t)(M - 1) * 18432 + ch]);
+    st[0] = f32_to_bf16(get(qkv_gate_in, (size_t)(M - 3) * 18432 + ch, half));
+    st[1] = f32_to_bf16(get(qkv_gate_in, (size_t)(M - 2) * 18432 + ch, half));
+    st[2] = f32_to_bf16(get(qkv_gate_in, (size_t)(M - 1) * 18432 + ch, half));
 }
 
 // 11. GDP 3-Householder Register-Resident Recurrence + RMSNormGated(group=64, norm_before_gate=False) + MXFP8 Quantize!
@@ -1431,37 +1483,6 @@ __global__ __launch_bounds__(128, 2) void k_m5_gdp_recurrence(
         *(float4 *)(st_base + iv * 128 + khalf * 64 + j) = (float4){ s_reg[j], s_reg[j + 1], s_reg[j + 2], s_reg[j + 3] };
 }
 
-// 11a. 2D Parallel Pre-Normalization & Decay/Beta Prep for GDP Prefill (Grid: (24 heads, M), Block: 128 = 4 warps!):
-//      Normalizes q[128]*128^-0.5 and k[0..2, 128] in-place inside qkv_conv, and computes eg & beta in-place inside decay_beta!
-//      Eliminates all transcendentals & norm reductions from the sequential recurrence loop across all 16 v-tiles!
-__global__ void k_m5_gdp_prep_prefill(
-    float *qkv_conv, float *decay_beta,
-    const float *a_log, const float *dt_bias, int M) {
-    int h = blockIdx.x; // 0..23
-    int t = blockIdx.y; // 0..M-1
-    if (h >= 24 || t >= M) return;
-    int tid = threadIdx.x; // 0..127 (4 warps: warp 0 = q, warps 1..3 = k_0, k_1, k_2!)
-    int w = tid >> 5;
-    int lane = tid & 31;
-
-    float *conv_t = qkv_conv + (size_t)t * 16896;
-    float *vec = (w == 0) ? (conv_t + h * 128) : (conv_t + 3072 + (h * 3 + (w - 1)) * 128);
-    float4 v4 = *(const float4 *)(vec + lane * 4);
-    float sq = warp_sum(fmaf(v4.w, v4.w, fmaf(v4.z, v4.z, fmaf(v4.y, v4.y, v4.x * v4.x))));
-    float sc = rsqrtf_exact(sq + 1e-6f);
-    if (w == 0) sc *= 0.0883883476f;
-    *(float4 *)(vec + lane * 4) = (float4){ v4.x * sc, v4.y * sc, v4.z * sc, v4.w * sc };
-
-    if (tid == 0) {
-        float *db_t = decay_beta + (size_t)t * 96;
-        float g = -expf_exact(a_log[h]) * softplusf(db_t[h] + dt_bias[h]);
-        db_t[h] = expf_exact(g);
-        db_t[24 + h * 3 + 0] = sigm(db_t[24 + h * 3 + 0]);
-        db_t[24 + h * 3 + 1] = sigm(db_t[24 + h * 3 + 1]);
-        db_t[24 + h * 3 + 2] = sigm(db_t[24 + h * 3 + 2]);
-    }
-}
-
 // 11b. Barrier-Free 4-Row/Warp GDP 3-Householder Prefill Recurrence (seq_mode == 1, M > 8):
 //      Grid: (24 heads, 4 v-tiles = 96 CTAs!), Block: 128 threads (4 warps x 4 iv rows/warp = 16 iv rows/CTA!).
 //      4x fewer q/k loads & 4x higher ILP with ZERO transcendentals & ZERO barriers!
@@ -1553,7 +1574,7 @@ __global__ __launch_bounds__(128, 4) void k_m5_gdp_rec_prefill(
 // 11c. Fused GDP RMSNormGated(group=64) + MXFP8 Quantize for Prefill (Grid: (M, 6), Block: 256 = 4 heads/CTA!)
 __global__ void k_m5_gdp_gate_q(
     const float *raw_out, const float *qkv_gate_raw, const float *o_norm_w,
-    uint8_t *out_q, uint8_t *out_s, int M) {
+    uint8_t *out_q, uint8_t *out_s, int M, int half) {
     int t = blockIdx.x;
     if (t >= M) return;
     int tid = threadIdx.x;
@@ -1566,7 +1587,7 @@ __global__ void k_m5_gdp_gate_q(
     __shared__ float smem_gsq[4][2];
 
     float raw_o = raw_out[(size_t)t * 1536 + h * 64 + iv];
-    float gate  = qkv_gate_raw[(size_t)t * 18432 + 16896 + h * 64 + iv];
+    float gate  = get(qkv_gate_raw, (int64_t)t * 18432 + 16896 + h * 64 + iv, half);
     float gated = raw_o * siluf(gate);
     float gsq   = warp_sum(gated * gated);
     if (lane == 0) smem_gsq[h_sub][w_in_h] = gsq;
